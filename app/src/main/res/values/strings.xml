@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Google Auto-Tunnel</string>
+    <string name="service_desc">Автоматически включает туннель только при открытии выбранных приложений (Google, Gemini) и сразу выключает при выходе.</string>
+</resources>
