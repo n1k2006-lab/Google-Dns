@@ -112,7 +112,7 @@ object SubscriptionParser {
 
             val security = uri.getQueryParameter("security") ?: "none"
             val sni = uri.getQueryParameter("sni") ?: host
-            val fp = uri.getQueryParameter("fp") ?: "chrome"
+            val rawFp = uri.getQueryParameter("fp")?.lowercase(); val fp = if (rawFp in setOf("chrome", "firefox", "edge", "safari", "ios", "random", "randomized")) rawFp!! else "chrome"
             val flow = uri.getQueryParameter("flow")
             val type = uri.getQueryParameter("type") ?: "tcp"
 
