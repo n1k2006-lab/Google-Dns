@@ -15,6 +15,7 @@ import io.nekohasekai.libbox.BoxService
 import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.PlatformInterface
 import io.nekohasekai.libbox.SetupOptions
+import java.io.File
 import java.lang.reflect.Proxy
 
 class TunnelVpnService : VpnService() {
@@ -25,15 +26,12 @@ class TunnelVpnService : VpnService() {
         const val ACTION_STOP = "com.example.googleautotunnel.STOP"
         private const val CHANNEL_ID = "tunnel_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val CACHE_FILE_NAME = "singbox_config.json"
+        private const val REFRESH_INTERVAL_MS = 30 * 60 * 1000L
 
         @Volatile
         var isRunning: Boolean = false
             private set
-
-        @Volatile
-        private var cachedConfig: String? = null
-        @Volatile
-        private var lastFetchTime: Long = 0L
     }
 
     private var boxService: BoxService? = null
@@ -51,15 +49,35 @@ class TunnelVpnService : VpnService() {
     private fun startTunnel() {
         if (isRunning) return
         isRunning = true
-        startForegroundNotification("Загрузка узлов и запуск...")
+        startForegroundNotification("Запуск туннеля...")
 
         Thread {
             try {
+                val cacheFile = File(filesDir, CACHE_FILE_NAME)
+                val forceRefresh = Prefs.consumeForceRefresh(this)
+                val lastFetch = Prefs.getLastFetchTime(this)
                 val now = System.currentTimeMillis()
-                val source = Prefs.getProxyUri(this)
-                if (cachedConfig == null || now - lastFetchTime > 30 * 60 * 1000L) {
-                    cachedConfig = SubscriptionParser.fetchAndBuildConfig(source)
-                    lastFetchTime = now
+                val isStale = (now - lastFetch) > REFRESH_INTERVAL_MS
+
+                val configJson: String
+                val nodeCount: Int
+
+                if (!forceRefresh && cacheFile.exists() && cacheFile.length() > 100) {
+                    configJson = cacheFile.readText()
+                    nodeCount = Prefs.getLastNodeCount(this)
+                    if (isStale) {
+                        refreshCacheInBackground(cacheFile)
+                    }
+                } else {
+                    val result = SubscriptionParser.fetchAndBuildConfig(
+                        Prefs.getProxyUri(this),
+                        Prefs.FALLBACK_SUB_URLS
+                    )
+                    cacheFile.writeText(result.configJson)
+                    Prefs.setLastFetchTime(this, now)
+                    Prefs.setLastNodeCount(this, result.nodeCount)
+                    configJson = result.configJson
+                    nodeCount = result.nodeCount
                 }
 
                 val setupOptions = SetupOptions().apply {
@@ -70,16 +88,33 @@ class TunnelVpnService : VpnService() {
                 Libbox.setup(setupOptions)
 
                 val platformInterface = createPlatformProxy()
-                boxService = Libbox.newService(cachedConfig!!, platformInterface)
+                boxService = Libbox.newService(configJson, platformInterface)
                 boxService?.start()
 
-                startForegroundNotification("Туннель активен (urltest · только Google)")
+                startForegroundNotification("Туннель активен ($nodeCount узлов · EU/US)")
             } catch (e: Exception) {
                 Log.e(TAG, "Ошибка запуска libbox", e)
                 mainHandler.post {
                     Toast.makeText(applicationContext, "Ошибка туннеля: ${e.message}", Toast.LENGTH_LONG).show()
                 }
                 stopTunnel()
+            }
+        }.start()
+    }
+
+    private fun refreshCacheInBackground(cacheFile: File) {
+        Thread {
+            try {
+                val result = SubscriptionParser.fetchAndBuildConfig(
+                    Prefs.getProxyUri(this),
+                    Prefs.FALLBACK_SUB_URLS
+                )
+                cacheFile.writeText(result.configJson)
+                Prefs.setLastFetchTime(this, System.currentTimeMillis())
+                Prefs.setLastNodeCount(this, result.nodeCount)
+                Log.i(TAG, "Фоновое обновление базы успешно: ${result.nodeCount} узлов")
+            } catch (e: Exception) {
+                Log.w(TAG, "Фоновое обновление базы не удалось", e)
             }
         }.start()
     }

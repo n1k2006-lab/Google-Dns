@@ -10,40 +10,64 @@ import java.net.URLDecoder
 
 object SubscriptionParser {
 
-    private val allowedFlags = listOf("🇩🇪", "🇳🇱", "🇺🇸", "🇫🇮", "🇵🇱", "🇬🇧", "🇫🇷")
+    data class ParseResult(val configJson: String, val nodeCount: Int)
+
+    private const val MAX_NODES = 50
+    private val allowedFlags = listOf("🇩🇪", "🇳🇱", "🇺🇸", "🇫🇮", "🇵🇱", "🇬🇧", "🇫🇷", "🇸🇪", "🇱🇹")
     private val allowedNames = listOf(
         "germany", "netherlands", "united states", "usa",
-        "finland", "poland", "united kingdom", "france"
+        "finland", "poland", "united kingdom", "france", "sweden", "lithuania"
     )
     private val allowedCodeRegex = Regex(
-        "(?<![a-zA-Z])(DE|NL|US|FI|PL|GB|UK|FR)(?![a-zA-Z])",
+        "(?<![a-zA-Z])(DE|NL|US|FI|PL|GB|UK|FR|SE|LT)(?![a-zA-Z])",
         RegexOption.IGNORE_CASE
     )
     private val validFingerprints = setOf(
         "chrome", "firefox", "edge", "safari", "ios", "random", "randomized"
     )
 
-    fun fetchAndBuildConfig(source: String): String {
-        val rawText = if (source.startsWith("http://") || source.startsWith("https://")) {
-            downloadText(source)
+    fun fetchAndBuildConfig(primarySource: String, fallbacks: List<String> = emptyList()): ParseResult {
+        val sources = if (primarySource.startsWith("http://") || primarySource.startsWith("https://")) {
+            listOf(primarySource) + fallbacks
         } else {
-            source
+            listOf(primarySource)
         }
 
-        val allLines = decodeIfBase64(rawText)
-            .lines()
-            .map { it.trim() }
-            .filter { it.startsWith("vless://") }
+        val collected = LinkedHashSet<String>()
+        var lastError: Exception? = null
 
-        val regionalLines = allLines.filter { isAllowedRegion(it) }
-        val lines = if (regionalLines.isNotEmpty()) regionalLines else allLines
+        for (src in sources) {
+            try {
+                val rawText = if (src.startsWith("http://") || src.startsWith("https://")) {
+                    downloadText(src)
+                } else {
+                    src
+                }
+                val allLines = decodeIfBase64(rawText)
+                    .lines()
+                    .map { it.trim() }
+                    .filter { it.startsWith("vless://") }
+
+                val regional = allLines.filter { isAllowedRegion(it) }
+                val chosen = if (regional.isNotEmpty()) regional else allLines
+                collected.addAll(chosen)
+
+                if (collected.size >= 15) break
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+
+        if (collected.isEmpty()) {
+            throw IllegalStateException(lastError?.message ?: "Не удалось загрузить рабочие VLESS-ключи")
+        }
 
         val outbounds = JSONArray()
         val nodeTags = JSONArray()
 
         var index = 0
-        for (line in lines) {
-            if (index >= 30) break
+        for (line in collected) {
+            if (index >= MAX_NODES) break
             val node = parseVless(line, "node-$index") ?: continue
             outbounds.put(node)
             nodeTags.put("node-$index")
@@ -51,7 +75,7 @@ object SubscriptionParser {
         }
 
         if (nodeTags.length() == 0) {
-            throw IllegalStateException("Не найдено ни одного рабочего VLESS-ключа")
+            throw IllegalStateException("Не найдено ни одного валидного VLESS-ключа")
         }
 
         val urltest = JSONObject().apply {
@@ -99,7 +123,7 @@ object SubscriptionParser {
             })
         }
 
-        return root.toString()
+        return ParseResult(root.toString(), nodeTags.length())
     }
 
     private fun isAllowedRegion(uriStr: String): Boolean {
@@ -123,8 +147,8 @@ object SubscriptionParser {
 
     private fun downloadText(urlStr: String): String {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 10000
-            readTimeout = 10000
+            connectTimeout = 8000
+            readTimeout = 8000
             requestMethod = "GET"
         }
         return conn.inputStream.bufferedReader().use { it.readText() }

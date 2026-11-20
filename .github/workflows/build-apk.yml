@@ -19,16 +19,25 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
+      - name: Cache libbox.aar
+        id: cache-libbox
+        uses: actions/cache@v4
+        with:
+          path: app/libs/libbox.aar
+          key: libbox-v1.10.7-arm64-clash-v1
+
       - name: Set up Go
+        if: steps.cache-libbox.outputs.cache-hit != 'true'
         uses: actions/setup-go@v5
         with:
           go-version: '1.23.4'
 
       - name: Build libbox.aar (arm64)
+        if: steps.cache-libbox.outputs.cache-hit != 'true'
         run: |
+          mkdir -p "$GITHUB_WORKSPACE/app/libs"
           export ANDROID_HOME=${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}
-          export ANDROID_NDK_HOME=$(ls -d$ANDROID_HOME/ndk/* | sort -V | tail -n 1)
-          echo "Using NDK: $ANDROID_NDK_HOME"
+          export ANDROID_NDK_HOME=$(ls -d $ANDROID_HOME/ndk/* | sort -V | tail -n 1)
           go install -v github.com/sagernet/gomobile/cmd/gomobile@v0.1.3
           go install -v github.com/sagernet/gomobile/cmd/gobind@v0.1.3
           gomobile init
