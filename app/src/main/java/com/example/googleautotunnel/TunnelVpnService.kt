@@ -32,6 +32,10 @@ class TunnelVpnService : VpnService() {
         @Volatile
         var isRunning: Boolean = false
             private set
+
+        @Volatile
+        var isReady: Boolean = false
+            private set
     }
 
     private var boxService: BoxService? = null
@@ -49,6 +53,7 @@ class TunnelVpnService : VpnService() {
     private fun startTunnel() {
         if (isRunning) return
         isRunning = true
+        isReady = false
         startForegroundNotification("Запуск туннеля...")
 
         Thread {
@@ -90,6 +95,7 @@ class TunnelVpnService : VpnService() {
                 val platformInterface = createPlatformProxy()
                 boxService = Libbox.newService(configJson, platformInterface)
                 boxService?.start()
+                isReady = true
 
                 startForegroundNotification("Туннель активен ($nodeCount узлов · EU/US)")
             } catch (e: Exception) {
@@ -169,6 +175,7 @@ class TunnelVpnService : VpnService() {
 
     private fun stopTunnel() {
         isRunning = false
+        isReady = false
         try {
             boxService?.close()
             boxService = null
