@@ -78,8 +78,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val pkgInput = EditText(this).apply {
-            setText(Prefs.getTargetPackages(this@MainActivity).joinToString("
-"))
+            setText(Prefs.getTargetPackages(this@MainActivity).joinToString("\n"))
             minLines = 3
         }
 
@@ -180,8 +179,6 @@ class MainActivity : AppCompatActivity() {
         val accStatus = if (isAccessibilityEnabled()) "ВКЛ" else "ВЫКЛ"
         val vpnPerm = if (VpnService.prepare(this) == null) "ВЫДАНО" else "НЕТ"
         val vpnState = if (TunnelVpnService.isRunning) "АКТИВЕН" else "ОСТАНОВЛЕН"
-        statusText.text = "Спецвозможности: $accStatus
-VPN-разрешение: $vpnPerm
-Встроенный TUN: $vpnState"
+        statusText.text = "Спецвозможности: $accStatus\nVPN-разрешение: $vpnPerm\nВстроенный TUN: $vpnState"
     }
 }

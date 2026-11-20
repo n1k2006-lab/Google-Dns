@@ -28,10 +28,8 @@ object Prefs {
 
     fun getTargetPackages(context: Context): Set<String> {
         val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_PACKAGES, DEFAULT_PACKAGES.joinToString("
-"))
-            ?: DEFAULT_PACKAGES.joinToString("
-")
+            .getString(KEY_PACKAGES, DEFAULT_PACKAGES.joinToString("\n"))
+            ?: DEFAULT_PACKAGES.joinToString("\n")
         return raw.lines()
             .map { it.trim() }
             .filter { it.isNotEmpty() }
