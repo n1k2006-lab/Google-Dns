@@ -6,8 +6,22 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLDecoder
 
 object SubscriptionParser {
+
+    private val allowedFlags = listOf("🇩🇪", "🇳🇱", "🇺🇸", "🇫🇮", "🇵🇱", "🇬🇧", "🇫🇷")
+    private val allowedNames = listOf(
+        "germany", "netherlands", "united states", "usa",
+        "finland", "poland", "united kingdom", "france"
+    )
+    private val allowedCodeRegex = Regex(
+        "(?<![a-zA-Z])(DE|NL|US|FI|PL|GB|UK|FR)(?![a-zA-Z])",
+        RegexOption.IGNORE_CASE
+    )
+    private val validFingerprints = setOf(
+        "chrome", "firefox", "edge", "safari", "ios", "random", "randomized"
+    )
 
     fun fetchAndBuildConfig(source: String): String {
         val rawText = if (source.startsWith("http://") || source.startsWith("https://")) {
@@ -16,10 +30,13 @@ object SubscriptionParser {
             source
         }
 
-        val lines = decodeIfBase64(rawText)
+        val allLines = decodeIfBase64(rawText)
             .lines()
             .map { it.trim() }
             .filter { it.startsWith("vless://") }
+
+        val regionalLines = allLines.filter { isAllowedRegion(it) }
+        val lines = if (regionalLines.isNotEmpty()) regionalLines else allLines
 
         val outbounds = JSONArray()
         val nodeTags = JSONArray()
@@ -85,6 +102,25 @@ object SubscriptionParser {
         return root.toString()
     }
 
+    private fun isAllowedRegion(uriStr: String): Boolean {
+        val hashIdx = uriStr.indexOf('#')
+        if (hashIdx == -1 || hashIdx + 1 >= uriStr.length) return false
+
+        val rawRemark = uriStr.substring(hashIdx + 1)
+        val remark = try {
+            URLDecoder.decode(rawRemark, "UTF-8")
+        } catch (e: Exception) {
+            rawRemark
+        }
+
+        if (allowedFlags.any { remark.contains(it) }) return true
+
+        val lower = remark.lowercase()
+        if (allowedNames.any { lower.contains(it) }) return true
+
+        return allowedCodeRegex.containsMatchIn(remark)
+    }
+
     private fun downloadText(urlStr: String): String {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             connectTimeout = 10000
@@ -112,7 +148,8 @@ object SubscriptionParser {
 
             val security = uri.getQueryParameter("security") ?: "none"
             val sni = uri.getQueryParameter("sni") ?: host
-            val rawFp = uri.getQueryParameter("fp")?.lowercase(); val fp = if (rawFp in setOf("chrome", "firefox", "edge", "safari", "ios", "random", "randomized")) rawFp!! else "chrome"
+            val rawFp = uri.getQueryParameter("fp")?.lowercase()
+            val fp = if (rawFp in validFingerprints) rawFp!! else "chrome"
             val flow = uri.getQueryParameter("flow")
             val type = uri.getQueryParameter("type") ?: "tcp"
 
