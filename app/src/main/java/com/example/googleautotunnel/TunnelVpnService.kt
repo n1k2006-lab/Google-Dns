@@ -15,6 +15,7 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.util.Log
+import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
 import io.nekohasekai.libbox.BoxService
 import io.nekohasekai.libbox.Libbox
@@ -45,13 +46,12 @@ class TunnelVpnService : VpnService() {
             private set
     }
 
-    private val ignoredPackages = setOf(
+    private val baseIgnoredPackages = setOf(
         "com.android.systemui",
-        "com.google.android.inputmethod.latin",
-        "com.touchtype.swiftkey",
         "com.example.googleautotunnel"
     )
 
+    private var ignoredPackages: Set<String> = baseIgnoredPackages
     private var boxService: BoxService? = null
     private var tunInterface: ParcelFileDescriptor? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -94,12 +94,23 @@ class TunnelVpnService : VpnService() {
         return START_NOT_STICKY
     }
 
+    private fun refreshIgnoredPackages() {
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+        val imePackages = try {
+            imm?.enabledInputMethodList?.map { it.packageName } ?: emptyList()
+        } catch (e: Exception) {
+            emptyList()
+        }
+        ignoredPackages = baseIgnoredPackages + imePackages
+    }
+
     private fun startTunnel() {
         if (isRunning) return
         isRunning = true
         isReady = false
         lastForegroundPkg = null
         outsideTargetCount = 0
+        refreshIgnoredPackages()
         startForegroundNotification("Запуск туннеля...")
 
         Thread {
