@@ -18,8 +18,6 @@ class AppMonitorService : AccessibilityService() {
     private val ignoredPackages = setOf(
         "com.android.systemui",
         "com.google.android.inputmethod.latin",
-        "com.hihonor.android.launcher",
-        "com.huawei.android.launcher",
         "com.touchtype.swiftkey",
         "com.example.googleautotunnel"
     )
