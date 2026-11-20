@@ -97,6 +97,7 @@ class TunnelVpnService : VpnService() {
                 }
                 "openTun" -> openTunInterface()
                 "usePlatformAutoDetectInterfaceControl" -> true
+                "usePlatformDefaultInterfaceMonitor" -> true
                 "useProcFS" -> false
                 "underNetworkExtension" -> false
                 "includeAllNetworks" -> false
