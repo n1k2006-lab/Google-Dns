@@ -1,14 +1,19 @@
 package com.example.googleautotunnel
 
+import android.app.AppOpsManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.util.Log
 import android.widget.Toast
 import io.nekohasekai.libbox.BoxService
@@ -28,6 +33,8 @@ class TunnelVpnService : VpnService() {
         private const val NOTIFICATION_ID = 1001
         private const val CACHE_FILE_NAME = "singbox_config.json"
         private const val REFRESH_INTERVAL_MS = 30 * 60 * 1000L
+        private const val WATCHER_START_DELAY_MS = 5000L
+        private const val WATCHER_POLL_MS = 1500L
 
         @Volatile
         var isRunning: Boolean = false
@@ -38,9 +45,46 @@ class TunnelVpnService : VpnService() {
             private set
     }
 
+    private val ignoredPackages = setOf(
+        "com.android.systemui",
+        "com.google.android.inputmethod.latin",
+        "com.touchtype.swiftkey",
+        "com.example.googleautotunnel"
+    )
+
     private var boxService: BoxService? = null
     private var tunInterface: ParcelFileDescriptor? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var lastForegroundPkg: String? = null
+    private var outsideTargetCount = 0
+
+    private val usageWatcher = object : Runnable {
+        override fun run() {
+            if (!isRunning) return
+            if (hasUsageStatsPermission()) {
+                val currentPkg = queryTopPackage()
+                if (currentPkg != null) {
+                    lastForegroundPkg = currentPkg
+                }
+
+                val pkg = lastForegroundPkg
+                if (pkg != null && pkg !in ignoredPackages) {
+                    val targets = Prefs.getTargetPackages(this@TunnelVpnService)
+                    if (pkg in targets) {
+                        outsideTargetCount = 0
+                    } else {
+                        outsideTargetCount++
+                        if (outsideTargetCount >= 2) {
+                            Log.i(TAG, "Выход из целевого приложения ($pkg), останавливаем VPN")
+                            stopTunnel()
+                            return
+                        }
+                    }
+                }
+            }
+            mainHandler.postDelayed(this, WATCHER_POLL_MS)
+        }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -54,6 +98,8 @@ class TunnelVpnService : VpnService() {
         if (isRunning) return
         isRunning = true
         isReady = false
+        lastForegroundPkg = null
+        outsideTargetCount = 0
         startForegroundNotification("Запуск туннеля...")
 
         Thread {
@@ -98,6 +144,8 @@ class TunnelVpnService : VpnService() {
                 isReady = true
 
                 startForegroundNotification("Туннель активен ($nodeCount узлов · EU/US)")
+                mainHandler.removeCallbacks(usageWatcher)
+                mainHandler.postDelayed(usageWatcher, WATCHER_START_DELAY_MS)
             } catch (e: Exception) {
                 Log.e(TAG, "Ошибка запуска libbox", e)
                 mainHandler.post {
@@ -106,6 +154,34 @@ class TunnelVpnService : VpnService() {
                 stopTunnel()
             }
         }.start()
+    }
+
+    private fun hasUsageStatsPermission(): Boolean {
+        val appOps = getSystemService(APP_OPS_SERVICE) as? AppOpsManager ?: return false
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName)
+        } else {
+            @Suppress("DEPRECATION")
+            appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName)
+        }
+        return mode == AppOpsManager.MODE_ALLOWED
+    }
+
+    private fun queryTopPackage(): String? {
+        val usm = getSystemService(USAGE_STATS_SERVICE) as? UsageStatsManager ?: return null
+        val endTime = System.currentTimeMillis()
+        val startTime = endTime - 15_000L
+        val events = usm.queryEvents(startTime, endTime) ?: return null
+        val event = UsageEvents.Event()
+        var topPkg: String? = null
+        while (events.hasNextEvent()) {
+            events.getNextEvent(event)
+            @Suppress("DEPRECATION")
+            if (event.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND) {
+                topPkg = event.packageName
+            }
+        }
+        return topPkg
     }
 
     private fun refreshCacheInBackground(cacheFile: File) {
@@ -176,6 +252,7 @@ class TunnelVpnService : VpnService() {
     private fun stopTunnel() {
         isRunning = false
         isReady = false
+        mainHandler.removeCallbacks(usageWatcher)
         try {
             boxService?.close()
             boxService = null
@@ -213,6 +290,16 @@ class TunnelVpnService : VpnService() {
             manager.createNotificationChannel(channel)
         }
 
+        val stopIntent = Intent(this, TunnelVpnService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            0,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
@@ -225,6 +312,9 @@ class TunnelVpnService : VpnService() {
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_tunnel)
             .setOngoing(true)
+            .addAction(
+                Notification.Action.Builder(null, "Остановить", stopPendingIntent).build()
+            )
             .build()
 
         startForeground(NOTIFICATION_ID, notification)
