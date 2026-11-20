@@ -261,23 +261,33 @@ class TunnelVpnService : VpnService() {
     }
 
     private fun stopTunnel() {
+        if (!isRunning && boxService == null && tunInterface == null) return
         isRunning = false
         isReady = false
         mainHandler.removeCallbacks(usageWatcher)
-        try {
-            boxService?.close()
-            boxService = null
-        } catch (e: Exception) {
-            Log.e(TAG, "Ошибка остановки boxService", e)
-        }
-        try {
-            tunInterface?.close()
-            tunInterface = null
-        } catch (e: Exception) {
-            Log.e(TAG, "Ошибка закрытия TUN", e)
-        }
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+
+        val serviceToClose = boxService
+        val tunToClose = tunInterface
+        boxService = null
+        tunInterface = null
+
+        Thread {
+            try {
+                serviceToClose?.close()
+            } catch (e: Exception) {
+                Log.e(TAG, "Ошибка остановки boxService", e)
+            }
+            try {
+                tunToClose?.close()
+            } catch (e: Exception) {
+                Log.e(TAG, "Ошибка закрытия TUN", e)
+            }
+            stopSelf()
+            // Гарантированно освобождаем все дескрипторы tun0, если libbox их продублировал
+            Thread.sleep(200)
+            Process.killProcess(Process.myPid())
+        }.start()
     }
 
     override fun onRevoke() {
