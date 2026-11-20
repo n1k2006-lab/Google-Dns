@@ -6,8 +6,16 @@ import android.app.NotificationManager
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import android.widget.Toast
+import io.nekohasekai.libbox.BoxService
+import io.nekohasekai.libbox.Libbox
+import io.nekohasekai.libbox.PlatformInterface
+import io.nekohasekai.libbox.SetupOptions
+import java.lang.reflect.Proxy
 
 class TunnelVpnService : VpnService() {
 
@@ -21,9 +29,16 @@ class TunnelVpnService : VpnService() {
         @Volatile
         var isRunning: Boolean = false
             private set
+
+        @Volatile
+        private var cachedConfig: String? = null
+        @Volatile
+        private var lastFetchTime: Long = 0L
     }
 
+    private var boxService: BoxService? = null
     private var tunInterface: ParcelFileDescriptor? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -35,48 +50,95 @@ class TunnelVpnService : VpnService() {
 
     private fun startTunnel() {
         if (isRunning) return
+        isRunning = true
+        startForegroundNotification("Загрузка узлов и запуск...")
 
-        startForegroundNotification()
+        Thread {
+            try {
+                val now = System.currentTimeMillis()
+                val source = Prefs.getProxyUri(this)
+                if (cachedConfig == null || now - lastFetchTime > 30 * 60 * 1000L) {
+                    cachedConfig = SubscriptionParser.fetchAndBuildConfig(source)
+                    lastFetchTime = now
+                }
 
-        try {
-            val builder = Builder()
-                .setSession("GoogleAutoTunnel")
-                .setMtu(1500)
-                .addAddress("172.19.0.1", 30)
-                .addRoute("0.0.0.0", 0)
-                .addDnsServer("1.1.1.1")
+                val setupOptions = SetupOptions().apply {
+                    basePath = filesDir.path
+                    workingPath = filesDir.path
+                    tempPath = cacheDir.path
+                }
+                Libbox.setup(setupOptions)
 
-            // Жёстко ограничиваем туннель только целевыми пакетами (Google / Gemini).
-            // Binance, банки и остальные приложения идут напрямую.
-            val targetPackages = Prefs.getTargetPackages(this)
-            for (pkg in targetPackages) {
-                try {
-                    builder.addAllowedApplication(pkg)
-                } catch (e: Exception) {
-                    Log.w(TAG, "Пакет не установлен: $pkg")
+                val platformInterface = createPlatformProxy()
+                boxService = Libbox.newService(cachedConfig!!, platformInterface)
+                boxService?.start()
+
+                startForegroundNotification("Туннель активен (urltest · только Google)")
+            } catch (e: Exception) {
+                Log.e(TAG, "Ошибка запуска libbox", e)
+                mainHandler.post {
+                    Toast.makeText(applicationContext, "Ошибка туннеля: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+                stopTunnel()
+            }
+        }.start()
+    }
+
+    private fun createPlatformProxy(): PlatformInterface {
+        return Proxy.newProxyInstance(
+            PlatformInterface::class.java.classLoader,
+            arrayOf(PlatformInterface::class.java)
+        ) { _, method, args ->
+            when (method.name) {
+                "autoDetectInterfaceControl" -> {
+                    val fd = (args?.get(0) as? Number)?.toInt() ?: -1
+                    if (fd >= 0) protect(fd)
+                    null
+                }
+                "openTun" -> openTunInterface()
+                "usePlatformAutoDetectInterfaceControl" -> true
+                "useProcFS" -> false
+                "underNetworkExtension" -> false
+                "includeAllNetworks" -> false
+                else -> when (method.returnType) {
+                    Boolean::class.javaPrimitiveType -> false
+                    Int::class.javaPrimitiveType -> 0
+                    Long::class.javaPrimitiveType -> 0L
+                    else -> null
                 }
             }
+        } as PlatformInterface
+    }
 
-            tunInterface = builder.establish()
-            if (tunInterface == null) {
-                Log.e(TAG, "VPN разрешение не выдано")
-                stopTunnel()
-                return
+    private fun openTunInterface(): Int {
+        val builder = Builder()
+            .setSession("GoogleAutoTunnel")
+            .setMtu(1500)
+            .addAddress("172.19.0.1", 30)
+            .addRoute("0.0.0.0", 0)
+            .addDnsServer("1.1.1.1")
+
+        val targetPackages = Prefs.getTargetPackages(this)
+        for (pkg in targetPackages) {
+            try {
+                builder.addAllowedApplication(pkg)
+            } catch (e: Exception) {
+                Log.w(TAG, "Пакет не найден: $pkg")
             }
-
-            isRunning = true
-            val proxyUri = Prefs.getProxyUri(this)
-            Log.i(TAG, "TUN интерфейс поднят (fd=${tunInterface?.fd}), proxyUri задан: ${proxyUri.isNotEmpty()}")
-
-            // При подключении libbox.aar сюда передаётся tunInterface!!.fd и JSON-конфиг sing-box.
-        } catch (e: Exception) {
-            Log.e(TAG, "Ошибка запуска туннеля", e)
-            stopTunnel()
         }
+
+        tunInterface = builder.establish() ?: throw IllegalStateException("Нет VPN-разрешения")
+        return tunInterface!!.fd
     }
 
     private fun stopTunnel() {
         isRunning = false
+        try {
+            boxService?.close()
+            boxService = null
+        } catch (e: Exception) {
+            Log.e(TAG, "Ошибка остановки boxService", e)
+        }
         try {
             tunInterface?.close()
             tunInterface = null
@@ -97,7 +159,7 @@ class TunnelVpnService : VpnService() {
         super.onDestroy()
     }
 
-    private fun startForegroundNotification() {
+    private fun startForegroundNotification(text: String) {
         val manager = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
@@ -116,8 +178,8 @@ class TunnelVpnService : VpnService() {
         }
 
         val notification = builder
-            .setContentTitle("Google Auto-Tunnel активен")
-            .setContentText("Туннель работает только для выбранных приложений")
+            .setContentTitle("Google Auto-Tunnel")
+            .setContentText(text)
             .setSmallIcon(R.drawable.ic_tunnel)
             .setOngoing(true)
             .build()

@@ -19,6 +19,23 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.4'
+
+      - name: Build libbox.aar (arm64)
+        run: |
+          export ANDROID_HOME=${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}
+          export ANDROID_NDK_HOME=$(ls -d$ANDROID_HOME/ndk/* | sort -V | tail -n 1)
+          echo "Using NDK: $ANDROID_NDK_HOME"
+          go install -v github.com/sagernet/gomobile/cmd/gomobile@v0.1.3
+          go install -v github.com/sagernet/gomobile/cmd/gobind@v0.1.3
+          gomobile init
+          git clone --depth 1 --branch v1.10.7 https://github.com/SagerNet/sing-box.git /tmp/sing-box
+          cd /tmp/sing-box
+          gomobile bind -v -androidapi 26 -target=android/arm64 -tags="with_gvisor,with_quic,with_utls,with_reality_server" -o "$GITHUB_WORKSPACE/app/libs/libbox.aar" ./experimental/libbox
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:

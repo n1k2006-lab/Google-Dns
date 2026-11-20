@@ -11,6 +11,9 @@ object Prefs {
     const val MODE_V2RAYNG = "v2rayng"
     const val MODE_BUILTIN = "builtin"
 
+    const val DEFAULT_SUB_URL =
+        "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/vless.txt"
+
     val DEFAULT_PACKAGES = listOf(
         "com.google.android.googlequicksearchbox",
         "com.google.android.apps.bard"
@@ -18,7 +21,7 @@ object Prefs {
 
     fun getMode(context: Context): String {
         return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_MODE, MODE_V2RAYNG) ?: MODE_V2RAYNG
+            .getString(KEY_MODE, MODE_BUILTIN) ?: MODE_BUILTIN
     }
 
     fun setMode(context: Context, mode: String) {
@@ -42,8 +45,9 @@ object Prefs {
     }
 
     fun getProxyUri(context: Context): String {
-        return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_PROXY_URI, "") ?: ""
+        val saved = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_PROXY_URI, null)
+        return if (saved.isNullOrBlank()) DEFAULT_SUB_URL else saved
     }
 
     fun setProxyUri(context: Context, uri: String) {
