@@ -34,7 +34,7 @@ jobs:
           gomobile init
           git clone --depth 1 --branch v1.10.7 https://github.com/SagerNet/sing-box.git /tmp/sing-box
           cd /tmp/sing-box
-          gomobile bind -v -androidapi 26 -target=android/arm64 -tags="with_gvisor,with_quic,with_utls,with_reality_server" -o "$GITHUB_WORKSPACE/app/libs/libbox.aar" ./experimental/libbox
+          gomobile bind -v -androidapi 26 -target=android/arm64 -javapkg=io.nekohasekai -tags="with_gvisor,with_quic,with_utls,with_reality_server" -o "$GITHUB_WORKSPACE/app/libs/libbox.aar" ./experimental/libbox
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
