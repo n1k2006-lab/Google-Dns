@@ -1,4 +1,9 @@
 package com.example.googleautotunnel
+import java.io.File
+import android.widget.CheckBox
+import android.text.TextWatcher
+import android.text.Editable
+import android.app.AlertDialog
 import android.view.ViewGroup
 import android.os.PowerManager
 import android.net.Uri
@@ -39,7 +44,10 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         requestNotificationPermissionIfNeeded()
         requestIgnoreBatteryOptimizationIfNeeded()
-        window.decorView.post { setupStopModeSelector() }
+        window.decorView.post {
+            setupStopModeSelector()
+            setupExtraControls()
+        }
 
         val scroll = ScrollView(this)
         val layout = LinearLayout(this).apply {
@@ -288,4 +296,167 @@ class MainActivity : AppCompatActivity() {
         container.addView(title)
         container.addView(group)
     }
+
+    private fun findVerticalContainer(view: View): LinearLayout? {
+        if (view is LinearLayout && view.orientation == LinearLayout.VERTICAL) return view
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                val found = findVerticalContainer(view.getChildAt(i))
+                if (found != null) return found
+            }
+        }
+        return null
+    }
+
+    private fun hideLegacyViews(view: View) {
+        if (view is TextView) {
+            val t = view.text?.toString() ?: ""
+            if (t.contains("v2rayNG", ignoreCase = true) ||
+                t.contains("СПЕЦВОЗМОЖНОСТ", ignoreCase = true) ||
+                t.contains("Режим работы:", ignoreCase = true) ||
+                t.contains("Встроенный TunnelVpnService", ignoreCase = true)
+            ) {
+                view.visibility = View.GONE
+            }
+        }
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                hideLegacyViews(view.getChildAt(i))
+            }
+        }
+    }
+
+    private fun findPackagesEditText(view: View): EditText? {
+        if (view is EditText) {
+            val t = view.text?.toString() ?: ""
+            if (t.contains("com.google.") || (!t.startsWith("http") && !t.startsWith("vless"))) {
+                return view
+            }
+        }
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                val found = findPackagesEditText(view.getChildAt(i))
+                if (found != null) return found
+            }
+        }
+        return null
+    }
+
+    private fun findSaveButton(view: View): Button? {
+        if (view is Button && view.text?.toString()?.contains("СОХРАНИТЬ", ignoreCase = true) == true) {
+            return view
+        }
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                val found = findSaveButton(view.getChildAt(i))
+                if (found != null) return found
+            }
+        }
+        return null
+    }
+
+    private fun setupExtraControls() {
+        val root = findViewById<ViewGroup>(android.R.id.content) ?: return
+        hideLegacyViews(root)
+
+        val container = findVerticalContainer(root) ?: return
+
+        val btnPickApps = Button(this).apply {
+            text = "ВЫБРАТЬ ПРИЛОЖЕНИЯ (ГАЛОЧКАМИ)"
+            setOnClickListener { showAppPickerDialog(root) }
+        }
+
+        val btnRefreshNodes = Button(this).apply {
+            text = "ОБНОВИТЬ БАЗУ СЕРВЕРОВ СЕЙЧАС"
+            setOnClickListener {
+                File(filesDir, "singbox_config_v11.json").delete()
+                getSharedPreferences(TunnelVpnService.PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .remove("last_node")
+                    .apply()
+                Toast.makeText(this@MainActivity, "Кэш серверов очищен. Перезапустите VPN.", Toast.LENGTH_SHORT).show()
+                if (TunnelVpnService.isRunning) {
+                    startService(Intent(this@MainActivity, TunnelVpnService::class.java).apply {
+                        action = TunnelVpnService.ACTION_STOP
+                    })
+                }
+            }
+        }
+
+        container.addView(btnPickApps)
+        container.addView(btnRefreshNodes)
+    }
+
+    private fun showAppPickerDialog(root: ViewGroup) {
+        val pkgInput = findPackagesEditText(root)
+        val selected = (pkgInput?.text?.toString() ?: "")
+            .lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toMutableSet()
+
+        val pm = packageManager
+        val apps = pm.getInstalledApplications(0)
+            .filter { pm.getLaunchIntentForPackage(it.packageName) != null || it.packageName in selected }
+            .map { it.packageName to pm.getApplicationLabel(it).toString() }
+            .distinctBy { it.first }
+            .sortedWith(compareByDescending<Pair<String, String>> { it.first in selected }.thenBy { it.second.lowercase() })
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(32, 16, 32, 16)
+        }
+
+        val searchBox = EditText(this).apply {
+            hint = "Поиск приложения..."
+        }
+        container.addView(searchBox)
+
+        val listLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val scroll = ScrollView(this).apply {
+            addView(listLayout)
+        }
+        container.addView(scroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            900
+        ))
+
+        fun renderList(query: String) {
+            listLayout.removeAllViews()
+            val q = query.trim().lowercase()
+            for ((pkg, label) in apps) {
+                if (q.isNotEmpty() && !label.lowercase().contains(q) && !pkg.lowercase().contains(q)) continue
+                val cb = CheckBox(this).apply {
+                    text = "$label\n$pkg"
+                    isChecked = pkg in selected
+                    setOnCheckedChangeListener { _, isChecked ->
+                        if (isChecked) selected.add(pkg) else selected.remove(pkg)
+                    }
+                }
+                listLayout.addView(cb)
+            }
+        }
+
+        renderList("")
+        searchBox.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                renderList(s?.toString() ?: "")
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        AlertDialog.Builder(this)
+            .setTitle("Приложения для туннеля")
+            .setView(container)
+            .setPositiveButton("Сохранить") { _, _ ->
+                pkgInput?.setText(selected.joinToString("\n"))
+                findSaveButton(root)?.performClick()
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
 }
+
