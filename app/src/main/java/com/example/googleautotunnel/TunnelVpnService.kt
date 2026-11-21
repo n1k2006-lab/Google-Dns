@@ -13,6 +13,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
@@ -42,7 +43,7 @@ class TunnelVpnService : VpnService() {
         const val ACTION_SWITCH_SERVER = "com.example.googleautotunnel.SWITCH_SERVER"
         private const val CHANNEL_ID = "tunnel_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val CACHE_FILE_NAME = "singbox_config_v5.json"
+        private const val CACHE_FILE_NAME = "singbox_config_v6.json"
         private const val REFRESH_INTERVAL_MS = 30 * 60 * 1000L
         private const val WATCHER_START_DELAY_MS = 5000L
         private const val WATCHER_POLL_MS = 5000L
@@ -185,7 +186,11 @@ class TunnelVpnService : VpnService() {
         if (!networkCallbackRegistered) {
             try {
                 val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager
-                cm?.registerNetworkCallback(NetworkRequest.Builder().build(), networkCallback)
+                val req = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build()
+                cm?.registerNetworkCallback(req, networkCallback)
                 networkCallbackRegistered = true
             } catch (e: Exception) {
                 Log.w(TAG, "Не удалось подписаться на смену сети", e)
@@ -241,7 +246,7 @@ class TunnelVpnService : VpnService() {
                         Prefs.getProxyUri(this),
                         Prefs.FALLBACK_SUB_URLS
                     )
-                    cacheFile.writeText(result.configJson)
+                    writeCacheAtomically(cacheFile, result.configJson)
                     Prefs.setLastFetchTime(this, now)
                     Prefs.setLastNodeCount(this, result.nodeCount)
                     configJson = result.configJson
@@ -285,20 +290,28 @@ class TunnelVpnService : VpnService() {
                 val proxyGroup = proxies.optJSONObject("proxy") ?: return@Thread
                 val allArr = proxyGroup.optJSONArray("all") ?: return@Thread
 
-                val nodes = mutableListOf<String>()
+                val allNodes = mutableListOf<String>()
                 for (i in 0 until allArr.length()) {
                     val name = allArr.optString(i, "")
-                    if (name.isNotEmpty() && name != "auto") nodes.add(name)
+                    if (name.isNotEmpty() && name != "auto") allNodes.add(name)
                 }
-                if (nodes.isEmpty()) return@Thread
+                if (allNodes.isEmpty()) return@Thread
+
+                val aliveNodes = allNodes
+                    .map { it to getLastDelay(proxies.optJSONObject(it)) }
+                    .filter { it.second > 0 }
+                    .sortedBy { it.second }
+                    .map { it.first }
+
+                val candidates = if (aliveNodes.isNotEmpty()) aliveNodes else allNodes
 
                 var current = proxyGroup.optString("now", "")
                 if (current == "auto") {
                     current = proxies.optJSONObject("auto")?.optString("now", "") ?: ""
                 }
 
-                val currentIdx = nodes.indexOf(current)
-                val nextNode = nodes[(currentIdx + 1) % nodes.size]
+                val currentIdx = candidates.indexOf(current)
+                val nextNode = candidates[(currentIdx + 1) % candidates.size]
 
                 clashPut("/proxies/proxy", """{"name":"$nextNode"}""")
                 clashDelete("/connections")
@@ -424,6 +437,15 @@ class TunnelVpnService : VpnService() {
         return topPkg
     }
 
+    private fun writeCacheAtomically(cacheFile: File, content: String) {
+        val tmpFile = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
+        tmpFile.writeText(content)
+        if (!tmpFile.renameTo(cacheFile)) {
+            cacheFile.writeText(content)
+            tmpFile.delete()
+        }
+    }
+
     private fun refreshCacheInBackground(cacheFile: File) {
         Thread {
             try {
@@ -431,7 +453,7 @@ class TunnelVpnService : VpnService() {
                     Prefs.getProxyUri(this),
                     Prefs.FALLBACK_SUB_URLS
                 )
-                cacheFile.writeText(result.configJson)
+                writeCacheAtomically(cacheFile, result.configJson)
                 Prefs.setLastFetchTime(this, System.currentTimeMillis())
                 Prefs.setLastNodeCount(this, result.nodeCount)
                 Log.i(TAG, "Фоновое обновление базы успешно: ${result.nodeCount} узлов")
@@ -473,7 +495,9 @@ class TunnelVpnService : VpnService() {
             .setSession("GoogleAutoTunnel")
             .setMtu(1500)
             .addAddress("172.19.0.1", 30)
+            .addAddress("fdfe:dcba:9876::1", 126)
             .addRoute("0.0.0.0", 0)
+            .addRoute("::", 0)
             .addDnsServer("1.1.1.1")
 
         val targetPackages = Prefs.getTargetPackages(this)

@@ -136,6 +136,7 @@ object SubscriptionParser {
                 })
             })
             put("dns", JSONObject().apply {
+                put("strategy", "ipv4_only")
                 put("servers", JSONArray().apply {
                     put(JSONObject().put("tag", "remote").put("address", "1.1.1.1").put("detour", "proxy"))
                 })
@@ -145,6 +146,7 @@ object SubscriptionParser {
                     put("type", "tun")
                     put("tag", "tun-in")
                     put("inet4_address", "172.19.0.1/30")
+                    put("inet6_address", "fdfe:dcba:9876::1/126")
                     put("mtu", 1500)
                     put("auto_route", true)
                     put("stack", "gvisor")
