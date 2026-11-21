@@ -1,4 +1,5 @@
 package com.example.googleautotunnel
+import android.view.View
 import java.io.File
 import android.widget.CheckBox
 import android.text.TextWatcher

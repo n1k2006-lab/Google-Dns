@@ -735,14 +735,14 @@ class TunnelVpnService : VpnService() {
                 if (oldFav == current) {
                     prefs.edit().remove(KEY_FAVORITE_NODE).apply()
                     val clean = lastNotifText.removePrefix("★ ")
-                    updateNotification(clean)
+                    startForegroundNotification(clean)
                 } else {
                     prefs.edit()
                         .putString(KEY_FAVORITE_NODE, current)
                         .putString("last_node", current)
                         .apply()
                     val starred = if (lastNotifText.startsWith("★ ")) lastNotifText else "★ $lastNotifText"
-                    updateNotification(starred)
+                    startForegroundNotification(starred)
                 }
             } catch (_: Exception) {}
         }.start()
