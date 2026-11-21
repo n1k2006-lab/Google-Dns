@@ -1,4 +1,6 @@
 package com.example.googleautotunnel
+import android.content.pm.PackageManager
+import android.Manifest
 
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Context
@@ -32,6 +34,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestNotificationPermissionIfNeeded()
 
         val scroll = ScrollView(this)
         val layout = LinearLayout(this).apply {
@@ -180,5 +183,13 @@ class MainActivity : AppCompatActivity() {
         val vpnPerm = if (VpnService.prepare(this) == null) "ВЫДАНО" else "НЕТ"
         val vpnState = if (TunnelVpnService.isRunning) "АКТИВЕН" else "ОСТАНОВЛЕН"
         statusText.text = "Спецвозможности: $accStatus\nVPN-разрешение: $vpnPerm\nВстроенный TUN: $vpnState"
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1002)
+            }
+        }
     }
 }
