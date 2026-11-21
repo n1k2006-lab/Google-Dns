@@ -274,8 +274,11 @@ class TunnelVpnService : VpnService() {
         if (fav.isNotEmpty()) {
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString("last_node", fav).apply()
         } // sync-favorite-on-start
+        applyAdBlockDnsIfNeeded()
         startForegroundNotification("Запуск туннеля...")
+        startProMonitor()
         TunnelTileService.requestUpdate(this)
+        TunnelWidgetProvider.requestUpdate(this)
 
         Thread {
             try {
@@ -606,8 +609,10 @@ class TunnelVpnService : VpnService() {
         isRunning = false
         isReady = false
         unregisterSystemWatchers()
+        stopProMonitor()
         stopForeground(STOP_FOREGROUND_REMOVE)
         TunnelTileService.requestUpdate(this)
+        TunnelWidgetProvider.requestUpdate(this)
 
         val serviceToClose = boxService
         val tunToClose = tunInterface
@@ -747,5 +752,109 @@ class TunnelVpnService : VpnService() {
             } catch (_: Exception) {}
         }.start()
     }
+
+    @Volatile private var proMonitorActive = false
+    private var proMonitorThread: Thread? = null
+    private var baseNotifLine: String = "Туннель активен"
+
+    private fun formatSpeed(bytesPerSec: Long): String {
+        val kb = bytesPerSec / 1024.0
+        return if (kb >= 1024.0) String.format("%.1f МБ/с", kb / 1024.0)
+        else String.format("%.0f КБ/с", kb)
+    }
+
+    private fun applyAdBlockDnsIfNeeded() {
+        val adBlock = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean("adblock_dns", false)
+        val cfgFile = java.io.File(filesDir, "singbox_config_v11.json")
+        if (!cfgFile.exists()) return
+        try {
+            var json = cfgFile.readText()
+            if (adBlock) {
+                json = json.replace("https://dns.google/dns-query", "94.140.14.14")
+                    .replace("https://1.1.1.1/dns-query", "94.140.14.14")
+                    .replace("\"8.8.8.8\"", "\"94.140.14.14\"")
+                    .replace("\"1.1.1.1\"", "\"94.140.14.14\"")
+            }
+            cfgFile.writeText(json)
+        } catch (_: Exception) {}
+    }
+
+    private fun startProMonitor() {
+        stopProMonitor()
+        proMonitorActive = true
+        proMonitorThread = Thread {
+            var prevRx = android.net.TrafficStats.getTotalRxBytes()
+            var prevTx = android.net.TrafficStats.getTotalTxBytes()
+            var lastPingMs = -1
+            var failCount = 0
+            var tick = 0
+
+            while (proMonitorActive && isRunning) {
+                try {
+                    Thread.sleep(3000)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                if (!proMonitorActive || !isRunning) break
+
+                val curRx = android.net.TrafficStats.getTotalRxBytes()
+                val curTx = android.net.TrafficStats.getTotalTxBytes()
+                val rxRate = ((curRx - prevRx).coerceAtLeast(0L)) / 3L
+                val txRate = ((curTx - prevTx).coerceAtLeast(0L)) / 3L
+                prevRx = curRx
+                prevTx = curTx
+
+                tick++
+                if (tick % 5 == 0) {
+                    val pm = getSystemService(POWER_SERVICE) as? android.os.PowerManager
+                    val screenOn = pm?.isInteractive ?: true
+                    if (screenOn) {
+                        try {
+                            val url = java.net.URL("http://127.0.0.1:9090/proxies/proxy/delay?timeout=3000&url=http://www.gstatic.com/generate_204")
+                            val conn = url.openConnection() as java.net.HttpURLConnection
+                            conn.connectTimeout = 3500
+                            conn.readTimeout = 3500
+                            if (conn.responseCode == 200) {
+                                val body = conn.inputStream.bufferedReader().readText()
+                                lastPingMs = org.json.JSONObject(body).optInt("delay", -1)
+                                failCount = 0
+                            } else {
+                                failCount++
+                            }
+                            conn.disconnect()
+                        } catch (_: Exception) {
+                            failCount++
+                        }
+
+                        if (failCount >= 2) {
+                            failCount = 0
+                            lastPingMs = -1
+                            try {
+                                startService(Intent(this, TunnelVpnService::class.java).apply {
+                                    action = ACTION_SWITCH_SERVER
+                                })
+                            } catch (_: Exception) {}
+                        }
+                    }
+                }
+
+                val pingStr = if (lastPingMs > 0) " | ${lastPingMs} мс" else ""
+                val statsLine = "↓ ${formatSpeed(rxRate)} ↑ ${formatSpeed(txRate)}$pingStr"
+                val base = lastNotifText.substringBefore("\n")
+                if (base.isNotEmpty() && !base.startsWith("↓ ")) {
+                    baseNotifLine = base
+                }
+                startForegroundNotification("$baseNotifLine\n$statsLine")
+            }
+        }
+        proMonitorThread?.start()
+    }
+
+    private fun stopProMonitor() {
+        proMonitorActive = false
+        proMonitorThread?.interrupt()
+        proMonitorThread = null
+    }
 }
+
 

@@ -386,6 +386,7 @@ class MainActivity : AppCompatActivity() {
 
         container.addView(btnPickApps)
         container.addView(btnRefreshNodes)
+        setupProControls(root, container)
     }
 
     private fun showAppPickerDialog(root: ViewGroup) {
@@ -459,5 +460,80 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton("Отмена", null)
             .show()
     }
+
+    private fun setupProControls(root: ViewGroup, container: LinearLayout) {
+        val prefs = getSharedPreferences(TunnelVpnService.PREFS_NAME, MODE_PRIVATE)
+
+        val cbAdBlock = CheckBox(this).apply {
+            text = "Блокировка рекламы (AdGuard DNS)"
+            isChecked = prefs.getBoolean("adblock_dns", false)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean("adblock_dns", checked).apply()
+                File(filesDir, "singbox_config_v11.json").delete()
+                Toast.makeText(
+                    this@MainActivity,
+                    if (checked) "AdGuard DNS включён (перезапустите VPN)" else "Обычный DNS (перезапустите VPN)",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+        val btnBackup = Button(this).apply {
+            text = "ЭКСПОРТ / ИМПОРТ НАСТРОЕК (JSON)"
+            setOnClickListener { showBackupDialog(root) }
+        }
+
+        container.addView(cbAdBlock)
+        container.addView(btnBackup)
+    }
+
+    private fun showBackupDialog(root: ViewGroup) {
+        val prefs = getSharedPreferences(TunnelVpnService.PREFS_NAME, MODE_PRIVATE)
+        val pkgInput = findPackagesEditText(root)
+
+        val exportObj = org.json.JSONObject().apply {
+            put("packages", pkgInput?.text?.toString() ?: "")
+            put("favorite_node", prefs.getString(TunnelVpnService.KEY_FAVORITE_NODE, "") ?: "")
+            put("adblock_dns", prefs.getBoolean("adblock_dns", false))
+            put("stop_mode", prefs.getString("stop_mode", "screen_off") ?: "screen_off")
+        }
+
+        val input = EditText(this).apply {
+            setText(exportObj.toString(2))
+            minLines = 6
+            maxLines = 12
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Экспорт / Импорт (JSON)")
+            .setView(input)
+            .setNeutralButton("Копировать") { _, _ ->
+                val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("vpn_backup", input.text.toString()))
+                Toast.makeText(this, "Настройки скопированы", Toast.LENGTH_SHORT).show()
+            }
+            .setPositiveButton("Импортировать") { _, _ ->
+                try {
+                    val obj = org.json.JSONObject(input.text.toString())
+                    val pkgs = obj.optString("packages", "")
+                    if (pkgs.isNotEmpty()) {
+                        pkgInput?.setText(pkgs)
+                        findSaveButton(root)?.performClick()
+                    }
+                    prefs.edit()
+                        .putString(TunnelVpnService.KEY_FAVORITE_NODE, obj.optString("favorite_node", ""))
+                        .putBoolean("adblock_dns", obj.optBoolean("adblock_dns", false))
+                        .putString("stop_mode", obj.optString("stop_mode", "screen_off"))
+                        .apply()
+                    File(filesDir, "singbox_config_v11.json").delete()
+                    Toast.makeText(this, "Настройки восстановлены", Toast.LENGTH_SHORT).show()
+                } catch (e: Exception) {
+                    Toast.makeText(this, "Ошибка JSON: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("Закрыть", null)
+            .show()
+    }
 }
+
 
