@@ -43,7 +43,7 @@ class TunnelVpnService : VpnService() {
         const val ACTION_SWITCH_SERVER = "com.example.googleautotunnel.SWITCH_SERVER"
         private const val CHANNEL_ID = "tunnel_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val CACHE_FILE_NAME = "singbox_config_v6.json"
+        private const val CACHE_FILE_NAME = "singbox_config_v7.json"
         private const val REFRESH_INTERVAL_MS = 30 * 60 * 1000L
         private const val WATCHER_START_DELAY_MS = 5000L
         private const val WATCHER_POLL_MS = 5000L
@@ -495,9 +495,7 @@ class TunnelVpnService : VpnService() {
             .setSession("GoogleAutoTunnel")
             .setMtu(1500)
             .addAddress("172.19.0.1", 30)
-            .addAddress("fdfe:dcba:9876::1", 126)
             .addRoute("0.0.0.0", 0)
-            .addRoute("::", 0)
             .addDnsServer("1.1.1.1")
 
         val targetPackages = Prefs.getTargetPackages(this)

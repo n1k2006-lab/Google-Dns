@@ -56,7 +56,7 @@ object SubscriptionParser {
                     val code = detectCountryCode(line)
                     if (code != null) {
                         collected.add(code to line)
-                    } else if (fallbackLines.size < 30) {
+                    } else if (fallbackLines.size < MAX_NODES) {
                         fallbackLines.add(line)
                     }
                 }
@@ -80,7 +80,7 @@ object SubscriptionParser {
             index++
         }
 
-        if (nodeTags.length() < 5) {
+        if (nodeTags.length() < MAX_NODES) {
             for (line in fallbackLines) {
                 if (index >= MAX_NODES) break
                 val tag = "EU-$index"
@@ -146,7 +146,6 @@ object SubscriptionParser {
                     put("type", "tun")
                     put("tag", "tun-in")
                     put("inet4_address", "172.19.0.1/30")
-                    put("inet6_address", "fdfe:dcba:9876::1/126")
                     put("mtu", 1500)
                     put("auto_route", true)
                     put("stack", "gvisor")
