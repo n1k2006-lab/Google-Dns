@@ -25,8 +25,7 @@ object SubscriptionParser {
         "россия", "москва", "питер", "беларусь", "минск", "китай", "гонконг"
     )
     private val blockedCodeRegex = Regex(
-        "(?<![a-zA-Z])(RU|BY|CN|HK|IR)(?![a-zA-Z])",
-        RegexOption.IGNORE_CASE
+        "(?<![a-zA-Z])(RU|BY|CN|HK|IR)(?![a-zA-Z])"
     )
     private val blockedTlds = listOf(".ru", ".by", ".cn", ".hk", ".ir")
 

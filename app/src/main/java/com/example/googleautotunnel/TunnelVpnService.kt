@@ -45,7 +45,7 @@ class TunnelVpnService : VpnService() {
         const val ACTION_SWITCH_SERVER = "com.example.googleautotunnel.SWITCH_SERVER"
         private const val CHANNEL_ID = "tunnel_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val CACHE_FILE_NAME = "singbox_config_v9.json"
+        private const val CACHE_FILE_NAME = "singbox_config_v10.json"
         private const val REFRESH_INTERVAL_MS = 30 * 60 * 1000L
         private const val WATCHER_START_DELAY_MS = 5000L
         private const val WATCHER_POLL_MS = 5000L
@@ -317,6 +317,10 @@ class TunnelVpnService : VpnService() {
 
                 clashPut("/proxies/proxy", """{"name":"$nextNode"}""")
                 clashDelete("/connections")
+                getSharedPreferences("tunnel_prefs", MODE_PRIVATE)
+                    .edit()
+                    .putString("last_node", nextNode)
+                    .apply()
 
                 val delay = getLastDelay(proxies.optJSONObject(nextNode))
                 val label = formatNodeLabel(nextNode, delay)
@@ -338,9 +342,24 @@ class TunnelVpnService : VpnService() {
                 val proxiesJson = clashGet("/proxies") ?: return@Thread
                 val proxies = JSONObject(proxiesJson).optJSONObject("proxies") ?: return@Thread
 
-                var nodeTag = proxies.optJSONObject("proxy")?.optString("now", "") ?: ""
-                if (nodeTag == "auto") {
-                    nodeTag = proxies.optJSONObject("auto")?.optString("now", "") ?: ""
+                val savedNode = getSharedPreferences("tunnel_prefs", MODE_PRIVATE)
+                    .getString("last_node", null)
+
+                var nodeTag = ""
+                if (!savedNode.isNullOrEmpty() && proxies.has(savedNode)) {
+                    val savedDelay = getLastDelay(proxies.optJSONObject(savedNode))
+                    if (savedDelay > 0) {
+                        clashPut("/proxies/proxy", """{"name":"$savedNode"}""")
+                        clashDelete("/connections")
+                        nodeTag = savedNode
+                    }
+                }
+
+                if (nodeTag.isEmpty()) {
+                    nodeTag = proxies.optJSONObject("proxy")?.optString("now", "") ?: ""
+                    if (nodeTag == "auto") {
+                        nodeTag = proxies.optJSONObject("auto")?.optString("now", "") ?: ""
+                    }
                 }
                 if (nodeTag.isEmpty()) return@Thread
 
