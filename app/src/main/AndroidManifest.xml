@@ -12,6 +12,7 @@
     </queries>
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
     <application
+        android:usesCleartextTraffic="true"
         android:allowBackup="true"
         android:icon="@drawable/ic_tunnel"
         android:label="@string/app_name"

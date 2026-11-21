@@ -36,8 +36,8 @@ object SubscriptionParser {
             listOf(primarySource)
         }
 
-        val plCollected = LinkedHashSet<String>()
-        val otherCollected = LinkedHashSet<String>()
+        val collected = LinkedHashSet<Pair<String, String>>()
+        val fallbackLines = LinkedHashSet<String>()
         var lastError: Exception? = null
 
         for (src in sources) {
@@ -53,99 +53,66 @@ object SubscriptionParser {
                     .filter { it.startsWith("vless://") }
 
                 for (line in allLines) {
-                    val code = detectCountryCode(line) ?: continue
-                    if (code == "PL") {
-                        plCollected.add(line)
-                    } else {
-                        otherCollected.add(line)
+                    val code = detectCountryCode(line)
+                    if (code != null) {
+                        collected.add(code to line)
+                    } else if (fallbackLines.size < 30) {
+                        fallbackLines.add(line)
                     }
                 }
 
-                // Собираем, пока не найдём хотя бы 5 польских и 15 всего (или не пройдут все базы)
-                if (plCollected.size >= 5 && (plCollected.size + otherCollected.size) >= 20) break
+                if (collected.size >= 30) break
             } catch (e: Exception) {
                 lastError = e
             }
         }
 
-        if (plCollected.isEmpty() && otherCollected.isEmpty()) {
-            throw IllegalStateException(lastError?.message ?: "Не удалось загрузить рабочие VLESS-ключи")
-        }
-
         val outbounds = JSONArray()
-        val plTags = JSONArray()
-        val euTags = JSONArray()
+        val nodeTags = JSONArray()
 
         var index = 0
-        // Сначала добавляем все польские (до 25 штук)
-        for (line in plCollected) {
-            if (index >= 25) break
-            val tag = "PL-$index"
-            val node = parseVless(line, tag) ?: continue
-            outbounds.put(node)
-            plTags.put(tag)
-            index++
-        }
-        // Остаток лимита заполняем остальной Европой/США
-        for (line in otherCollected) {
+        for ((code, line) in collected) {
             if (index >= MAX_NODES) break
-            val code = detectCountryCode(line) ?: "EU"
             val tag = "$code-$index"
             val node = parseVless(line, tag) ?: continue
             outbounds.put(node)
-            euTags.put(tag)
+            nodeTags.put(tag)
             index++
         }
 
-        val totalNodes = plTags.length() + euTags.length()
-        if (totalNodes == 0) {
-            throw IllegalStateException("Не найдено ни одного валидного VLESS-ключа")
+        // Если региональных узлов совсем мало, добираем из общего списка
+        if (nodeTags.length() < 5) {
+            for (line in fallbackLines) {
+                if (index >= MAX_NODES) break
+                val tag = "EU-$index"
+                val node = parseVless(line, tag) ?: continue
+                outbounds.put(node)
+                nodeTags.put(tag)
+                index++
+            }
         }
 
-        val selectorOutbounds = JSONArray()
-        val finalOutbounds = JSONArray()
-
-        val hasPl = plTags.length() > 0
-        val hasEu = euTags.length() > 0
-
-        if (hasPl) selectorOutbounds.put("pl_auto")
-        if (hasEu) selectorOutbounds.put("eu_auto")
-
-        val selector = JSONObject().apply {
-            put("type", "selector")
-            put("tag", "proxy")
-            put("outbounds", selectorOutbounds)
-            put("default", if (hasPl) "pl_auto" else "eu_auto")
-        }
-        finalOutbounds.put(selector)
-
-        if (hasPl) {
-            finalOutbounds.put(JSONObject().apply {
-                put("type", "urltest")
-                put("tag", "pl_auto")
-                put("outbounds", plTags)
-                put("url", "https://www.gstatic.com/generate_204")
-                put("interval", "3m")
-                put("tolerance", 50)
-            })
+        if (nodeTags.length() == 0) {
+            throw IllegalStateException(lastError?.message ?: "Не найдено ни одного валидного VLESS-ключа")
         }
 
-        if (hasEu) {
-            finalOutbounds.put(JSONObject().apply {
-                put("type", "urltest")
-                put("tag", "eu_auto")
-                put("outbounds", euTags)
-                put("url", "https://www.gstatic.com/generate_204")
-                put("interval", "3m")
-                put("tolerance", 50)
-            })
+        val urltest = JSONObject().apply {
+            put("type", "urltest")
+            put("tag", "auto")
+            put("outbounds", nodeTags)
+            put("url", "https://www.gstatic.com/generate_204")
+            put("interval", "3m")
+            put("tolerance", 50)
         }
 
-        for (i in 0 until outbounds.length()) {
-            finalOutbounds.put(outbounds.getJSONObject(i))
+        val finalOutbounds = JSONArray().apply {
+            put(urltest)
+            for (i in 0 until outbounds.length()) {
+                put(outbounds.getJSONObject(i))
+            }
+            put(JSONObject().put("type", "direct").put("tag", "direct"))
+            put(JSONObject().put("type", "dns").put("tag", "dns-out"))
         }
-        finalOutbounds.put(JSONObject().put("type", "direct").put("tag", "direct"))
-        finalOutbounds.put(JSONObject().put("type", "dns").put("tag", "dns-out"))
 
         val root = JSONObject().apply {
             put("log", JSONObject().put("level", "warn"))
@@ -156,7 +123,7 @@ object SubscriptionParser {
             })
             put("dns", JSONObject().apply {
                 put("servers", JSONArray().apply {
-                    put(JSONObject().put("tag", "remote").put("address", "1.1.1.1").put("detour", "proxy"))
+                    put(JSONObject().put("tag", "remote").put("address", "1.1.1.1").put("detour", "auto"))
                 })
             })
             put("inbounds", JSONArray().apply {
@@ -169,23 +136,17 @@ object SubscriptionParser {
                     put("stack", "gvisor")
                     put("sniff", true)
                 })
-                put(JSONObject().apply {
-                    put("type", "http")
-                    put("tag", "http-in")
-                    put("listen", "127.0.0.1")
-                    put("listen_port", 2080)
-                })
             })
             put("outbounds", finalOutbounds)
             put("route", JSONObject().apply {
                 put("rules", JSONArray().apply {
                     put(JSONObject().put("protocol", "dns").put("outbound", "dns-out"))
                 })
-                put("final", "proxy")
+                put("final", "auto")
             })
         }
 
-        return ParseResult(root.toString(), totalNodes)
+        return ParseResult(root.toString(), nodeTags.length())
     }
 
     private fun detectCountryCode(uriStr: String): String? {
