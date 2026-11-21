@@ -80,7 +80,6 @@ object SubscriptionParser {
             index++
         }
 
-        // Если региональных узлов совсем мало, добираем из общего списка
         if (nodeTags.length() < 5) {
             for (line in fallbackLines) {
                 if (index >= MAX_NODES) break
@@ -96,6 +95,20 @@ object SubscriptionParser {
             throw IllegalStateException(lastError?.message ?: "Не найдено ни одного валидного VLESS-ключа")
         }
 
+        val selectorOutbounds = JSONArray().apply {
+            put("auto")
+            for (i in 0 until nodeTags.length()) {
+                put(nodeTags.getString(i))
+            }
+        }
+
+        val selector = JSONObject().apply {
+            put("type", "selector")
+            put("tag", "proxy")
+            put("outbounds", selectorOutbounds)
+            put("default", "auto")
+        }
+
         val urltest = JSONObject().apply {
             put("type", "urltest")
             put("tag", "auto")
@@ -106,6 +119,7 @@ object SubscriptionParser {
         }
 
         val finalOutbounds = JSONArray().apply {
+            put(selector)
             put(urltest)
             for (i in 0 until outbounds.length()) {
                 put(outbounds.getJSONObject(i))
@@ -123,7 +137,7 @@ object SubscriptionParser {
             })
             put("dns", JSONObject().apply {
                 put("servers", JSONArray().apply {
-                    put(JSONObject().put("tag", "remote").put("address", "1.1.1.1").put("detour", "auto"))
+                    put(JSONObject().put("tag", "remote").put("address", "1.1.1.1").put("detour", "proxy"))
                 })
             })
             put("inbounds", JSONArray().apply {
@@ -142,7 +156,7 @@ object SubscriptionParser {
                 put("rules", JSONArray().apply {
                     put(JSONObject().put("protocol", "dns").put("outbound", "dns-out"))
                 })
-                put("final", "auto")
+                put("final", "proxy")
             })
         }
 

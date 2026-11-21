@@ -7,7 +7,13 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
@@ -25,8 +31,6 @@ import org.json.JSONObject
 import java.io.File
 import java.lang.reflect.Proxy
 import java.net.HttpURLConnection
-import java.net.InetSocketAddress
-import java.net.Proxy as NetProxy
 import java.net.URL
 
 class TunnelVpnService : VpnService() {
@@ -35,14 +39,15 @@ class TunnelVpnService : VpnService() {
         const val TAG = "TunnelVpnService"
         const val ACTION_START = "com.example.googleautotunnel.START"
         const val ACTION_STOP = "com.example.googleautotunnel.STOP"
+        const val ACTION_SWITCH_SERVER = "com.example.googleautotunnel.SWITCH_SERVER"
         private const val CHANNEL_ID = "tunnel_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val CACHE_FILE_NAME = "singbox_config_v4.json"
-        private const val LOCAL_PROXY_PORT = 2080
+        private const val CACHE_FILE_NAME = "singbox_config_v5.json"
         private const val REFRESH_INTERVAL_MS = 30 * 60 * 1000L
         private const val WATCHER_START_DELAY_MS = 5000L
         private const val WATCHER_POLL_MS = 5000L
         private const val OUTSIDE_TIMEOUT_MS = 60_000L
+        private const val SCREEN_OFF_TIMEOUT_MS = 60_000L
         private const val CLASH_API_BASE = "http://127.0.0.1:9090"
 
         @Volatile
@@ -78,6 +83,42 @@ class TunnelVpnService : VpnService() {
     private var lastForegroundPkg: String? = null
     private var outsideSinceMs = 0L
 
+    private var screenReceiverRegistered = false
+    private var networkCallbackRegistered = false
+    private var lastNetworkId: String? = null
+
+    private val screenOffRunnable = Runnable {
+        if (isRunning) {
+            Log.i(TAG, "Экран выключен более 60 сек, останавливаем VPN")
+            stopTunnel()
+        }
+    }
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    mainHandler.removeCallbacks(screenOffRunnable)
+                    mainHandler.postDelayed(screenOffRunnable, SCREEN_OFF_TIMEOUT_MS)
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    mainHandler.removeCallbacks(screenOffRunnable)
+                }
+            }
+        }
+    }
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            val netId = network.toString()
+            if (lastNetworkId != null && lastNetworkId != netId && isRunning) {
+                Log.i(TAG, "Смена сети ($lastNetworkId -> $netId), сбрасываем соединения")
+                Thread { clashDelete("/connections") }.start()
+            }
+            lastNetworkId = netId
+        }
+    }
+
     private val usageWatcher = object : Runnable {
         override fun run() {
             if (!isRunning) return
@@ -112,6 +153,7 @@ class TunnelVpnService : VpnService() {
         when (intent?.action) {
             ACTION_START -> startTunnel()
             ACTION_STOP -> stopTunnel()
+            ACTION_SWITCH_SERVER -> switchToNextServer()
         }
         return START_NOT_STICKY
     }
@@ -126,6 +168,47 @@ class TunnelVpnService : VpnService() {
         ignoredPackages = baseIgnoredPackages + imePackages
     }
 
+    private fun registerSystemWatchers() {
+        if (!screenReceiverRegistered) {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenReceiver, filter, RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(screenReceiver, filter)
+            }
+            screenReceiverRegistered = true
+        }
+
+        if (!networkCallbackRegistered) {
+            try {
+                val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager
+                cm?.registerNetworkCallback(NetworkRequest.Builder().build(), networkCallback)
+                networkCallbackRegistered = true
+            } catch (e: Exception) {
+                Log.w(TAG, "Не удалось подписаться на смену сети", e)
+            }
+        }
+    }
+
+    private fun unregisterSystemWatchers() {
+        mainHandler.removeCallbacks(screenOffRunnable)
+        if (screenReceiverRegistered) {
+            try { unregisterReceiver(screenReceiver) } catch (_: Exception) {}
+            screenReceiverRegistered = false
+        }
+        if (networkCallbackRegistered) {
+            try {
+                val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager
+                cm?.unregisterNetworkCallback(networkCallback)
+            } catch (_: Exception) {}
+            networkCallbackRegistered = false
+        }
+        lastNetworkId = null
+    }
+
     private fun startTunnel() {
         if (isRunning) return
         isRunning = true
@@ -133,6 +216,7 @@ class TunnelVpnService : VpnService() {
         lastForegroundPkg = null
         outsideSinceMs = 0L
         refreshIgnoredPackages()
+        registerSystemWatchers()
         startForegroundNotification("Запуск туннеля...")
 
         Thread {
@@ -179,7 +263,7 @@ class TunnelVpnService : VpnService() {
                 startForegroundNotification("Туннель активен ($nodeCount узлов · EU/US)")
                 mainHandler.removeCallbacks(usageWatcher)
                 mainHandler.postDelayed(usageWatcher, WATCHER_START_DELAY_MS)
-                updateCountryNotificationAsync(nodeCount)
+                updateCountryNotificationAsync()
             } catch (e: Exception) {
                 Log.e(TAG, "Ошибка запуска libbox", e)
                 mainHandler.post {
@@ -190,27 +274,76 @@ class TunnelVpnService : VpnService() {
         }.start()
     }
 
-    private fun updateCountryNotificationAsync(nodeCount: Int) {
+    private fun switchToNextServer() {
+        if (!isRunning) return
+        startForegroundNotification("Переключение сервера...")
+
+        Thread {
+            try {
+                val proxiesJson = clashGet("/proxies") ?: return@Thread
+                val proxies = JSONObject(proxiesJson).optJSONObject("proxies") ?: return@Thread
+                val proxyGroup = proxies.optJSONObject("proxy") ?: return@Thread
+                val allArr = proxyGroup.optJSONArray("all") ?: return@Thread
+
+                val nodes = mutableListOf<String>()
+                for (i in 0 until allArr.length()) {
+                    val name = allArr.optString(i, "")
+                    if (name.isNotEmpty() && name != "auto") nodes.add(name)
+                }
+                if (nodes.isEmpty()) return@Thread
+
+                var current = proxyGroup.optString("now", "")
+                if (current == "auto") {
+                    current = proxies.optJSONObject("auto")?.optString("now", "") ?: ""
+                }
+
+                val currentIdx = nodes.indexOf(current)
+                val nextNode = nodes[(currentIdx + 1) % nodes.size]
+
+                clashPut("/proxies/proxy", """{"name":"$nextNode"}""")
+                clashDelete("/connections")
+
+                val delay = getLastDelay(proxies.optJSONObject(nextNode))
+                val label = formatNodeLabel(nextNode, delay)
+                if (isRunning) {
+                    startForegroundNotification("Активен · $label")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Ошибка переключения сервера", e)
+            }
+        }.start()
+    }
+
+    private fun updateCountryNotificationAsync() {
         Thread {
             try {
                 Thread.sleep(3000)
                 if (!isRunning) return@Thread
                 val proxiesJson = clashGet("/proxies") ?: return@Thread
                 val proxies = JSONObject(proxiesJson).optJSONObject("proxies") ?: return@Thread
-                val nodeTag = proxies.optJSONObject("auto")?.optString("now", "") ?: ""
+
+                var nodeTag = proxies.optJSONObject("proxy")?.optString("now", "") ?: ""
+                if (nodeTag == "auto") {
+                    nodeTag = proxies.optJSONObject("auto")?.optString("now", "") ?: ""
+                }
                 if (nodeTag.isEmpty()) return@Thread
 
                 val delay = getLastDelay(proxies.optJSONObject(nodeTag))
-                val code = nodeTag.substringBefore("-").uppercase()
-                val label = countryLabels[code] ?: "🌍 $code"
-                val pingStr = if (delay > 0) " (${delay} ms)" else ""
+                val label = formatNodeLabel(nodeTag, delay)
                 if (isRunning) {
-                    startForegroundNotification("Активен · $label$pingStr")
+                    startForegroundNotification("Активен · $label")
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Не удалось обновить страну в шторке", e)
             }
         }.start()
+    }
+
+    private fun formatNodeLabel(nodeTag: String, delay: Int): String {
+        val code = nodeTag.substringBefore("-").uppercase()
+        val country = countryLabels[code] ?: "🌍 $code"
+        val pingStr = if (delay > 0) " (${delay} ms)" else ""
+        return "$country$pingStr"
     }
 
     private fun getLastDelay(nodeObj: JSONObject?): Int {
@@ -247,6 +380,19 @@ class TunnelVpnService : VpnService() {
             conn.responseCode
         } catch (e: Exception) {
             Log.w(TAG, "Ошибка Clash API PUT", e)
+        }
+    }
+
+    private fun clashDelete(path: String) {
+        try {
+            val conn = (URL("$CLASH_API_BASE$path").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 2000
+                readTimeout = 2000
+                requestMethod = "DELETE"
+            }
+            conn.responseCode
+        } catch (e: Exception) {
+            Log.w(TAG, "Ошибка Clash API DELETE", e)
         }
     }
 
@@ -348,6 +494,7 @@ class TunnelVpnService : VpnService() {
         isRunning = false
         isReady = false
         mainHandler.removeCallbacks(usageWatcher)
+        unregisterSystemWatchers()
         stopForeground(STOP_FOREGROUND_REMOVE)
 
         val serviceToClose = boxService
@@ -403,6 +550,16 @@ class TunnelVpnService : VpnService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val switchIntent = Intent(this, TunnelVpnService::class.java).apply {
+            action = ACTION_SWITCH_SERVER
+        }
+        val switchPendingIntent = PendingIntent.getService(
+            this,
+            1,
+            switchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
@@ -415,6 +572,9 @@ class TunnelVpnService : VpnService() {
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_tunnel)
             .setOngoing(true)
+            .addAction(
+                Notification.Action.Builder(null, "Сменить сервер", switchPendingIntent).build()
+            )
             .addAction(
                 Notification.Action.Builder(null, "Остановить", stopPendingIntent).build()
             )
