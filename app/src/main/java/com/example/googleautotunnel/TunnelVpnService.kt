@@ -25,6 +25,8 @@ import org.json.JSONObject
 import java.io.File
 import java.lang.reflect.Proxy
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy as NetProxy
 import java.net.URL
 
 class TunnelVpnService : VpnService() {
@@ -35,7 +37,8 @@ class TunnelVpnService : VpnService() {
         const val ACTION_STOP = "com.example.googleautotunnel.STOP"
         private const val CHANNEL_ID = "tunnel_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val CACHE_FILE_NAME = "singbox_config_v2.json"
+        private const val CACHE_FILE_NAME = "singbox_config_v3.json"
+        private const val LOCAL_PROXY_PORT = 2080
         private const val REFRESH_INTERVAL_MS = 30 * 60 * 1000L
         private const val WATCHER_START_DELAY_MS = 5000L
         private const val WATCHER_POLL_MS = 5000L
@@ -171,14 +174,13 @@ class TunnelVpnService : VpnService() {
                 val platformInterface = createPlatformProxy()
                 boxService = Libbox.newService(configJson, platformInterface)
                 boxService?.start()
-                isReady = true
 
-                startForegroundNotification("Туннель активен · выбор узла ($nodeCount)")
+                startForegroundNotification("Проверка гео-блока Gemini...")
+                verifyGeminiAccessAndUpdateNotification(nodeCount)
+
+                isReady = true
                 mainHandler.removeCallbacks(usageWatcher)
                 mainHandler.postDelayed(usageWatcher, WATCHER_START_DELAY_MS)
-
-                // Проверяем активный регион и авто-резерв через Clash API
-                monitorActiveRegion()
             } catch (e: Exception) {
                 Log.e(TAG, "Ошибка запуска libbox", e)
                 mainHandler.post {
@@ -189,53 +191,86 @@ class TunnelVpnService : VpnService() {
         }.start()
     }
 
-    private fun monitorActiveRegion() {
-        Thread {
-            try {
-                Thread.sleep(3000)
-                if (!isRunning) return@Thread
+    private fun verifyGeminiAccessAndUpdateNotification(nodeCount: Int) {
+        try {
+            // Даём libbox секунду на старт локального прокси и urltest
+            Thread.sleep(1500)
+            if (!isRunning) return
 
-                val proxiesJson = clashGet("/proxies") ?: return@Thread
-                val proxies = JSONObject(proxiesJson).optJSONObject("proxies") ?: return@Thread
-                val proxyGroup = proxies.optJSONObject("proxy") ?: return@Thread
-                var activeGroup = proxyGroup.optString("now", "")
+            var geminiOk = checkGeminiGeoBlock()
 
-                // Если активна Польша, проверяем, жива ли она; если все PL мертвы — переключаем на eu_auto
-                if (activeGroup == "pl_auto" && proxies.has("eu_auto")) {
-                    val plGroup = proxies.optJSONObject("pl_auto")
-                    val plNode = plGroup?.optString("now", "") ?: ""
-                    val plDelay = getLastDelay(proxies.optJSONObject(plNode))
-                    if (plNode.isEmpty() || plDelay == 0) {
-                        // Пробуем ещё раз через 2 сек, вдруг urltest ещё добегает
-                        Thread.sleep(2000)
-                        if (!isRunning) return@Thread
-                        val retryJson = clashGet("/proxies") ?: return@Thread
-                        val retryProxies = JSONObject(retryJson).optJSONObject("proxies") ?: return@Thread
-                        val retryPlNode = retryProxies.optJSONObject("pl_auto")?.optString("now", "") ?: ""
-                        val retryDelay = getLastDelay(retryProxies.optJSONObject(retryPlNode))
-                        if (retryPlNode.isEmpty() || retryDelay == 0) {
-                            clashPut("/proxies/proxy", """{"name":"eu_auto"}""")
-                            activeGroup = "eu_auto"
-                        }
-                    }
-                }
+            val proxiesJson = clashGet("/proxies")
+            val proxies = proxiesJson?.let { JSONObject(it).optJSONObject("proxies") }
+            var activeGroup = proxies?.optJSONObject("proxy")?.optString("now", "") ?: ""
 
-                // Считываем итоговый активный узел и его пинг
-                val finalJson = clashGet("/proxies") ?: return@Thread
-                val finalProxies = JSONObject(finalJson).optJSONObject("proxies") ?: return@Thread
-                val nodeTag = finalProxies.optJSONObject(activeGroup)?.optString("now", "") ?: activeGroup
-                val delay = getLastDelay(finalProxies.optJSONObject(nodeTag))
-
-                val code = nodeTag.substringBefore("-").uppercase()
-                val label = countryLabels[code] ?: "🌍 $code"
-                val suffix = if (delay > 0) " (${delay} ms)" else ""
-                if (isRunning) {
-                    startForegroundNotification("Активен · $label$suffix")
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Не удалось получить регион из Clash API", e)
+            // Если Польша отдала гео-блок или таймаут — переключаемся на резерв eu_auto
+            if (!geminiOk && activeGroup == "pl_auto" && proxies?.has("eu_auto") == true) {
+                Log.w(TAG, "Польский узел не прошёл гео-проверку Gemini, переключаем на eu_auto")
+                startForegroundNotification("Гео-блок PL, переход на резерв...")
+                clashPut("/proxies/proxy", """{"name":"eu_auto"}""")
+                activeGroup = "eu_auto"
+                Thread.sleep(1000)
+                geminiOk = checkGeminiGeoBlock()
             }
-        }.start()
+
+            // Обновляем шторку с итоговой страной и статусом проверки
+            val finalJson = clashGet("/proxies")
+            val finalProxies = finalJson?.let { JSONObject(it).optJSONObject("proxies") }
+            val nodeTag = finalProxies?.optJSONObject(activeGroup)?.optString("now", "") ?: activeGroup
+            val delay = getLastDelay(finalProxies?.optJSONObject(nodeTag))
+
+            val code = nodeTag.substringBefore("-").uppercase()
+            val label = countryLabels[code] ?: if (code.isNotEmpty()) "🌍 $code" else "EU/US ($nodeCount)"
+            val pingStr = if (delay > 0) " (${delay} ms)" else ""
+            val statusMark = if (geminiOk) " · ✓" else ""
+
+            if (isRunning) {
+                startForegroundNotification("Активен · $label$pingStr$statusMark")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Ошибка предпроверки Gemini", e)
+            if (isRunning) {
+                startForegroundNotification("Туннель активен ($nodeCount узлов)")
+            }
+        }
+    }
+
+    private fun checkGeminiGeoBlock(): Boolean {
+        return try {
+            val proxy = NetProxy(NetProxy.Type.HTTP, InetSocketAddress("127.0.0.1", LOCAL_PROXY_PORT))
+            val conn = (URL("https://gemini.google.com/app").openConnection(proxy) as HttpURLConnection).apply {
+                connectTimeout = 3500
+                readTimeout = 3500
+                instanceFollowRedirects = true
+                requestMethod = "GET"
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36")
+            }
+
+            val code = conn.responseCode
+            val finalUrl = conn.url.toString().lowercase()
+            if (code == 403 || code == 451) return false
+            if (finalUrl.contains("faq") || finalUrl.contains("unsupported") || finalUrl.contains("unavailable")) {
+                return false
+            }
+
+            if (code in 200..299) {
+                val snippet = conn.inputStream.bufferedReader().use { reader ->
+                    val buf = CharArray(8192)
+                    val read = reader.read(buf)
+                    if (read > 0) String(buf, 0, read).lowercase() else ""
+                }
+                if (snippet.contains("not available in your country") ||
+                    snippet.contains("isn't currently supported in your country") ||
+                    snippet.contains("не поддерживается в вашей стране")
+                ) {
+                    return false
+                }
+            }
+            code in 200..399
+        } catch (e: Exception) {
+            Log.w(TAG, "Geo-check запрос не прошёл: ${e.message}")
+            false
+        }
     }
 
     private fun getLastDelay(nodeObj: JSONObject?): Int {
