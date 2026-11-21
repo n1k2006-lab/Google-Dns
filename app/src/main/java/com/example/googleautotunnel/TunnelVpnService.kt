@@ -1,6 +1,9 @@
 package com.example.googleautotunnel
 
 import android.app.Notification
+import android.os.SystemClock
+import android.os.PowerManager
+import android.app.AlarmManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -40,6 +43,7 @@ class TunnelVpnService : VpnService() {
         const val ACTION_STOP = "com.example.googleautotunnel.STOP"
         const val ACTION_SWITCH_SERVER = "com.example.googleautotunnel.SWITCH_SERVER"
         const val ACTION_UPDATE_MODE = "com.example.googleautotunnel.UPDATE_MODE"
+        const val ACTION_SCREEN_OFF_TIMEOUT = "com.example.googleautotunnel.SCREEN_OFF_TIMEOUT"
 
         const val PREFS_NAME = "tunnel_prefs"
         const val KEY_STOP_MODE = "stop_mode"
@@ -95,24 +99,45 @@ class TunnelVpnService : VpnService() {
             .getString(KEY_STOP_MODE, MODE_SCREEN_OFF) ?: MODE_SCREEN_OFF
     }
 
-    private val screenOffRunnable = Runnable {
-        if (isRunning && getStopMode() == MODE_SCREEN_OFF) {
-            Log.i(TAG, "Экран выключен более 60 сек, останавливаем VPN")
-            stopTunnel()
+    private fun getScreenOffPendingIntent(): PendingIntent {
+        val intent = Intent(this, TunnelVpnService::class.java).apply {
+            action = ACTION_SCREEN_OFF_TIMEOUT
         }
+        return PendingIntent.getService(
+            this,
+            2,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun scheduleScreenOffAlarm() {
+        val am = getSystemService(ALARM_SERVICE) as? AlarmManager ?: return
+        val triggerAt = SystemClock.elapsedRealtime() + SCREEN_OFF_TIMEOUT_MS
+        val pi = getScreenOffPendingIntent()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+        } else {
+            am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+        }
+    }
+
+    private fun cancelScreenOffAlarm() {
+        val am = getSystemService(ALARM_SERVICE) as? AlarmManager ?: return
+        am.cancel(getScreenOffPendingIntent())
     }
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
-                    mainHandler.removeCallbacks(screenOffRunnable)
+                    cancelScreenOffAlarm()
                     if (getStopMode() == MODE_SCREEN_OFF) {
-                        mainHandler.postDelayed(screenOffRunnable, SCREEN_OFF_TIMEOUT_MS)
+                        scheduleScreenOffAlarm()
                     }
                 }
                 Intent.ACTION_SCREEN_ON -> {
-                    mainHandler.removeCallbacks(screenOffRunnable)
+                    cancelScreenOffAlarm()
                 }
             }
         }
@@ -168,12 +193,20 @@ class TunnelVpnService : VpnService() {
             ACTION_STOP -> stopTunnel()
             ACTION_SWITCH_SERVER -> switchToNextServer()
             ACTION_UPDATE_MODE -> applyStopMode()
+            ACTION_SCREEN_OFF_TIMEOUT -> {
+                val pm = getSystemService(POWER_SERVICE) as? PowerManager
+                val isScreenOn = pm?.isInteractive ?: false
+                if (isRunning && getStopMode() == MODE_SCREEN_OFF && !isScreenOn) {
+                    Log.i(TAG, "Экран выключен более 60 сек (AlarmManager), останавливаем VPN")
+                    stopTunnel()
+                }
+            }
         }
         return START_NOT_STICKY
     }
 
     private fun applyStopMode() {
-        mainHandler.removeCallbacks(screenOffRunnable)
+        cancelScreenOffAlarm()
         mainHandler.removeCallbacks(idleWatcher)
         lastTrafficBytes = -1L
         idleSinceMs = 0L
@@ -212,7 +245,7 @@ class TunnelVpnService : VpnService() {
     }
 
     private fun unregisterSystemWatchers() {
-        mainHandler.removeCallbacks(screenOffRunnable)
+        cancelScreenOffAlarm()
         mainHandler.removeCallbacks(idleWatcher)
         if (screenReceiverRegistered) {
             try { unregisterReceiver(screenReceiver) } catch (_: Exception) {}
