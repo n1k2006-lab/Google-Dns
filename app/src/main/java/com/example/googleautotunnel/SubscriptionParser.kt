@@ -165,6 +165,12 @@ object SubscriptionParser {
                     put("stack", "gvisor")
                     put("sniff", true)
                 })
+                put(JSONObject().apply {
+                    put("type", "http")
+                    put("tag", "http-in")
+                    put("listen", "127.0.0.1")
+                    put("listen_port", 2080)
+                })
             })
             put("outbounds", finalOutbounds)
             put("route", JSONObject().apply {

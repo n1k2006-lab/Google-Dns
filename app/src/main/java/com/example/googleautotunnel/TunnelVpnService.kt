@@ -32,6 +32,8 @@ import org.json.JSONObject
 import java.io.File
 import java.lang.reflect.Proxy
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy as NetProxy
 import java.net.URL
 
 class TunnelVpnService : VpnService() {
@@ -43,7 +45,7 @@ class TunnelVpnService : VpnService() {
         const val ACTION_SWITCH_SERVER = "com.example.googleautotunnel.SWITCH_SERVER"
         private const val CHANNEL_ID = "tunnel_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val CACHE_FILE_NAME = "singbox_config_v8.json"
+        private const val CACHE_FILE_NAME = "singbox_config_v9.json"
         private const val REFRESH_INTERVAL_MS = 30 * 60 * 1000L
         private const val WATCHER_START_DELAY_MS = 5000L
         private const val WATCHER_POLL_MS = 5000L
@@ -320,6 +322,7 @@ class TunnelVpnService : VpnService() {
                 val label = formatNodeLabel(nextNode, delay)
                 if (isRunning) {
                     startForegroundNotification("Активен · $label")
+                    resolveRealCountryAsync(delay)
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Ошибка переключения сервера", e)
@@ -345,11 +348,43 @@ class TunnelVpnService : VpnService() {
                 val label = formatNodeLabel(nodeTag, delay)
                 if (isRunning) {
                     startForegroundNotification("Активен · $label")
+                    resolveRealCountryAsync(delay)
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Не удалось обновить страну в шторке", e)
             }
         }.start()
+    }
+
+    private fun resolveRealCountryAsync(delay: Int) {
+        Thread {
+            try {
+                val proxy = NetProxy(NetProxy.Type.HTTP, InetSocketAddress("127.0.0.1", 2080))
+                val conn = (URL("https://api.country.is/").openConnection(proxy) as HttpURLConnection).apply {
+                    connectTimeout = 3500
+                    readTimeout = 3500
+                    requestMethod = "GET"
+                }
+                if (conn.responseCode in 200..299) {
+                    val body = conn.inputStream.bufferedReader().use { it.readText() }
+                    val code = JSONObject(body).optString("country", "").uppercase()
+                    if (code.length == 2 && isRunning) {
+                        val country = countryLabels[code] ?: "${isoToFlag(code)} $code"
+                        val pingStr = if (delay > 0) " (${delay} ms)" else ""
+                        startForegroundNotification("Активен · $country$pingStr")
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Не удалось определить реальную страну: ${e.message}")
+            }
+        }.start()
+    }
+
+    private fun isoToFlag(code: String): String {
+        if (code.length != 2) return "🌍"
+        val first = Character.codePointAt(code, 0) - 0x41 + 0x1F1E6
+        val second = Character.codePointAt(code, 1) - 0x41 + 0x1F1E6
+        return String(Character.toChars(first)) + String(Character.toChars(second))
     }
 
     private fun formatNodeLabel(nodeTag: String, delay: Int): String {
