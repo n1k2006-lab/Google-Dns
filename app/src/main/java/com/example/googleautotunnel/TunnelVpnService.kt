@@ -1,12 +1,9 @@
 package com.example.googleautotunnel
 
-import android.app.AppOpsManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.app.usage.UsageEvents
-import android.app.usage.UsageStatsManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -22,7 +19,6 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.util.Log
-import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
 import io.nekohasekai.libbox.BoxService
 import io.nekohasekai.libbox.Libbox
@@ -43,14 +39,21 @@ class TunnelVpnService : VpnService() {
         const val ACTION_START = "com.example.googleautotunnel.START"
         const val ACTION_STOP = "com.example.googleautotunnel.STOP"
         const val ACTION_SWITCH_SERVER = "com.example.googleautotunnel.SWITCH_SERVER"
+        const val ACTION_UPDATE_MODE = "com.example.googleautotunnel.UPDATE_MODE"
+
+        const val PREFS_NAME = "tunnel_prefs"
+        const val KEY_STOP_MODE = "stop_mode"
+        const val MODE_SCREEN_OFF = "screen_off"
+        const val MODE_IDLE = "idle"
+        const val MODE_MANUAL = "manual"
+
         private const val CHANNEL_ID = "tunnel_channel"
         private const val NOTIFICATION_ID = 1001
         private const val CACHE_FILE_NAME = "singbox_config_v10.json"
         private const val REFRESH_INTERVAL_MS = 30 * 60 * 1000L
-        private const val WATCHER_START_DELAY_MS = 5000L
-        private const val WATCHER_POLL_MS = 5000L
-        private const val OUTSIDE_TIMEOUT_MS = 60_000L
         private const val SCREEN_OFF_TIMEOUT_MS = 60_000L
+        private const val IDLE_POLL_MS = 30_000L
+        private const val IDLE_TIMEOUT_MS = 180_000L
         private const val CLASH_API_BASE = "http://127.0.0.1:9090"
 
         @Volatile
@@ -61,11 +64,6 @@ class TunnelVpnService : VpnService() {
         var isReady: Boolean = false
             private set
     }
-
-    private val baseIgnoredPackages = setOf(
-        "com.android.systemui",
-        "com.example.googleautotunnel"
-    )
 
     private val countryLabels = mapOf(
         "PL" to "🇵🇱 Польша",
@@ -79,19 +77,26 @@ class TunnelVpnService : VpnService() {
         "US" to "🇺🇸 США"
     )
 
-    private var ignoredPackages: Set<String> = baseIgnoredPackages
     private var boxService: BoxService? = null
     private var tunInterface: ParcelFileDescriptor? = null
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var lastForegroundPkg: String? = null
-    private var outsideSinceMs = 0L
 
     private var screenReceiverRegistered = false
     private var networkCallbackRegistered = false
     private var lastNetworkId: String? = null
 
+    @Volatile
+    private var lastTrafficBytes = -1L
+    @Volatile
+    private var idleSinceMs = 0L
+
+    private fun getStopMode(): String {
+        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getString(KEY_STOP_MODE, MODE_SCREEN_OFF) ?: MODE_SCREEN_OFF
+    }
+
     private val screenOffRunnable = Runnable {
-        if (isRunning) {
+        if (isRunning && getStopMode() == MODE_SCREEN_OFF) {
             Log.i(TAG, "Экран выключен более 60 сек, останавливаем VPN")
             stopTunnel()
         }
@@ -102,12 +107,47 @@ class TunnelVpnService : VpnService() {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     mainHandler.removeCallbacks(screenOffRunnable)
-                    mainHandler.postDelayed(screenOffRunnable, SCREEN_OFF_TIMEOUT_MS)
+                    if (getStopMode() == MODE_SCREEN_OFF) {
+                        mainHandler.postDelayed(screenOffRunnable, SCREEN_OFF_TIMEOUT_MS)
+                    }
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     mainHandler.removeCallbacks(screenOffRunnable)
                 }
             }
+        }
+    }
+
+    private val idleWatcher = object : Runnable {
+        override fun run() {
+            if (!isRunning || getStopMode() != MODE_IDLE) return
+            Thread {
+                try {
+                    val json = clashGet("/connections")
+                    if (json != null) {
+                        val obj = JSONObject(json)
+                        val total = obj.optLong("uploadTotal", 0L) + obj.optLong("downloadTotal", 0L)
+                        val now = System.currentTimeMillis()
+                        if (lastTrafficBytes >= 0L && total == lastTrafficBytes) {
+                            if (idleSinceMs == 0L) {
+                                idleSinceMs = now
+                            } else if (now - idleSinceMs >= IDLE_TIMEOUT_MS) {
+                                Log.i(TAG, "Нет трафика более 3 минут, останавливаем VPN")
+                                mainHandler.post { stopTunnel() }
+                                return@Thread
+                            }
+                        } else {
+                            lastTrafficBytes = total
+                            idleSinceMs = 0L
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Ошибка проверки простоя трафика", e)
+                }
+                if (isRunning && getStopMode() == MODE_IDLE) {
+                    mainHandler.postDelayed(this, IDLE_POLL_MS)
+                }
+            }.start()
         }
     }
 
@@ -122,53 +162,24 @@ class TunnelVpnService : VpnService() {
         }
     }
 
-    private val usageWatcher = object : Runnable {
-        override fun run() {
-            if (!isRunning) return
-            if (hasUsageStatsPermission()) {
-                val currentPkg = queryTopPackage()
-                if (currentPkg != null) {
-                    lastForegroundPkg = currentPkg
-                }
-
-                val pkg = lastForegroundPkg
-                if (pkg != null && pkg !in ignoredPackages) {
-                    val targets = Prefs.getTargetPackages(this@TunnelVpnService)
-                    if (pkg in targets) {
-                        outsideSinceMs = 0L
-                    } else {
-                        val now = System.currentTimeMillis()
-                        if (outsideSinceMs == 0L) {
-                            outsideSinceMs = now
-                        } else if (now - outsideSinceMs >= OUTSIDE_TIMEOUT_MS) {
-                            Log.i(TAG, "Вне целевого приложения более 60 сек ($pkg), останавливаем VPN")
-                            stopTunnel()
-                            return
-                        }
-                    }
-                }
-            }
-            mainHandler.postDelayed(this, WATCHER_POLL_MS)
-        }
-    }
-
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> startTunnel()
             ACTION_STOP -> stopTunnel()
             ACTION_SWITCH_SERVER -> switchToNextServer()
+            ACTION_UPDATE_MODE -> applyStopMode()
         }
         return START_NOT_STICKY
     }
 
-    private fun refreshIgnoredPackages() {
-        val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
-        val imePackages = try {
-            imm?.enabledInputMethodList?.map { it.packageName } ?: emptyList()
-        } catch (e: Exception) {
-            emptyList()
+    private fun applyStopMode() {
+        mainHandler.removeCallbacks(screenOffRunnable)
+        mainHandler.removeCallbacks(idleWatcher)
+        lastTrafficBytes = -1L
+        idleSinceMs = 0L
+        if (isRunning && getStopMode() == MODE_IDLE) {
+            mainHandler.postDelayed(idleWatcher, IDLE_POLL_MS)
         }
-        ignoredPackages = baseIgnoredPackages + imePackages
     }
 
     private fun registerSystemWatchers() {
@@ -202,6 +213,7 @@ class TunnelVpnService : VpnService() {
 
     private fun unregisterSystemWatchers() {
         mainHandler.removeCallbacks(screenOffRunnable)
+        mainHandler.removeCallbacks(idleWatcher)
         if (screenReceiverRegistered) {
             try { unregisterReceiver(screenReceiver) } catch (_: Exception) {}
             screenReceiverRegistered = false
@@ -220,9 +232,6 @@ class TunnelVpnService : VpnService() {
         if (isRunning) return
         isRunning = true
         isReady = false
-        lastForegroundPkg = null
-        outsideSinceMs = 0L
-        refreshIgnoredPackages()
         registerSystemWatchers()
         startForegroundNotification("Запуск туннеля...")
 
@@ -268,8 +277,7 @@ class TunnelVpnService : VpnService() {
 
                 isReady = true
                 startForegroundNotification("Туннель активен ($nodeCount узлов · EU/US)")
-                mainHandler.removeCallbacks(usageWatcher)
-                mainHandler.postDelayed(usageWatcher, WATCHER_START_DELAY_MS)
+                mainHandler.post { applyStopMode() }
                 updateCountryNotificationAsync()
             } catch (e: Exception) {
                 Log.e(TAG, "Ошибка запуска libbox", e)
@@ -317,7 +325,7 @@ class TunnelVpnService : VpnService() {
 
                 clashPut("/proxies/proxy", """{"name":"$nextNode"}""")
                 clashDelete("/connections")
-                getSharedPreferences("tunnel_prefs", MODE_PRIVATE)
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                     .edit()
                     .putString("last_node", nextNode)
                     .apply()
@@ -342,7 +350,7 @@ class TunnelVpnService : VpnService() {
                 val proxiesJson = clashGet("/proxies") ?: return@Thread
                 val proxies = JSONObject(proxiesJson).optJSONObject("proxies") ?: return@Thread
 
-                val savedNode = getSharedPreferences("tunnel_prefs", MODE_PRIVATE)
+                val savedNode = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                     .getString("last_node", null)
 
                 var nodeTag = ""
@@ -463,34 +471,6 @@ class TunnelVpnService : VpnService() {
         }
     }
 
-    private fun hasUsageStatsPermission(): Boolean {
-        val appOps = getSystemService(APP_OPS_SERVICE) as? AppOpsManager ?: return false
-        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName)
-        } else {
-            @Suppress("DEPRECATION")
-            appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName)
-        }
-        return mode == AppOpsManager.MODE_ALLOWED
-    }
-
-    private fun queryTopPackage(): String? {
-        val usm = getSystemService(USAGE_STATS_SERVICE) as? UsageStatsManager ?: return null
-        val endTime = System.currentTimeMillis()
-        val startTime = endTime - 15_000L
-        val events = usm.queryEvents(startTime, endTime) ?: return null
-        val event = UsageEvents.Event()
-        var topPkg: String? = null
-        while (events.hasNextEvent()) {
-            events.getNextEvent(event)
-            @Suppress("DEPRECATION")
-            if (event.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND) {
-                topPkg = event.packageName
-            }
-        }
-        return topPkg
-    }
-
     private fun writeCacheAtomically(cacheFile: File, content: String) {
         val tmpFile = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
         tmpFile.writeText(content)
@@ -569,7 +549,6 @@ class TunnelVpnService : VpnService() {
         if (!isRunning && boxService == null && tunInterface == null) return
         isRunning = false
         isReady = false
-        mainHandler.removeCallbacks(usageWatcher)
         unregisterSystemWatchers()
         stopForeground(STOP_FOREGROUND_REMOVE)
 

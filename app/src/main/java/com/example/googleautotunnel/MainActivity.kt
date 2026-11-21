@@ -1,4 +1,5 @@
 package com.example.googleautotunnel
+import android.view.ViewGroup
 import android.os.PowerManager
 import android.net.Uri
 import android.content.pm.PackageManager
@@ -38,6 +39,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         requestNotificationPermissionIfNeeded()
         requestIgnoreBatteryOptimizationIfNeeded()
+        setupStopModeSelector()
 
         val scroll = ScrollView(this)
         val layout = LinearLayout(this).apply {
@@ -212,5 +214,78 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun findFirstLinearLayout(view: ViewGroup): LinearLayout? {
+        if (view is LinearLayout) return view
+        for (i in 0 until view.childCount) {
+            val child = view.getChildAt(i)
+            if (child is ViewGroup) {
+                val found = findFirstLinearLayout(child)
+                if (found != null) return found
+            }
+        }
+        return null
+    }
+
+    private fun setupStopModeSelector() {
+        val root = findViewById<ViewGroup>(android.R.id.content) ?: return
+        val container = findFirstLinearLayout(root) ?: return
+
+        val prefs = getSharedPreferences(TunnelVpnService.PREFS_NAME, MODE_PRIVATE)
+        val currentMode = prefs.getString(
+            TunnelVpnService.KEY_STOP_MODE,
+            TunnelVpnService.MODE_SCREEN_OFF
+        ) ?: TunnelVpnService.MODE_SCREEN_OFF
+
+        val title = TextView(this).apply {
+            text = "Автоотключение VPN:"
+            textSize = 15f
+            setPadding(0, 32, 0, 8)
+        }
+
+        val rbScreenOff = RadioButton(this).apply {
+            id = 2001
+            text = "При блокировке экрана (60 сек)"
+        }
+        val rbIdle = RadioButton(this).apply {
+            id = 2002
+            text = "При простое трафика (3 мин)"
+        }
+        val rbManual = RadioButton(this).apply {
+            id = 2003
+            text = "Только вручную (кнопка в шторке)"
+        }
+
+        val group = RadioGroup(this).apply {
+            orientation = RadioGroup.VERTICAL
+            addView(rbScreenOff)
+            addView(rbIdle)
+            addView(rbManual)
+            check(
+                when (currentMode) {
+                    TunnelVpnService.MODE_IDLE -> rbIdle.id
+                    TunnelVpnService.MODE_MANUAL -> rbManual.id
+                    else -> rbScreenOff.id
+                }
+            )
+            setOnCheckedChangeListener { _, checkedId ->
+                val mode = when (checkedId) {
+                    rbIdle.id -> TunnelVpnService.MODE_IDLE
+                    rbManual.id -> TunnelVpnService.MODE_MANUAL
+                    else -> TunnelVpnService.MODE_SCREEN_OFF
+                }
+                prefs.edit().putString(TunnelVpnService.KEY_STOP_MODE, mode).apply()
+                if (TunnelVpnService.isRunning) {
+                    val intent = Intent(this@MainActivity, TunnelVpnService::class.java).apply {
+                        action = TunnelVpnService.ACTION_UPDATE_MODE
+                    }
+                    startService(intent)
+                }
+            }
+        }
+
+        container.addView(title)
+        container.addView(group)
     }
 }
