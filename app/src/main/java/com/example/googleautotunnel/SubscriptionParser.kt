@@ -159,7 +159,7 @@ object SubscriptionParser {
                     put("type", "tun")
                     put("tag", "tun-in")
                     put("inet4_address", "172.19.0.1/30")
-                    put("mtu", 1500)
+                    put("mtu", 1280)
                     put("auto_route", true)
                     put("stack", "gvisor")
                     put("sniff", true)

@@ -49,7 +49,7 @@ class TunnelVpnService : VpnService() {
 
         private const val CHANNEL_ID = "tunnel_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val CACHE_FILE_NAME = "singbox_config_v10.json"
+        private const val CACHE_FILE_NAME = "singbox_config_v11.json"
         private const val REFRESH_INTERVAL_MS = 30 * 60 * 1000L
         private const val SCREEN_OFF_TIMEOUT_MS = 60_000L
         private const val IDLE_POLL_MS = 30_000L
@@ -534,7 +534,7 @@ class TunnelVpnService : VpnService() {
     private fun openTunInterface(): Int {
         val builder = Builder()
             .setSession("GoogleAutoTunnel")
-            .setMtu(1500)
+            .setMtu(1280)
             .addAddress("172.19.0.1", 30)
             .addRoute("0.0.0.0", 0)
             .addDnsServer("1.1.1.1")
