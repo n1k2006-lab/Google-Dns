@@ -38,7 +38,8 @@ class TunnelVpnService : VpnService() {
         private const val CACHE_FILE_NAME = "singbox_config_v2.json"
         private const val REFRESH_INTERVAL_MS = 30 * 60 * 1000L
         private const val WATCHER_START_DELAY_MS = 5000L
-        private const val WATCHER_POLL_MS = 1500L
+        private const val WATCHER_POLL_MS = 5000L
+        private const val OUTSIDE_TIMEOUT_MS = 60_000L
         private const val CLASH_API_BASE = "http://127.0.0.1:9090"
 
         @Volatile
@@ -72,7 +73,7 @@ class TunnelVpnService : VpnService() {
     private var tunInterface: ParcelFileDescriptor? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastForegroundPkg: String? = null
-    private var outsideTargetCount = 0
+    private var outsideSinceMs = 0L
 
     private val usageWatcher = object : Runnable {
         override fun run() {
@@ -87,11 +88,13 @@ class TunnelVpnService : VpnService() {
                 if (pkg != null && pkg !in ignoredPackages) {
                     val targets = Prefs.getTargetPackages(this@TunnelVpnService)
                     if (pkg in targets) {
-                        outsideTargetCount = 0
+                        outsideSinceMs = 0L
                     } else {
-                        outsideTargetCount++
-                        if (outsideTargetCount >= 2) {
-                            Log.i(TAG, "Выход из целевого приложения ($pkg), останавливаем VPN")
+                        val now = System.currentTimeMillis()
+                        if (outsideSinceMs == 0L) {
+                            outsideSinceMs = now
+                        } else if (now - outsideSinceMs >= OUTSIDE_TIMEOUT_MS) {
+                            Log.i(TAG, "Вне целевого приложения более 60 сек ($pkg), останавливаем VPN")
                             stopTunnel()
                             return
                         }
@@ -125,7 +128,7 @@ class TunnelVpnService : VpnService() {
         isRunning = true
         isReady = false
         lastForegroundPkg = null
-        outsideTargetCount = 0
+        outsideSinceMs = 0L
         refreshIgnoredPackages()
         startForegroundNotification("Запуск туннеля...")
 
