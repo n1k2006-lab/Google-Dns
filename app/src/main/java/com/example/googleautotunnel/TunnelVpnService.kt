@@ -21,8 +21,11 @@ import io.nekohasekai.libbox.BoxService
 import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.PlatformInterface
 import io.nekohasekai.libbox.SetupOptions
+import org.json.JSONObject
 import java.io.File
 import java.lang.reflect.Proxy
+import java.net.HttpURLConnection
+import java.net.URL
 
 class TunnelVpnService : VpnService() {
 
@@ -32,10 +35,11 @@ class TunnelVpnService : VpnService() {
         const val ACTION_STOP = "com.example.googleautotunnel.STOP"
         private const val CHANNEL_ID = "tunnel_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val CACHE_FILE_NAME = "singbox_config.json"
+        private const val CACHE_FILE_NAME = "singbox_config_v2.json"
         private const val REFRESH_INTERVAL_MS = 30 * 60 * 1000L
         private const val WATCHER_START_DELAY_MS = 5000L
         private const val WATCHER_POLL_MS = 1500L
+        private const val CLASH_API_BASE = "http://127.0.0.1:9090"
 
         @Volatile
         var isRunning: Boolean = false
@@ -49,6 +53,18 @@ class TunnelVpnService : VpnService() {
     private val baseIgnoredPackages = setOf(
         "com.android.systemui",
         "com.example.googleautotunnel"
+    )
+
+    private val countryLabels = mapOf(
+        "PL" to "🇵🇱 Польша",
+        "DE" to "🇩🇪 Германия",
+        "NL" to "🇳🇱 Нидерланды",
+        "FI" to "🇫🇮 Финляндия",
+        "LT" to "🇱🇹 Литва",
+        "SE" to "🇸🇪 Швеция",
+        "FR" to "🇫🇷 Франция",
+        "GB" to "🇬🇧 Великобритания",
+        "US" to "🇺🇸 США"
     )
 
     private var ignoredPackages: Set<String> = baseIgnoredPackages
@@ -154,9 +170,12 @@ class TunnelVpnService : VpnService() {
                 boxService?.start()
                 isReady = true
 
-                startForegroundNotification("Туннель активен ($nodeCount узлов · EU/US)")
+                startForegroundNotification("Туннель активен · выбор узла ($nodeCount)")
                 mainHandler.removeCallbacks(usageWatcher)
                 mainHandler.postDelayed(usageWatcher, WATCHER_START_DELAY_MS)
+
+                // Проверяем активный регион и авто-резерв через Clash API
+                monitorActiveRegion()
             } catch (e: Exception) {
                 Log.e(TAG, "Ошибка запуска libbox", e)
                 mainHandler.post {
@@ -165,6 +184,92 @@ class TunnelVpnService : VpnService() {
                 stopTunnel()
             }
         }.start()
+    }
+
+    private fun monitorActiveRegion() {
+        Thread {
+            try {
+                Thread.sleep(3000)
+                if (!isRunning) return@Thread
+
+                val proxiesJson = clashGet("/proxies") ?: return@Thread
+                val proxies = JSONObject(proxiesJson).optJSONObject("proxies") ?: return@Thread
+                val proxyGroup = proxies.optJSONObject("proxy") ?: return@Thread
+                var activeGroup = proxyGroup.optString("now", "")
+
+                // Если активна Польша, проверяем, жива ли она; если все PL мертвы — переключаем на eu_auto
+                if (activeGroup == "pl_auto" && proxies.has("eu_auto")) {
+                    val plGroup = proxies.optJSONObject("pl_auto")
+                    val plNode = plGroup?.optString("now", "") ?: ""
+                    val plDelay = getLastDelay(proxies.optJSONObject(plNode))
+                    if (plNode.isEmpty() || plDelay == 0) {
+                        // Пробуем ещё раз через 2 сек, вдруг urltest ещё добегает
+                        Thread.sleep(2000)
+                        if (!isRunning) return@Thread
+                        val retryJson = clashGet("/proxies") ?: return@Thread
+                        val retryProxies = JSONObject(retryJson).optJSONObject("proxies") ?: return@Thread
+                        val retryPlNode = retryProxies.optJSONObject("pl_auto")?.optString("now", "") ?: ""
+                        val retryDelay = getLastDelay(retryProxies.optJSONObject(retryPlNode))
+                        if (retryPlNode.isEmpty() || retryDelay == 0) {
+                            clashPut("/proxies/proxy", """{"name":"eu_auto"}""")
+                            activeGroup = "eu_auto"
+                        }
+                    }
+                }
+
+                // Считываем итоговый активный узел и его пинг
+                val finalJson = clashGet("/proxies") ?: return@Thread
+                val finalProxies = JSONObject(finalJson).optJSONObject("proxies") ?: return@Thread
+                val nodeTag = finalProxies.optJSONObject(activeGroup)?.optString("now", "") ?: activeGroup
+                val delay = getLastDelay(finalProxies.optJSONObject(nodeTag))
+
+                val code = nodeTag.substringBefore("-").uppercase()
+                val label = countryLabels[code] ?: "🌍 $code"
+                val suffix = if (delay > 0) " (${delay} ms)" else ""
+                if (isRunning) {
+                    startForegroundNotification("Активен · $label$suffix")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Не удалось получить регион из Clash API", e)
+            }
+        }.start()
+    }
+
+    private fun getLastDelay(nodeObj: JSONObject?): Int {
+        val history = nodeObj?.optJSONArray("history") ?: return -1
+        if (history.length() == 0) return -1
+        return history.optJSONObject(history.length() - 1)?.optInt("delay", 0) ?: 0
+    }
+
+    private fun clashGet(path: String): String? {
+        return try {
+            val conn = (URL("$CLASH_API_BASE$path").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 2000
+                readTimeout = 2000
+                requestMethod = "GET"
+            }
+            if (conn.responseCode in 200..299) {
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } else null
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun clashPut(path: String, body: String) {
+        try {
+            val conn = (URL("$CLASH_API_BASE$path").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 2000
+                readTimeout = 2000
+                requestMethod = "PUT"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            conn.outputStream.use { it.write(body.toByteArray()) }
+            conn.responseCode
+        } catch (e: Exception) {
+            Log.w(TAG, "Ошибка Clash API PUT", e)
+        }
     }
 
     private fun hasUsageStatsPermission(): Boolean {
@@ -284,7 +389,6 @@ class TunnelVpnService : VpnService() {
                 Log.e(TAG, "Ошибка закрытия TUN", e)
             }
             stopSelf()
-            // Гарантированно освобождаем все дескрипторы tun0, если libbox их продублировал
             Thread.sleep(200)
             Process.killProcess(Process.myPid())
         }.start()
