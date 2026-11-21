@@ -39,7 +39,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         requestNotificationPermissionIfNeeded()
         requestIgnoreBatteryOptimizationIfNeeded()
-        setupStopModeSelector()
+        window.decorView.post { setupStopModeSelector() }
 
         val scroll = ScrollView(this)
         val layout = LinearLayout(this).apply {
@@ -217,7 +217,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun findFirstLinearLayout(view: ViewGroup): LinearLayout? {
-        if (view is LinearLayout) return view
+        if (view is LinearLayout && view.orientation == LinearLayout.VERTICAL) return view
         for (i in 0 until view.childCount) {
             val child = view.getChildAt(i)
             if (child is ViewGroup) {

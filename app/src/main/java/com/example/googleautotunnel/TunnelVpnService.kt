@@ -345,37 +345,44 @@ class TunnelVpnService : VpnService() {
     private fun updateCountryNotificationAsync() {
         Thread {
             try {
-                Thread.sleep(3000)
-                if (!isRunning) return@Thread
-                val proxiesJson = clashGet("/proxies") ?: return@Thread
-                val proxies = JSONObject(proxiesJson).optJSONObject("proxies") ?: return@Thread
-
                 val savedNode = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                     .getString("last_node", null)
 
-                var nodeTag = ""
-                if (!savedNode.isNullOrEmpty() && proxies.has(savedNode)) {
-                    val savedDelay = getLastDelay(proxies.optJSONObject(savedNode))
-                    if (savedDelay > 0) {
-                        clashPut("/proxies/proxy", """{"name":"$savedNode"}""")
-                        clashDelete("/connections")
-                        nodeTag = savedNode
-                    }
-                }
+                for (attempt in 1..6) {
+                    Thread.sleep(2000)
+                    if (!isRunning) return@Thread
 
-                if (nodeTag.isEmpty()) {
-                    nodeTag = proxies.optJSONObject("proxy")?.optString("now", "") ?: ""
-                    if (nodeTag == "auto") {
-                        nodeTag = proxies.optJSONObject("auto")?.optString("now", "") ?: ""
-                    }
-                }
-                if (nodeTag.isEmpty()) return@Thread
+                    val proxiesJson = clashGet("/proxies") ?: continue
+                    val proxies = JSONObject(proxiesJson).optJSONObject("proxies") ?: continue
 
-                val delay = getLastDelay(proxies.optJSONObject(nodeTag))
-                val label = formatNodeLabel(nodeTag, delay)
-                if (isRunning) {
-                    startForegroundNotification("Активен · $label")
-                    resolveRealCountryAsync(delay)
+                    var nodeTag = ""
+                    if (!savedNode.isNullOrEmpty() && proxies.has(savedNode)) {
+                        val savedDelay = getLastDelay(proxies.optJSONObject(savedNode))
+                        if (savedDelay > 0) {
+                            clashPut("/proxies/proxy", """{"name":"$savedNode"}""")
+                            clashDelete("/connections")
+                            nodeTag = savedNode
+                        }
+                    }
+
+                    if (nodeTag.isEmpty()) {
+                        nodeTag = proxies.optJSONObject("proxy")?.optString("now", "") ?: ""
+                        if (nodeTag == "auto") {
+                            nodeTag = proxies.optJSONObject("auto")?.optString("now", "") ?: ""
+                        }
+                    }
+
+                    if (nodeTag.isEmpty()) continue
+
+                    val delay = getLastDelay(proxies.optJSONObject(nodeTag))
+                    if (delay <= 0 && attempt < 4) continue
+
+                    val label = formatNodeLabel(nodeTag, delay)
+                    if (isRunning) {
+                        startForegroundNotification("Активен · $label")
+                        resolveRealCountryAsync(delay)
+                    }
+                    return@Thread
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Не удалось обновить страну в шторке", e)
