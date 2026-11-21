@@ -12,6 +12,8 @@
     </queries>
         <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+        <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
     <application
         android:usesCleartextTraffic="true"
         android:allowBackup="true"
@@ -66,5 +68,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+    
+        <service
+            android:name=".TunnelTileService"
+            android:icon="@drawable/ic_tunnel"
+            android:label="Auto-Tunnel"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
     </application>
 </manifest>

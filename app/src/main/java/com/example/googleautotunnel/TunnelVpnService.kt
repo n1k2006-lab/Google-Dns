@@ -88,6 +88,7 @@ class TunnelVpnService : VpnService() {
     private var screenReceiverRegistered = false
     private var networkCallbackRegistered = false
     private var lastNetworkId: String? = null
+    private val ignoredNodes = mutableSetOf<String>()
 
     @Volatile
     private var lastTrafficBytes = -1L
@@ -267,6 +268,7 @@ class TunnelVpnService : VpnService() {
         isReady = false
         registerSystemWatchers()
         startForegroundNotification("Запуск туннеля...")
+        TunnelTileService.requestUpdate(this)
 
         Thread {
             try {
@@ -346,15 +348,22 @@ class TunnelVpnService : VpnService() {
                     .sortedBy { it.second }
                     .map { it.first }
 
-                val candidates = if (aliveNodes.isNotEmpty()) aliveNodes else allNodes
-
                 var current = proxyGroup.optString("now", "")
                 if (current == "auto") {
                     current = proxies.optJSONObject("auto")?.optString("now", "") ?: ""
                 }
+                if (current.isNotEmpty()) {
+                    ignoredNodes.add(current)
+                }
 
-                val currentIdx = candidates.indexOf(current)
-                val nextNode = candidates[(currentIdx + 1) % candidates.size]
+                val baseCandidates = if (aliveNodes.isNotEmpty()) aliveNodes else allNodes
+                var candidates = baseCandidates.filter { it !in ignoredNodes }
+                if (candidates.isEmpty()) {
+                    ignoredNodes.clear()
+                    candidates = baseCandidates
+                }
+
+                val nextNode = candidates.first()
 
                 clashPut("/proxies/proxy", """{"name":"$nextNode"}""")
                 clashDelete("/connections")
@@ -591,6 +600,7 @@ class TunnelVpnService : VpnService() {
         isReady = false
         unregisterSystemWatchers()
         stopForeground(STOP_FOREGROUND_REMOVE)
+        TunnelTileService.requestUpdate(this)
 
         val serviceToClose = boxService
         val tunToClose = tunInterface
