@@ -17,6 +17,19 @@ object SubscriptionParser {
         "chrome", "firefox", "edge", "safari", "ios", "random", "randomized"
     )
 
+    private val blockedFlags = listOf("🇷🇺", "🇧🇾", "🇨🇳", "🇭🇰", "🇮🇷")
+    private val blockedNames = listOf(
+        "russia", "moscow", "saint petersburg", "petersburg", "spb", "novosibirsk",
+        "belarus", "minsk", "china", "beijing", "shanghai", "guangzhou",
+        "hong kong", "hongkong", "iran",
+        "россия", "москва", "питер", "беларусь", "минск", "китай", "гонконг"
+    )
+    private val blockedCodeRegex = Regex(
+        "(?<![a-zA-Z])(RU|BY|CN|HK|IR)(?![a-zA-Z])",
+        RegexOption.IGNORE_CASE
+    )
+    private val blockedTlds = listOf(".ru", ".by", ".cn", ".hk", ".ir")
+
     private val countryMatchers = listOf(
         "PL" to Triple("🇵🇱", listOf("poland", "warsaw", "krakow", "gdansk"), Regex("(?<![a-zA-Z])PL(?![a-zA-Z])", RegexOption.IGNORE_CASE)),
         "DE" to Triple("🇩🇪", listOf("germany", "frankfurt", "berlin", "munich"), Regex("(?<![a-zA-Z])DE(?![a-zA-Z])", RegexOption.IGNORE_CASE)),
@@ -53,6 +66,7 @@ object SubscriptionParser {
                     .filter { it.startsWith("vless://") }
 
                 for (line in allLines) {
+                    if (isBlockedRegion(line)) continue
                     val code = detectCountryCode(line)
                     if (code != null) {
                         collected.add(code to line)
@@ -162,6 +176,30 @@ object SubscriptionParser {
         }
 
         return ParseResult(root.toString(), nodeTags.length())
+    }
+
+    private fun isBlockedRegion(uriStr: String): Boolean {
+        val host = try {
+            Uri.parse(uriStr).host?.lowercase() ?: ""
+        } catch (e: Exception) {
+            ""
+        }
+        if (blockedTlds.any { host.endsWith(it) }) return true
+
+        val hashIdx = uriStr.indexOf('#')
+        if (hashIdx == -1 || hashIdx + 1 >= uriStr.length) return false
+
+        val rawRemark = uriStr.substring(hashIdx + 1)
+        val remark = try {
+            URLDecoder.decode(rawRemark, "UTF-8")
+        } catch (e: Exception) {
+            rawRemark
+        }
+        val lower = remark.lowercase()
+
+        if (blockedFlags.any { remark.contains(it) }) return true
+        if (blockedNames.any { lower.contains(it) }) return true
+        return blockedCodeRegex.containsMatchIn(remark)
     }
 
     private fun detectCountryCode(uriStr: String): String? {
