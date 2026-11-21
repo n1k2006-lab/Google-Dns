@@ -43,6 +43,8 @@ class TunnelVpnService : VpnService() {
         const val ACTION_STOP = "com.example.googleautotunnel.STOP"
         const val ACTION_SWITCH_SERVER = "com.example.googleautotunnel.SWITCH_SERVER"
         const val ACTION_UPDATE_MODE = "com.example.googleautotunnel.UPDATE_MODE"
+        const val ACTION_TOGGLE_FAVORITE = "com.example.googleautotunnel.TOGGLE_FAVORITE"
+        const val KEY_FAVORITE_NODE = "favorite_node"
         const val ACTION_SCREEN_OFF_TIMEOUT = "com.example.googleautotunnel.SCREEN_OFF_TIMEOUT"
 
         const val PREFS_NAME = "tunnel_prefs"
@@ -194,6 +196,7 @@ class TunnelVpnService : VpnService() {
             ACTION_STOP -> stopTunnel()
             ACTION_SWITCH_SERVER -> switchToNextServer()
             ACTION_UPDATE_MODE -> applyStopMode()
+            ACTION_TOGGLE_FAVORITE -> toggleFavoriteCurrentNode()
             ACTION_SCREEN_OFF_TIMEOUT -> {
                 val pm = getSystemService(POWER_SERVICE) as? PowerManager
                 val isScreenOn = pm?.isInteractive ?: false
@@ -267,6 +270,10 @@ class TunnelVpnService : VpnService() {
         isRunning = true
         isReady = false
         registerSystemWatchers()
+        val fav = getFavoriteNode()
+        if (fav.isNotEmpty()) {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString("last_node", fav).apply()
+        } // sync-favorite-on-start
         startForegroundNotification("Запуск туннеля...")
         TunnelTileService.requestUpdate(this)
 
@@ -680,6 +687,7 @@ class TunnelVpnService : VpnService() {
             .addAction(
                 Notification.Action.Builder(null, "Сменить сервер", switchPendingIntent).build()
             )
+            .addAction(0, if (getFavoriteNode().isNotEmpty()) "★ Избранный" else "☆ В избранное", getFavoritePendingIntent())
             .addAction(
                 Notification.Action.Builder(null, "Остановить", stopPendingIntent).build()
             )
@@ -687,4 +695,57 @@ class TunnelVpnService : VpnService() {
 
         startForeground(NOTIFICATION_ID, notification)
     }
+
+    private var lastNotifText: String = "Подключение..."
+
+    private fun getFavoriteNode(): String {
+        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getString(KEY_FAVORITE_NODE, "") ?: ""
+    }
+
+    private fun getFavoritePendingIntent(): PendingIntent {
+        val intent = Intent(this, TunnelVpnService::class.java).apply {
+            action = ACTION_TOGGLE_FAVORITE
+        }
+        return PendingIntent.getService(
+            this,
+            3,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun toggleFavoriteCurrentNode() {
+        Thread {
+            try {
+                val conn = java.net.URL("http://127.0.0.1:9090/proxies").openConnection() as java.net.HttpURLConnection
+                conn.connectTimeout = 2000
+                conn.readTimeout = 2000
+                val body = conn.inputStream.bufferedReader().readText()
+                val proxies = org.json.JSONObject(body).optJSONObject("proxies") ?: return@Thread
+                val proxyGroup = proxies.optJSONObject("proxy") ?: return@Thread
+                var current = proxyGroup.optString("now", "")
+                if (current == "auto") {
+                    current = proxies.optJSONObject("auto")?.optString("now", "") ?: ""
+                }
+                if (current.isEmpty() || current == "auto") return@Thread
+
+                val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                val oldFav = prefs.getString(KEY_FAVORITE_NODE, "") ?: ""
+                if (oldFav == current) {
+                    prefs.edit().remove(KEY_FAVORITE_NODE).apply()
+                    val clean = lastNotifText.removePrefix("★ ")
+                    updateNotification(clean)
+                } else {
+                    prefs.edit()
+                        .putString(KEY_FAVORITE_NODE, current)
+                        .putString("last_node", current)
+                        .apply()
+                    val starred = if (lastNotifText.startsWith("★ ")) lastNotifText else "★ $lastNotifText"
+                    updateNotification(starred)
+                }
+            } catch (_: Exception) {}
+        }.start()
+    }
 }
+
