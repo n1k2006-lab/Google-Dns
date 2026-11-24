@@ -277,10 +277,21 @@ object SubscriptionParser {
                 }
                 if (security == "reality") {
                     val pbk = uri.getQueryParameter("pbk") ?: return null
+                    val cleanPbk = pbk.trim()
+                    val decodedPbk = try {
+                        Base64.decode(cleanPbk, Base64.URL_SAFE or Base64.NO_WRAP)
+                    } catch (_: IllegalArgumentException) {
+                        try {
+                            Base64.decode(cleanPbk, Base64.DEFAULT)
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                    if (cleanPbk.isEmpty() || decodedPbk == null || decodedPbk.size != 32) return null
                     val sid = uri.getQueryParameter("sid") ?: ""
                     tls.put("reality", JSONObject().apply {
                         put("enabled", true)
-                        put("public_key", pbk)
+                        put("public_key", cleanPbk)
                         put("short_id", sid)
                     })
                 }
