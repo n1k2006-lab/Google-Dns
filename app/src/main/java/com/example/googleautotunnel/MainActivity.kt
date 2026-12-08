@@ -384,9 +384,174 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val btnPickServer = Button(this).apply {
+            text = "ВЫБРАТЬ СЕРВЕР"
+            setOnClickListener { showServerPickerDialog() }
+        }
+
+        container.addView(btnPickServer)
         container.addView(btnPickApps)
         container.addView(btnRefreshNodes)
         setupProControls(root, container)
+    }
+
+    private fun showServerPickerDialog() {
+        if (!TunnelVpnService.isRunning) {
+            Toast.makeText(this, "Сначала запустите туннель (Тест встроенного VPN)", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        val prefs = getSharedPreferences(TunnelVpnService.PREFS_NAME, MODE_PRIVATE)
+        val favorite = prefs.getString(TunnelVpnService.KEY_FAVORITE_NODE, "") ?: ""
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(32, 16, 32, 16)
+        }
+
+        val searchBox = EditText(this).apply {
+            hint = "Поиск сервера (страна, код)..."
+        }
+        container.addView(searchBox)
+
+        val listLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val scroll = ScrollView(this).apply {
+            addView(listLayout)
+        }
+        container.addView(scroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            1000
+        ))
+
+        // (name, label, delayMs)
+        val servers = mutableListOf<Triple<String, String, Int>>()
+        var currentName = ""
+        var loaded = false
+        var dialogRef: AlertDialog? = null
+
+        fun renderList(query: String) {
+            listLayout.removeAllViews()
+            val q = query.trim().lowercase()
+            for ((name, label, delay) in servers) {
+                if (q.isNotEmpty() && !label.lowercase().contains(q) && !name.lowercase().contains(q)) continue
+                val isCurrent = name == currentName
+                val isFav = name == favorite
+                val prefix = when {
+                    isCurrent && isFav -> "▶ ⭐ "
+                    isCurrent -> "▶ "
+                    isFav -> "⭐ "
+                    else -> "     "
+                }
+                val delayStr = if (delay > 0) " · ${delay} мс" else ""
+                val tv = TextView(this).apply {
+                    text = "$prefix$label$delayStr"
+                    textSize = 16f
+                    setPadding(16, 28, 16, 28)
+                    setOnClickListener {
+                        val intent = Intent(this@MainActivity, TunnelVpnService::class.java).apply {
+                            action = TunnelVpnService.ACTION_SELECT_SERVER
+                            putExtra(TunnelVpnService.EXTRA_SERVER_NAME, name)
+                        }
+                        startService(intent)
+                        Toast.makeText(this@MainActivity, "Переключение на $label", Toast.LENGTH_SHORT).show()
+                        dialogRef?.dismiss()
+                    }
+                }
+                listLayout.addView(tv)
+            }
+        }
+
+        fun loadServers() {
+            Thread {
+                val result = mutableListOf<Triple<String, String, Int>>()
+                var cur = ""
+                try {
+                    val conn = (java.net.URL("http://127.0.0.1:9090/proxies").openConnection()
+                        as java.net.HttpURLConnection).apply {
+                        connectTimeout = 2500
+                        readTimeout = 2500
+                        requestMethod = "GET"
+                    }
+                    if (conn.responseCode in 200..299) {
+                        val body = conn.inputStream.bufferedReader().use { it.readText() }
+                        val proxies = org.json.JSONObject(body).optJSONObject("proxies")
+                        val group = proxies?.optJSONObject("proxy")
+                        val all = group?.optJSONArray("all")
+                        if (group != null && all != null) {
+                            cur = group.optString("now", "")
+                            if (cur == "auto") {
+                                cur = proxies?.optJSONObject("auto")?.optString("now", "") ?: ""
+                            }
+                            for (i in 0 until all.length()) {
+                                val name = all.optString(i, "")
+                                if (name.isEmpty() || name == "auto") continue
+                                val nodeObj = proxies?.optJSONObject(name)
+                                val delay = nodeObj?.optJSONArray("history")?.let { h ->
+                                    if (h.length() == 0) -1 else h.optJSONObject(h.length() - 1)?.optInt("delay", 0) ?: 0
+                                } ?: -1
+                                result.add(Triple(name, nodeLabel(name), delay))
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, "Не удалось получить список: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+                result.sortBy { it.third <= 0 }
+                runOnUiThread {
+                    servers.clear()
+                    servers.addAll(result)
+                    currentName = cur
+                    loaded = true
+                    renderList(searchBox.text?.toString() ?: "")
+                    if (result.isEmpty()) {
+                        Toast.makeText(this@MainActivity, "Список серверов пуст", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }.start()
+        }
+
+        searchBox.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                if (loaded) renderList(s?.toString() ?: "")
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Выбор сервера")
+            .setView(container)
+            .setNeutralButton("Обновить", null)
+            .setNegativeButton("Закрыть", null)
+            .create()
+        dialogRef = dialog
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { loadServers() }
+        }
+        dialog.show()
+        loadServers()
+    }
+
+    private fun nodeLabel(nodeTag: String): String {
+        val code = nodeTag.substringBefore("-").uppercase()
+        val flags = mapOf(
+            "PL" to "🇵🇱 Польша",
+            "DE" to "🇩🇪 Германия",
+            "NL" to "🇳🇱 Нидерланды",
+            "FI" to "🇫🇮 Финляндия",
+            "LT" to "🇱🇹 Литва",
+            "SE" to "🇸🇪 Швеция",
+            "FR" to "🇫🇷 Франция",
+            "GB" to "🇬🇧 Великобритания",
+            "US" to "🇺🇸 США",
+            "EU" to "🇪🇺 Европа"
+        )
+        val country = flags[code] ?: "🌍 $code"
+        return "$country · $nodeTag"
     }
 
     private fun showAppPickerDialog(root: ViewGroup) {

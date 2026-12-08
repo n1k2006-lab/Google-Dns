@@ -27,4 +27,12 @@ for const in (
 assert 'prefs.getString(\n            TunnelVpnService.KEY_STOP_MODE' in code or \
     "TunnelVpnService.KEY_STOP_MODE" in code, "MainActivity не читает режим из prefs"
 
-print("OK: режимы автоотключения согласованы между MainActivity и TunnelVpnService")
+# Проверка списка выбора серверов
+assert "private fun showServerPickerDialog()" in code, "Не найден showServerPickerDialog в MainActivity.kt"
+assert "showServerPickerDialog()" in code, "showServerPickerDialog не вызывается"
+assert "private fun selectServer(" in service, "Не найден selectServer в TunnelVpnService"
+for const in ("ACTION_SELECT_SERVER", "EXTRA_SERVER_NAME"):
+    assert f"const val {const}" in service, f"В TunnelVpnService нет {const}"
+    assert f"TunnelVpnService.{const}" in code, f"MainActivity не использует {const}"
+
+print("OK: режимы автоотключения и выбор серверов согласованы между MainActivity и TunnelVpnService")

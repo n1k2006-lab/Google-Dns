@@ -44,6 +44,8 @@ class TunnelVpnService : VpnService() {
         const val ACTION_SWITCH_SERVER = "com.example.googleautotunnel.SWITCH_SERVER"
         const val ACTION_UPDATE_MODE = "com.example.googleautotunnel.UPDATE_MODE"
         const val ACTION_TOGGLE_FAVORITE = "com.example.googleautotunnel.TOGGLE_FAVORITE"
+        const val ACTION_SELECT_SERVER = "com.example.googleautotunnel.SELECT_SERVER"
+        const val EXTRA_SERVER_NAME = "server_name"
         const val KEY_FAVORITE_NODE = "favorite_node"
         const val ACTION_SCREEN_OFF_TIMEOUT = "com.example.googleautotunnel.SCREEN_OFF_TIMEOUT"
 
@@ -197,6 +199,10 @@ class TunnelVpnService : VpnService() {
             ACTION_SWITCH_SERVER -> switchToNextServer()
             ACTION_UPDATE_MODE -> applyStopMode()
             ACTION_TOGGLE_FAVORITE -> toggleFavoriteCurrentNode()
+            ACTION_SELECT_SERVER -> {
+                val name = intent.getStringExtra(EXTRA_SERVER_NAME)
+                if (!name.isNullOrEmpty()) selectServer(name)
+            }
             ACTION_SCREEN_OFF_TIMEOUT -> {
                 val pm = getSystemService(POWER_SERVICE) as? PowerManager
                 val isScreenOn = pm?.isInteractive ?: false
@@ -390,6 +396,45 @@ class TunnelVpnService : VpnService() {
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Ошибка переключения сервера", e)
+            }
+        }.start()
+    }
+
+    private fun selectServer(nodeName: String) {
+        if (!isRunning) {
+            Toast.makeText(applicationContext, "Сначала запустите туннель", Toast.LENGTH_SHORT).show()
+            return
+        }
+        startForegroundNotification("Переключение на $nodeName...")
+
+        Thread {
+            try {
+                val proxiesJson = clashGet("/proxies") ?: run {
+                    Log.w(TAG, "selectServer: Clash API недоступен")
+                    return@Thread
+                }
+                val proxies = JSONObject(proxiesJson).optJSONObject("proxies") ?: return@Thread
+                val nodeObj = proxies.optJSONObject(nodeName) ?: run {
+                    Log.w(TAG, "selectServer: узел $nodeName не найден")
+                    return@Thread
+                }
+
+                clashPut("/proxies/proxy", """{"name":"$nodeName"}""")
+                clashDelete("/connections")
+                ignoredNodes.remove(nodeName)
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putString("last_node", nodeName)
+                    .apply()
+
+                val delay = getLastDelay(nodeObj)
+                val label = formatNodeLabel(nodeName, delay)
+                if (isRunning) {
+                    startForegroundNotification("Активен · $label")
+                    resolveRealCountryAsync(delay)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Ошибка выбора сервера $nodeName", e)
             }
         }.start()
     }
