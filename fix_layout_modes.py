@@ -35,4 +35,10 @@ for const in ("ACTION_SELECT_SERVER", "EXTRA_SERVER_NAME"):
     assert f"const val {const}" in service, f"В TunnelVpnService нет {const}"
     assert f"TunnelVpnService.{const}" in code, f"MainActivity не использует {const}"
 
-print("OK: режимы автоотключения и выбор серверов согласованы между MainActivity и TunnelVpnService")
+# Проверка выбора серверов прямо из шторки уведомления
+assert "ACTION_PICK_SERVER" in service, "В TunnelVpnService нет ACTION_PICK_SERVER"
+assert "private fun showServerPickerNotification()" in service, "Не найден showServerPickerNotification"
+assert "showServerPickerNotification()" in service, "showServerPickerNotification не вызывается"
+assert "Выбрать сервер" in service, "Кнопка «Выбрать сервер» не добавлена в уведомление"
+
+print("OK: режимы автоотключения и выбор серверов (экран + шторка) согласованы")

@@ -56,7 +56,10 @@ class TunnelVpnService : VpnService() {
         const val MODE_MANUAL = "manual"
 
         private const val CHANNEL_ID = "tunnel_channel"
+        private const val CHANNEL_ID_SERVERS = "tunnel_servers"
         private const val NOTIFICATION_ID = 1001
+        private const val SERVERS_NOTIFICATION_ID = 1002
+        const val ACTION_PICK_SERVER = "com.example.googleautotunnel.PICK_SERVER"
         private const val CACHE_FILE_NAME = "singbox_config_v11.json"
         private const val REFRESH_INTERVAL_MS = 30 * 60 * 1000L
         private const val SCREEN_OFF_TIMEOUT_MS = 60_000L
@@ -203,6 +206,7 @@ class TunnelVpnService : VpnService() {
                 val name = intent.getStringExtra(EXTRA_SERVER_NAME)
                 if (!name.isNullOrEmpty()) selectServer(name)
             }
+            ACTION_PICK_SERVER -> showServerPickerNotification()
             ACTION_SCREEN_OFF_TIMEOUT -> {
                 val pm = getSystemService(POWER_SERVICE) as? PowerManager
                 val isScreenOn = pm?.isInteractive ?: false
@@ -722,6 +726,16 @@ class TunnelVpnService : VpnService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val pickIntent = Intent(this, TunnelVpnService::class.java).apply {
+            action = ACTION_PICK_SERVER
+        }
+        val pickPendingIntent = PendingIntent.getService(
+            this,
+            4,
+            pickIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
@@ -735,6 +749,9 @@ class TunnelVpnService : VpnService() {
             .setSmallIcon(R.drawable.ic_tunnel)
             .setOngoing(true)
             .addAction(
+                Notification.Action.Builder(null, "Выбрать сервер", pickPendingIntent).build()
+            )
+            .addAction(
                 Notification.Action.Builder(null, "Сменить сервер", switchPendingIntent).build()
             )
             .addAction(0, if (getFavoriteNode().isNotEmpty()) "★ Избранный" else "☆ В избранное", getFavoritePendingIntent())
@@ -744,6 +761,96 @@ class TunnelVpnService : VpnService() {
             .build()
 
         startForeground(NOTIFICATION_ID, notification)
+    }
+
+    private fun showServerPickerNotification() {
+        if (!isRunning) return
+        val manager = getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ID_SERVERS,
+                    "Список серверов",
+                    NotificationManager.IMPORTANCE_LOW
+                )
+            )
+        }
+
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val favorite = prefs.getString(KEY_FAVORITE_NODE, "") ?: ""
+
+        Thread {
+            val servers = mutableListOf<Triple<String, String, Int>>()
+            var current = ""
+            try {
+                val proxiesJson = clashGet("/proxies")
+                val proxies = proxiesJson?.let { JSONObject(it).optJSONObject("proxies") }
+                val group = proxies?.optJSONObject("proxy")
+                val all = group?.optJSONArray("all")
+                if (group != null && all != null) {
+                    current = group.optString("now", "")
+                    if (current == "auto") {
+                        current = proxies?.optJSONObject("auto")?.optString("now", "") ?: ""
+                    }
+                    for (i in 0 until all.length()) {
+                        val name = all.optString(i, "")
+                        if (name.isEmpty() || name == "auto") continue
+                        val delay = getLastDelay(proxies?.optJSONObject(name))
+                        servers.add(Triple(name, formatNodeLabel(name, delay), delay))
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Не удалось получить список серверов для шторки", e)
+            }
+
+            servers.sortBy { it.third <= 0 }
+
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(this, CHANNEL_ID_SERVERS)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(this)
+            }
+
+            builder
+                .setContentTitle("Выбор сервера")
+                .setContentText(
+                    when {
+                        servers.isEmpty() -> "Список пуст — перезапустите VPN"
+                        current.isNotEmpty() -> "Всего серверов: ${servers.size} · активный отмечен ▶"
+                        else -> "Всего серверов: ${servers.size}"
+                    }
+                )
+                .setSmallIcon(R.drawable.ic_tunnel)
+                .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
+
+            for ((name, label, _) in servers) {
+                val isFav = name == favorite
+                val isCurrent = name == current
+                val title = when {
+                    isCurrent && isFav -> "▶ ⭐ $label"
+                    isCurrent -> "▶ $label"
+                    isFav -> "⭐ $label"
+                    else -> label
+                }
+                val selectIntent = Intent(this, TunnelVpnService::class.java).apply {
+                    action = ACTION_SELECT_SERVER
+                    putExtra(EXTRA_SERVER_NAME, name)
+                }
+                val pi = PendingIntent.getService(
+                    this,
+                    name.hashCode(),
+                    selectIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                builder.addAction(
+                    Notification.Action.Builder(null, title, pi).build()
+                )
+            }
+
+            manager.notify(SERVERS_NOTIFICATION_ID, builder.build())
+        }.start()
     }
 
     private var lastNotifText: String = "Подключение..."
