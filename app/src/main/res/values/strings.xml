@@ -2,4 +2,8 @@
 <resources>
     <string name="app_name">Google Auto-Tunnel</string>
     <string name="service_desc">Автоматически включает туннель только при открытии выбранных приложений (Google, Gemini) и сразу выключает при выходе.</string>
+    <string name="server_picker_title">Выбор сервера</string>
+    <string name="server_picker_subtitle">Нажмите на сервер для подключения</string>
+    <string name="server_picker_empty">Список пуст — перезапустите VPN</string>
+    <string name="server_picker_count">Всего серверов: %1$d</string>
 </resources>

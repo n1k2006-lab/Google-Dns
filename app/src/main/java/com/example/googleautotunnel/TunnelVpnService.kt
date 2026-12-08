@@ -23,6 +23,7 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.util.Log
 import android.widget.Toast
+import android.widget.RemoteViews
 import io.nekohasekai.libbox.BoxService
 import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.PlatformInterface
@@ -776,11 +777,10 @@ class TunnelVpnService : VpnService() {
             )
         }
 
-        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        val favorite = prefs.getString(KEY_FAVORITE_NODE, "") ?: ""
-
         Thread {
-            val servers = mutableListOf<Triple<String, String, Int>>()
+            val names = mutableListOf<String>()
+            val labels = mutableListOf<String>()
+            val delays = mutableListOf<Int>()
             var current = ""
             try {
                 val proxiesJson = clashGet("/proxies")
@@ -792,62 +792,79 @@ class TunnelVpnService : VpnService() {
                     if (current == "auto") {
                         current = proxies?.optJSONObject("auto")?.optString("now", "") ?: ""
                     }
+                    val sorted = mutableListOf<Triple<String, Int, String>>()
                     for (i in 0 until all.length()) {
                         val name = all.optString(i, "")
                         if (name.isEmpty() || name == "auto") continue
                         val delay = getLastDelay(proxies?.optJSONObject(name))
-                        servers.add(Triple(name, formatNodeLabel(name, delay), delay))
+                        sorted.add(Triple(name, delay, formatNodeLabel(name, delay)))
+                    }
+                    sorted.sortBy { it.second <= 0 }
+                    for ((name, delay, label) in sorted) {
+                        names.add(name)
+                        delays.add(delay)
+                        labels.add(label)
                     }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Не удалось получить список серверов для шторки", e)
             }
 
-            servers.sortBy { it.third <= 0 }
+            val favorite = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .getString(KEY_FAVORITE_NODE, "") ?: ""
+            ServerPickerFactory.update(
+                names.indices.map { i ->
+                    ServerEntry(
+                        name = names[i],
+                        label = labels[i],
+                        delay = delays[i],
+                        current = names[i] == current,
+                        favorite = names[i] == favorite
+                    )
+                }
+            )
+
+            val rootView = RemoteViews(packageName, R.layout.notification_server_picker)
+            rootView.setTextViewText(R.id.serverPickerTitle, getString(R.string.server_picker_title))
+            rootView.setTextViewText(
+                R.id.serverPickerSubtitle,
+                if (names.isEmpty()) getString(R.string.server_picker_empty)
+                else getString(R.string.server_picker_count, names.size)
+            )
+
+            val adapterIntent = Intent(this@TunnelVpnService, ServerPickerService::class.java)
+            rootView.setRemoteAdapter(R.id.serverPickerList, adapterIntent)
+            rootView.setEmptyView(R.id.serverPickerList, R.id.serverPickerEmpty)
+            rootView.setPendingIntentTemplate(
+                R.id.serverPickerList,
+                PendingIntent.getService(
+                    this@TunnelVpnService,
+                    10,
+                    Intent(this@TunnelVpnService, TunnelVpnService::class.java).apply {
+                        action = ACTION_SELECT_SERVER
+                    },
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                )
+            )
 
             val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                Notification.Builder(this, CHANNEL_ID_SERVERS)
+                Notification.Builder(this@TunnelVpnService, CHANNEL_ID_SERVERS)
             } else {
                 @Suppress("DEPRECATION")
-                Notification.Builder(this)
+                Notification.Builder(this@TunnelVpnService)
             }
 
             builder
-                .setContentTitle("Выбор сервера")
+                .setContentTitle(getString(R.string.server_picker_title))
                 .setContentText(
-                    when {
-                        servers.isEmpty() -> "Список пуст — перезапустите VPN"
-                        current.isNotEmpty() -> "Всего серверов: ${servers.size} · активный отмечен ▶"
-                        else -> "Всего серверов: ${servers.size}"
-                    }
+                    if (names.isEmpty()) getString(R.string.server_picker_empty)
+                    else getString(R.string.server_picker_count, names.size)
                 )
                 .setSmallIcon(R.drawable.ic_tunnel)
+                .setStyle(Notification.DecoratedCustomViewStyle())
+                .setCustomContentView(rootView)
                 .setAutoCancel(true)
                 .setOnlyAlertOnce(true)
-
-            for ((name, label, _) in servers) {
-                val isFav = name == favorite
-                val isCurrent = name == current
-                val title = when {
-                    isCurrent && isFav -> "▶ ⭐ $label"
-                    isCurrent -> "▶ $label"
-                    isFav -> "⭐ $label"
-                    else -> label
-                }
-                val selectIntent = Intent(this, TunnelVpnService::class.java).apply {
-                    action = ACTION_SELECT_SERVER
-                    putExtra(EXTRA_SERVER_NAME, name)
-                }
-                val pi = PendingIntent.getService(
-                    this,
-                    name.hashCode(),
-                    selectIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-                builder.addAction(
-                    Notification.Action.Builder(null, title, pi).build()
-                )
-            }
 
             manager.notify(SERVERS_NOTIFICATION_ID, builder.build())
         }.start()

@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:padding="12dp">
+
+    <TextView
+        android:id="@+id/serverPickerTitle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Выбор сервера"
+        android:textColor="#FFFFFF"
+        android:textSize="15sp"
+        android:textStyle="bold"
+        android:paddingBottom="2dp" />
+
+    <TextView
+        android:id="@+id/serverPickerSubtitle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Нажмите на сервер для подключения"
+        android:textColor="#AAAAAA"
+        android:textSize="11sp"
+        android:paddingBottom="6dp" />
+
+    <ListView
+        android:id="@+id/serverPickerList"
+        android:layout_width="match_parent"
+        android:layout_height="320dp"
+        android:divider="#333333"
+        android:dividerHeight="1dp"
+        android:fadingEdge="vertical"
+        android:scrollbars="vertical" />
+
+    <TextView
+        android:id="@+id/serverPickerEmpty"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Список пуст"
+        android:textColor="#AAAAAA"
+        android:textSize="12sp"
+        android:gravity="center"
+        android:paddingTop="16dp"
+        android:paddingBottom="16dp"
+        android:visibility="gone" />
+
+</LinearLayout>

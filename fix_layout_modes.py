@@ -40,5 +40,22 @@ assert "ACTION_PICK_SERVER" in service, "В TunnelVpnService нет ACTION_PICK_
 assert "private fun showServerPickerNotification()" in service, "Не найден showServerPickerNotification"
 assert "showServerPickerNotification()" in service, "showServerPickerNotification не вызывается"
 assert "Выбрать сервер" in service, "Кнопка «Выбрать сервер» не добавлена в уведомление"
+assert "setRemoteAdapter" in service, "Список серверов не подключён через RemoteViews"
+assert "setPendingIntentTemplate" in service, "Нет PendingIntent-шаблона для списка"
 
-print("OK: режимы автоотключения и выбор серверов (экран + шторка) согласованы")
+# Проверка RemoteViewsService и фабрики
+picker_path = "app/src/main/java/com/example/googleautotunnel/ServerPickerService.kt"
+picker = open(picker_path).read()
+assert "class ServerPickerService" in picker, "Нет ServerPickerService"
+assert "RemoteViewsService.RemoteViewsFactory" in picker, "Нет RemoteViewsFactory"
+assert "setOnClickFillInIntent" in picker, "Нет fill-in интента для элемента списка"
+
+# Проверка регистрации сервиса и ресурсов в манифесте
+manifest = open("app/src/main/AndroidManifest.xml").read()
+assert ".ServerPickerService" in manifest, "ServerPickerService не объявлен в манифесте"
+assert "BIND_REMOTEVIEWS" in manifest, "Нет разрешения BIND_REMOTEVIEWS"
+
+for layout in ("notification_server_picker", "notification_server_item"):
+    assert __import__("os").path.exists(f"app/src/main/res/layout/{layout}.xml"), f"Нет layout {layout}.xml"
+
+print("OK: режимы автоотключения и выбор серверов (экран + прокручиваемый список в шторке) согласованы")
