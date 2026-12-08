@@ -49,6 +49,7 @@ picker = open(picker_path).read()
 assert "class ServerPickerService" in picker, "Нет ServerPickerService"
 assert "RemoteViewsService.RemoteViewsFactory" in picker, "Нет RemoteViewsFactory"
 assert "setOnClickFillInIntent" in picker, "Нет fill-in интента для элемента списка"
+assert "RemoteViewsService.RemoteViewsFactory.Stub" in picker, "onBind должен возвращать Stub фабрики (IBinder)"
 
 # Проверка регистрации сервиса и ресурсов в манифесте
 manifest = open("app/src/main/AndroidManifest.xml").read()

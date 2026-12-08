@@ -3,6 +3,7 @@ package com.example.googleautotunnel
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.os.IBinder
 import android.widget.RemoteViews
 import android.widget.RemoteViewsService
 
@@ -21,7 +22,8 @@ data class ServerEntry(
  */
 class ServerPickerService : Service() {
 
-    override fun onBind(intent: Intent) = ServerPickerFactory(this)
+    override fun onBind(intent: Intent): IBinder? =
+        RemoteViewsService.RemoteViewsFactory.Stub(ServerPickerFactory(this))
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
 }
