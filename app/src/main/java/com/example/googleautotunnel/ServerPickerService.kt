@@ -1,9 +1,7 @@
 package com.example.googleautotunnel
 
-import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.os.IBinder
 import android.widget.RemoteViews
 import android.widget.RemoteViewsService
 
@@ -18,14 +16,14 @@ data class ServerEntry(
 
 /**
  * RemoteViewsService для прокручиваемого списка серверов внутри уведомления.
+ * Наследуемся от RemoteViewsService: он сам реализует onBind() и оборачивает
+ * фабрику в нужный Binder — нам достаточно вернуть фабрику из onGetViewFactory().
  * Данные берутся из [ServerPickerFactory.update] (вызывается из TunnelVpnService).
  */
-class ServerPickerService : Service() {
+class ServerPickerService : RemoteViewsService() {
 
-    override fun onBind(intent: Intent): IBinder? =
-        RemoteViewsService.RemoteViewsFactory.Stub(ServerPickerFactory(this))
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
+    override fun onGetViewFactory(intent: Intent): RemoteViewsFactory =
+        ServerPickerFactory(applicationContext)
 }
 
 /**
