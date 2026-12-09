@@ -17,9 +17,6 @@ object Prefs {
     const val MODE_V2RAYNG = "v2rayng"
     const val MODE_BUILTIN = "builtin"
 
-    /** Логин локального HTTP-инбаунда sing-box (127.0.0.1:2080). */
-    const val LOCAL_PROXY_USER = "auto-tunnel"
-
     const val DEFAULT_SUB_URL =
         "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/vless.txt"
 

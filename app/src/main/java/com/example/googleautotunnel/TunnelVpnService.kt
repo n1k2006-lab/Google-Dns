@@ -800,7 +800,7 @@ class TunnelVpnService : VpnService() {
                 override fun getPasswordAuthentication(): PasswordAuthentication? {
                     if (requestorType != Authenticator.RequestorType.PROXY) return null
                     return PasswordAuthentication(
-                        Prefs.LOCAL_PROXY_USER,
+                        SubscriptionParser.LOCAL_PROXY_USER,
                         password.toCharArray()
                     )
                 }

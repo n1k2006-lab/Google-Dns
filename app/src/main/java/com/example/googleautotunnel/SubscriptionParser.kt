@@ -1,12 +1,11 @@
 package com.example.googleautotunnel
 
-import android.net.Uri
-import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLDecoder
+import java.util.Base64
 
 object SubscriptionParser {
 
@@ -16,6 +15,9 @@ object SubscriptionParser {
     const val ADGUARD_DNS_ADDRESS = "94.140.14.14"
     const val LOCAL_PROXY_PORT = 2080
     const val CLASH_API_ADDRESS = "127.0.0.1:9090"
+    const val LOCAL_PROXY_USER = "auto-tunnel"
+
+    private const val SCHEME = "vless://"
 
     private const val MAX_NODES = 50
     private val validFingerprints = setOf(
@@ -194,7 +196,7 @@ object SubscriptionParser {
                     if (httpProxyPassword.isNotEmpty()) {
                         put("users", JSONArray().apply {
                             put(JSONObject().apply {
-                                put("username", Prefs.LOCAL_PROXY_USER)
+                                put("username", LOCAL_PROXY_USER)
                                 put("password", httpProxyPassword)
                             })
                         })
@@ -214,22 +216,11 @@ object SubscriptionParser {
     }
 
     private fun isBlockedRegion(uriStr: String): Boolean {
-        val host = try {
-            Uri.parse(uriStr).host?.lowercase() ?: ""
-        } catch (e: Exception) {
-            ""
-        }
+        val host = (parseVlessUri(uriStr)?.host ?: "").lowercase()
         if (blockedTlds.any { host.endsWith(it) }) return true
 
-        val hashIdx = uriStr.indexOf('#')
-        if (hashIdx == -1 || hashIdx + 1 >= uriStr.length) return false
-
-        val rawRemark = uriStr.substring(hashIdx + 1)
-        val remark = try {
-            URLDecoder.decode(rawRemark, "UTF-8")
-        } catch (e: Exception) {
-            rawRemark
-        }
+        val remark = extractRemark(uriStr)
+        if (remark.isEmpty()) return false
         val lower = remark.lowercase()
 
         if (blockedFlags.any { remark.contains(it) }) return true
@@ -238,15 +229,8 @@ object SubscriptionParser {
     }
 
     private fun detectCountryCode(uriStr: String): String? {
-        val hashIdx = uriStr.indexOf('#')
-        if (hashIdx == -1 || hashIdx + 1 >= uriStr.length) return null
-
-        val rawRemark = uriStr.substring(hashIdx + 1)
-        val remark = try {
-            URLDecoder.decode(rawRemark, "UTF-8")
-        } catch (e: Exception) {
-            rawRemark
-        }
+        val remark = extractRemark(uriStr)
+        if (remark.isEmpty()) return null
         val lower = remark.lowercase()
 
         for ((code, matcher) in countryMatchers) {
@@ -256,6 +240,19 @@ object SubscriptionParser {
             }
         }
         return null
+    }
+
+    /** Хвост после '#': декодированный комментарий узла. */
+    private fun extractRemark(uriStr: String): String {
+        val hash = uriStr.indexOf('#')
+        if (hash < 0 || hash + 1 >= uriStr.length) return ""
+        return urlDecode(uriStr.substring(hash + 1))
+    }
+
+    private fun urlDecode(value: String): String = try {
+        URLDecoder.decode(value, "UTF-8")
+    } catch (e: Exception) {
+        value
     }
 
     private fun downloadText(urlStr: String): String {
@@ -269,78 +266,164 @@ object SubscriptionParser {
 
     private fun decodeIfBase64(text: String): String {
         if (text.contains("vless://")) return text
+        val cleaned = text.filterNot { it.isWhitespace() }
+        if (cleaned.isEmpty()) return text
+        val padded = when (cleaned.length % 4) {
+            2 -> "$cleaned=="
+            3 -> "$cleaned="
+            else -> cleaned
+        }
         return try {
-            String(Base64.decode(text.trim(), Base64.DEFAULT))
+            String(Base64.getMimeDecoder().decode(padded))
         } catch (e: Exception) {
             text
         }
     }
 
+    /** Разобранный vless:// — без android.net.Uri, чтобы парсер тестировался на JVM. */
+    private data class VlessUri(
+        val uuid: String,
+        val host: String,
+        val port: Int,
+        val security: String,
+        val sni: String,
+        val fingerprint: String,
+        val flow: String,
+        val type: String,
+        val path: String,
+        val wsHost: String,
+        val serviceName: String,
+        val publicKey: String,
+        val shortId: String
+    )
+
+    private fun parseVlessUri(uriStr: String): VlessUri? {
+        if (!uriStr.startsWith(SCHEME, ignoreCase = true)) return null
+        var body = uriStr.substring(SCHEME.length)
+        val hash = body.indexOf('#')
+        if (hash >= 0) body = body.substring(0, hash)
+        var query = ""
+        val question = body.indexOf('?')
+        if (question >= 0) {
+            query = body.substring(question + 1)
+            body = body.substring(0, question)
+        }
+        val at = body.lastIndexOf('@')
+        if (at <= 0 || at == body.length - 1) return null
+        val uuid = body.substring(0, at)
+        val hostPart = body.substring(at + 1)
+        if (uuid.isEmpty() || hostPart.isEmpty()) return null
+
+        val host: String
+        val port: Int
+        if (hostPart.startsWith("[")) {
+            // IPv6 в скобках: [fd00::1]:443
+            val end = hostPart.indexOf(']')
+            if (end <= 1) return null
+            host = hostPart.substring(1, end)
+            port = hostPart.substring(end + 1).removePrefix(":").toIntOrNull() ?: 443
+        } else {
+            val colon = hostPart.lastIndexOf(':')
+            if (colon < 0) {
+                host = hostPart
+                port = 443
+            } else {
+                host = hostPart.substring(0, colon)
+                port = hostPart.substring(colon + 1).toIntOrNull() ?: 443
+            }
+        }
+        if (host.isEmpty()) return null
+
+        val params = parseQuery(query)
+        return VlessUri(
+            uuid = uuid,
+            host = host,
+            port = if (port > 0) port else 443,
+            security = params["security"] ?: "none",
+            sni = params["sni"] ?: host,
+            fingerprint = params["fp"]?.lowercase() ?: "",
+            flow = params["flow"] ?: "",
+            type = params["type"] ?: "tcp",
+            path = params["path"] ?: "/",
+            wsHost = params["host"] ?: params["sni"] ?: host,
+            serviceName = params["serviceName"] ?: "",
+            publicKey = params["pbk"] ?: "",
+            shortId = params["sid"] ?: ""
+        )
+    }
+
+    private fun parseQuery(query: String): Map<String, String> {
+        if (query.isEmpty()) return emptyMap()
+        val result = HashMap<String, String>()
+        for (part in query.split('&')) {
+            if (part.isEmpty()) continue
+            val eq = part.indexOf('=')
+            if (eq < 0) {
+                result[urlDecode(part)] = ""
+            } else {
+                result[urlDecode(part.substring(0, eq))] = urlDecode(part.substring(eq + 1))
+            }
+        }
+        return result
+    }
+
+    /** reality public_key должен быть 32 байта в base64 (URL-safe или обычном). */
+    private fun isValidRealityKey(rawKey: String): Boolean {
+        val key = rawKey.trim()
+        if (key.isEmpty()) return false
+        val decoded = try {
+            Base64.getUrlDecoder().decode(key)
+        } catch (_: IllegalArgumentException) {
+            try {
+                Base64.getMimeDecoder().decode(key)
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+        }
+        return decoded != null && decoded.size == 32
+    }
+
     private fun parseVless(uriStr: String, tag: String): JSONObject? {
         return try {
-            val uri = Uri.parse(uriStr)
-            val uuid = uri.userInfo ?: return null
-            val host = uri.host ?: return null
-            val port = if (uri.port > 0) uri.port else 443
-
-            val security = uri.getQueryParameter("security") ?: "none"
-            val sni = uri.getQueryParameter("sni") ?: host
-            val rawFp = uri.getQueryParameter("fp")?.lowercase()
-            val fp = if (rawFp in validFingerprints) rawFp!! else "chrome"
-            val flow = uri.getQueryParameter("flow")
-            val type = uri.getQueryParameter("type") ?: "tcp"
+            val uri = parseVlessUri(uriStr) ?: return null
+            val fp = if (uri.fingerprint in validFingerprints) uri.fingerprint else "chrome"
 
             val obj = JSONObject().apply {
                 put("type", "vless")
                 put("tag", tag)
-                put("server", host)
-                put("server_port", port)
-                put("uuid", uuid)
-                if (!flow.isNullOrEmpty()) put("flow", flow)
+                put("server", uri.host)
+                put("server_port", uri.port)
+                put("uuid", uri.uuid)
+                if (uri.flow.isNotEmpty()) put("flow", uri.flow)
             }
 
-            if (security == "tls" || security == "reality") {
+            if (uri.security == "tls" || uri.security == "reality") {
                 val tls = JSONObject().apply {
                     put("enabled", true)
-                    put("server_name", sni)
+                    put("server_name", uri.sni)
                     put("utls", JSONObject().put("enabled", true).put("fingerprint", fp))
                 }
-                if (security == "reality") {
-                    val pbk = uri.getQueryParameter("pbk") ?: return null
-                    val cleanPbk = pbk.trim()
-                    val decodedPbk = try {
-                        Base64.decode(cleanPbk, Base64.URL_SAFE or Base64.NO_WRAP)
-                    } catch (_: IllegalArgumentException) {
-                        try {
-                            Base64.decode(cleanPbk, Base64.DEFAULT)
-                        } catch (_: Exception) {
-                            null
-                        }
-                    }
-                    if (cleanPbk.isEmpty() || decodedPbk == null || decodedPbk.size != 32) return null
-                    val sid = uri.getQueryParameter("sid") ?: ""
+                if (uri.security == "reality") {
+                    if (!isValidRealityKey(uri.publicKey)) return null
                     tls.put("reality", JSONObject().apply {
                         put("enabled", true)
-                        put("public_key", cleanPbk)
-                        put("short_id", sid)
+                        put("public_key", uri.publicKey.trim())
+                        put("short_id", uri.shortId)
                     })
                 }
                 obj.put("tls", tls)
             }
 
-            if (type == "ws") {
-                val path = uri.getQueryParameter("path") ?: "/"
-                val wsHost = uri.getQueryParameter("host") ?: sni
+            if (uri.type == "ws") {
                 obj.put("transport", JSONObject().apply {
                     put("type", "ws")
-                    put("path", path)
-                    put("headers", JSONObject().put("Host", wsHost))
+                    put("path", uri.path)
+                    put("headers", JSONObject().put("Host", uri.wsHost))
                 })
-            } else if (type == "grpc") {
-                val serviceName = uri.getQueryParameter("serviceName") ?: ""
+            } else if (uri.type == "grpc") {
                 obj.put("transport", JSONObject().apply {
                     put("type", "grpc")
-                    put("service_name", serviceName)
+                    put("service_name", uri.serviceName)
                 })
             }
 

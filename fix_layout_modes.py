@@ -73,5 +73,7 @@ assert "fun pingAllServers()" in code, "Нет локальной pingAllServers
 assert "ПОДЕЛИТЬСЯ ЛОГАМИ" in code, "Нет кнопки «Поделиться логами»"
 assert "private fun shareLogs()" in code, "Не найден shareLogs"
 assert os.path.exists("app/src/main/java/com/example/googleautotunnel/AppLog.kt"), "Нет AppLog.kt"
+assert os.path.exists("app/src/test/java/com/example/googleautotunnel/SubscriptionParserTest.kt"), \
+    "Нет unit-тестов парсера подписок"
 
 print("OK: режимы автоотключения и выбор серверов (экран + строки в шторке) согласованы")
