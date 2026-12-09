@@ -21,7 +21,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
-import android.util.Log
 import android.view.View
 import android.widget.Toast
 import android.widget.RemoteViews
@@ -192,7 +191,7 @@ class TunnelVpnService : VpnService() {
                             if (idleSinceMs == 0L) {
                                 idleSinceMs = now
                             } else if (now - idleSinceMs >= IDLE_TIMEOUT_MS) {
-                                Log.i(TAG, "Нет трафика более 3 минут, останавливаем VPN")
+                                AppLog.i(TAG, "Нет трафика более 3 минут, останавливаем VPN")
                                 mainHandler.post { stopTunnel() }
                                 return@Thread
                             }
@@ -202,7 +201,7 @@ class TunnelVpnService : VpnService() {
                         }
                     }
                 } catch (e: Exception) {
-                    Log.w(TAG, "Ошибка проверки простоя трафика", e)
+                    AppLog.w(TAG, "Ошибка проверки простоя трафика", e)
                 }
                 if (isRunning && getStopMode() == MODE_IDLE) {
                     mainHandler.postDelayed(this, IDLE_POLL_MS)
@@ -215,7 +214,7 @@ class TunnelVpnService : VpnService() {
         override fun onAvailable(network: Network) {
             val netId = network.toString()
             if (lastNetworkId != null && lastNetworkId != netId && isRunning) {
-                Log.i(TAG, "Смена сети ($lastNetworkId -> $netId), сбрасываем соединения")
+                AppLog.i(TAG, "Смена сети ($lastNetworkId -> $netId), сбрасываем соединения")
                 Thread { clashDelete("/connections") }.start()
             }
             lastNetworkId = netId
@@ -245,7 +244,7 @@ class TunnelVpnService : VpnService() {
                 val pm = getSystemService(POWER_SERVICE) as? PowerManager
                 val isScreenOn = pm?.isInteractive ?: false
                 if (isRunning && getStopMode() == MODE_SCREEN_OFF && !isScreenOn) {
-                    Log.i(TAG, "Экран выключен более 60 сек (AlarmManager), останавливаем VPN")
+                    AppLog.i(TAG, "Экран выключен более 60 сек (AlarmManager), останавливаем VPN")
                     stopTunnel()
                 } else if (!isRunning) {
                     // Будильник сработал уже после остановки VPN — не оставляем сервис висеть.
@@ -290,7 +289,7 @@ class TunnelVpnService : VpnService() {
                 cm?.registerNetworkCallback(req, networkCallback)
                 networkCallbackRegistered = true
             } catch (e: Exception) {
-                Log.w(TAG, "Не удалось подписаться на смену сети", e)
+                AppLog.w(TAG, "Не удалось подписаться на смену сети", e)
             }
         }
     }
@@ -382,7 +381,7 @@ class TunnelVpnService : VpnService() {
                 mainHandler.post { applyStopMode() }
                 updateCountryNotificationAsync()
             } catch (e: Exception) {
-                Log.e(TAG, "Ошибка запуска libbox", e)
+                AppLog.e(TAG, "Ошибка запуска libbox", e)
                 mainHandler.post {
                     Toast.makeText(applicationContext, "Ошибка туннеля: ${e.message}", Toast.LENGTH_LONG).show()
                 }
@@ -446,7 +445,7 @@ class TunnelVpnService : VpnService() {
                     resolveRealCountryAsync(delay)
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Ошибка переключения сервера", e)
+                AppLog.w(TAG, "Ошибка переключения сервера", e)
             }
         }.start()
     }
@@ -461,12 +460,12 @@ class TunnelVpnService : VpnService() {
         Thread {
             try {
                 val proxiesJson = clashGet("/proxies") ?: run {
-                    Log.w(TAG, "selectServer: Clash API недоступен")
+                    AppLog.w(TAG, "selectServer: Clash API недоступен")
                     return@Thread
                 }
                 val proxies = JSONObject(proxiesJson).optJSONObject("proxies") ?: return@Thread
                 val nodeObj = proxies.optJSONObject(nodeName) ?: run {
-                    Log.w(TAG, "selectServer: узел $nodeName не найден")
+                    AppLog.w(TAG, "selectServer: узел $nodeName не найден")
                     return@Thread
                 }
 
@@ -487,7 +486,7 @@ class TunnelVpnService : VpnService() {
                 // Список в шторке больше не нужен: сервер выбран.
                 getSystemService(NotificationManager::class.java).cancel(SERVERS_NOTIFICATION_ID)
             } catch (e: Exception) {
-                Log.w(TAG, "Ошибка выбора сервера $nodeName", e)
+                AppLog.w(TAG, "Ошибка выбора сервера $nodeName", e)
             }
         }.start()
     }
@@ -535,7 +534,7 @@ class TunnelVpnService : VpnService() {
                     return@Thread
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Не удалось обновить страну в шторке", e)
+                AppLog.w(TAG, "Не удалось обновить страну в шторке", e)
             }
         }.start()
     }
@@ -559,7 +558,7 @@ class TunnelVpnService : VpnService() {
                     }
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Не удалось определить реальную страну: ${e.message}")
+                AppLog.w(TAG, "Не удалось определить реальную страну: ${e.message}")
             }
         }.start()
     }
@@ -617,7 +616,7 @@ class TunnelVpnService : VpnService() {
             conn.outputStream.use { it.write(body.toByteArray()) }
             conn.responseCode
         } catch (e: Exception) {
-            Log.w(TAG, "Ошибка Clash API PUT", e)
+            AppLog.w(TAG, "Ошибка Clash API PUT", e)
         }
     }
 
@@ -631,7 +630,7 @@ class TunnelVpnService : VpnService() {
             }
             conn.responseCode
         } catch (e: Exception) {
-            Log.w(TAG, "Ошибка Clash API DELETE", e)
+            AppLog.w(TAG, "Ошибка Clash API DELETE", e)
         }
     }
 
@@ -657,9 +656,9 @@ class TunnelVpnService : VpnService() {
                 writeCacheAtomically(cacheFile, result.configJson)
                 Prefs.setLastFetchTime(this, System.currentTimeMillis())
                 Prefs.setLastNodeCount(this, result.nodeCount)
-                Log.i(TAG, "Фоновое обновление базы успешно: ${result.nodeCount} узлов")
+                AppLog.i(TAG, "Фоновое обновление базы успешно: ${result.nodeCount} узлов")
             } catch (e: Exception) {
-                Log.w(TAG, "Фоновое обновление базы не удалось", e)
+                AppLog.w(TAG, "Фоновое обновление базы не удалось", e)
             }
         }.start()
     }
@@ -696,7 +695,7 @@ class TunnelVpnService : VpnService() {
                     packageNameForUid((args?.getOrNull(0) as? Number)?.toInt() ?: -1)
                 "uidByPackageName" -> uidForPackage(args?.getOrNull(0) as? String)
                 "writeLog" -> {
-                    Log.i(TAG, "libbox: ${args?.getOrNull(0) ?: ""}")
+                    AppLog.i(TAG, "libbox: ${args?.getOrNull(0) ?: ""}")
                     null
                 }
                 else -> when (method.returnType) {
@@ -755,7 +754,7 @@ class TunnelVpnService : VpnService() {
             cm.registerNetworkCallback(request, callback)
             platformInterfaceCallback = callback
         } catch (e: Exception) {
-            Log.w(TAG, "Не удалось подписаться на default interface", e)
+            AppLog.w(TAG, "Не удалось подписаться на default interface", e)
         }
     }
 
@@ -790,7 +789,7 @@ class TunnelVpnService : VpnService() {
                 .firstOrNull { it.name == "updateDefaultInterface" && it.parameterTypes.size == 2 }
                 ?.invoke(listener, name, index)
         } catch (e: Exception) {
-            Log.w(TAG, "Не удалось передать default interface в libbox", e)
+            AppLog.w(TAG, "Не удалось передать default interface в libbox", e)
         }
     }
 
@@ -807,7 +806,7 @@ class TunnelVpnService : VpnService() {
                 }
             })
         } catch (e: Exception) {
-            Log.w(TAG, "Не удалось включить авторизацию локального прокси", e)
+            AppLog.w(TAG, "Не удалось включить авторизацию локального прокси", e)
         }
     }
 
@@ -825,7 +824,7 @@ class TunnelVpnService : VpnService() {
             if (installed) {
                 result.add(pkg)
             } else {
-                Log.w(TAG, "Пакет не найден: $pkg")
+                AppLog.w(TAG, "Пакет не найден: $pkg")
             }
         }
         return result
@@ -847,12 +846,12 @@ class TunnelVpnService : VpnService() {
                 builder.addAllowedApplication(pkg)
                 allowedCount++
             } catch (e: Exception) {
-                Log.w(TAG, "Пакет не найден: $pkg")
+                AppLog.w(TAG, "Пакет не найден: $pkg")
             }
         }
         if (allowedCount == 0) {
             // Fail-closed: пустой список не должен превращать per-app VPN в глобальный.
-            Log.e(TAG, "Нет доступных целевых приложений — туннелируем только свой процесс")
+            AppLog.e(TAG, "Нет доступных целевых приложений — туннелируем только свой процесс")
             try {
                 builder.addAllowedApplication(packageName)
             } catch (_: Exception) {
@@ -886,12 +885,12 @@ class TunnelVpnService : VpnService() {
             try {
                 serviceToClose?.close()
             } catch (e: Exception) {
-                Log.e(TAG, "Ошибка остановки boxService", e)
+                AppLog.e(TAG, "Ошибка остановки boxService", e)
             }
             try {
                 tunToClose?.close()
             } catch (e: Exception) {
-                Log.e(TAG, "Ошибка закрытия TUN", e)
+                AppLog.e(TAG, "Ошибка закрытия TUN", e)
             }
             stopSelf()
         }.start()
@@ -1029,7 +1028,7 @@ class TunnelVpnService : VpnService() {
                     )
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Не удалось получить список серверов для шторки", e)
+                AppLog.w(TAG, "Не удалось получить список серверов для шторки", e)
             }
 
             if (!isRunning) return@Thread

@@ -32,6 +32,10 @@ import androidx.appcompat.app.AppCompatActivity
 
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        private const val CLASH_API = "http://127.0.0.1:9090"
+    }
+
     private lateinit var statusText: TextView
 
     private val vpnPermissionLauncher = registerForActivityResult(
@@ -435,6 +439,7 @@ class MainActivity : AppCompatActivity() {
         val servers = mutableListOf<Triple<String, String, Int>>()
         var currentName = ""
         var loaded = false
+        var pinging = false
         var dialogRef: AlertDialog? = null
 
         fun renderList(query: String) {
@@ -474,7 +479,7 @@ class MainActivity : AppCompatActivity() {
                 val result = mutableListOf<Triple<String, String, Int>>()
                 var cur = ""
                 try {
-                    val conn = (java.net.URL("http://127.0.0.1:9090/proxies").openConnection()
+                    val conn = (java.net.URL("$CLASH_API/proxies").openConnection()
                         as java.net.HttpURLConnection).apply {
                         connectTimeout = 2500
                         readTimeout = 2500
@@ -510,7 +515,7 @@ class MainActivity : AppCompatActivity() {
                         Toast.makeText(this@MainActivity, "Не удалось получить список: ${e.message}", Toast.LENGTH_LONG).show()
                     }
                 }
-                result.sortBy { it.third <= 0 }
+                result.sortWith(compareBy({ it.first != cur }, { it.third <= 0 }, { it.third }))
                 runOnUiThread {
                     servers.clear()
                     servers.addAll(result)
@@ -520,6 +525,59 @@ class MainActivity : AppCompatActivity() {
                     if (result.isEmpty()) {
                         Toast.makeText(this@MainActivity, "Список серверов пуст", Toast.LENGTH_SHORT).show()
                     }
+                }
+            }.start()
+        }
+
+        /**
+         * Параллельно (по 5) спрашивает /proxies/{name}/delay у Clash API:
+         * значения из истории urltest могут быть трёхминутной давности.
+         */
+        fun pingAllServers() {
+            if (pinging || servers.isEmpty()) return
+            pinging = true
+            dialogRef?.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = false
+            val snapshot = servers.map { it.first }
+            Toast.makeText(
+                this@MainActivity,
+                "Проверяю пинги: ${snapshot.size} узлов",
+                Toast.LENGTH_SHORT
+            ).show()
+            Thread {
+                val delays = java.util.concurrent.ConcurrentHashMap<String, Int>()
+                val pool = java.util.concurrent.Executors.newFixedThreadPool(5)
+                for (name in snapshot) {
+                    pool.execute { delays[name] = pingNode(name) }
+                }
+                pool.shutdown()
+                try {
+                    pool.awaitTermination(45, java.util.concurrent.TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                }
+                runOnUiThread {
+                    pinging = false
+                    val updated = servers.map { (name, label, delay) ->
+                        val fresh = delays[name] ?: -1
+                        Triple(name, label, if (fresh > 0) fresh else delay)
+                    }
+                    servers.clear()
+                    servers.addAll(
+                        updated.sortedWith(
+                            compareBy<Triple<String, String, Int>>(
+                                { it.first != currentName },
+                                { it.third <= 0 },
+                                { it.third }
+                            )
+                        )
+                    )
+                    renderList(searchBox.text?.toString() ?: "")
+                    dialogRef?.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = true
+                    val alive = delays.count { it.value > 0 }
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Ответили $alive из ${snapshot.size}",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
             }.start()
         }
@@ -535,15 +593,46 @@ class MainActivity : AppCompatActivity() {
         val dialog = AlertDialog.Builder(this)
             .setTitle("Выбор сервера")
             .setView(container)
+            .setPositiveButton("Пинги", null)
             .setNeutralButton("Обновить", null)
             .setNegativeButton("Закрыть", null)
             .create()
         dialogRef = dialog
         dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { pingAllServers() }
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { loadServers() }
         }
         dialog.show()
         loadServers()
+    }
+
+    /** Задержка узла через Clash API; -1, если узел не ответил. */
+    private fun pingNode(name: String): Int {
+        return try {
+            val encoded = java.net.URLEncoder.encode(name, "UTF-8")
+            val conn = (java.net.URL(
+                "$CLASH_API/proxies/$encoded/delay?timeout=2000" +
+                    "&url=http://www.gstatic.com/generate_204"
+            ).openConnection() as java.net.HttpURLConnection).apply {
+                connectTimeout = 3000
+                readTimeout = 3000
+                requestMethod = "GET"
+                setRequestProperty(
+                    "Authorization",
+                    "Bearer " + Prefs.getClashSecret(this@MainActivity)
+                )
+            }
+            val code = conn.responseCode
+            val body = if (code in 200..299) {
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } else {
+                null
+            }
+            conn.disconnect()
+            if (body.isNullOrEmpty()) -1 else org.json.JSONObject(body).optInt("delay", -1)
+        } catch (e: Exception) {
+            -1
+        }
     }
 
     private fun nodeLabel(nodeTag: String): String {
@@ -657,8 +746,14 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { showBackupDialog(root) }
         }
 
+        val btnLogs = Button(this).apply {
+            text = "ПОДЕЛИТЬСЯ ЛОГАМИ"
+            setOnClickListener { shareLogs() }
+        }
+
         container.addView(cbAdBlock)
         container.addView(btnBackup)
+        container.addView(btnLogs)
     }
 
     private fun showBackupDialog(root: ViewGroup) {
@@ -714,6 +809,57 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("Закрыть", null)
             .show()
+    }
+
+    /** Отдаёт логи через «Поделиться»: logcat стороннему приложению недоступен. */
+    private fun shareLogs() {
+        val dump = AppLog.dump()
+        if (dump.isBlank()) {
+            Toast.makeText(this, "Логов пока нет", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val report = buildString {
+            append("Google Auto-Tunnel")
+            try {
+                val info = packageManager.getPackageInfo(packageName, 0)
+                append(' ').append(info.versionName)
+                append(" (").append(
+                    androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(info)
+                )
+                append(')')
+            } catch (_: Exception) {
+            }
+            append(" · Android ").append(Build.VERSION.RELEASE)
+            append(" (API ").append(Build.VERSION.SDK_INT).append(')')
+            append(" · ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
+            append('\n')
+            append("VPN: ").append(if (TunnelVpnService.isRunning) "ON" else "OFF")
+            append(" · режим: ").append(Prefs.getMode(this@MainActivity))
+            append(" · автостоп: ").append(
+                getSharedPreferences(TunnelVpnService.PREFS_NAME, MODE_PRIVATE)
+                    .getString(
+                        TunnelVpnService.KEY_STOP_MODE,
+                        TunnelVpnService.MODE_SCREEN_OFF
+                    ) ?: TunnelVpnService.MODE_SCREEN_OFF
+            )
+            append("\n\n")
+            append(dump)
+        }
+        val share = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "Google Auto-Tunnel logs")
+            putExtra(Intent.EXTRA_TEXT, report)
+        }
+        try {
+            startActivity(Intent.createChooser(share, "Поделиться логами"))
+        } catch (e: Exception) {
+            val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                as android.content.ClipboardManager
+            cm.setPrimaryClip(
+                android.content.ClipData.newPlainText("google_auto_tunnel_logs", report)
+            )
+            Toast.makeText(this, "Логи скопированы в буфер", Toast.LENGTH_SHORT).show()
+        }
     }
 }
 

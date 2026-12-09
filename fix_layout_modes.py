@@ -67,4 +67,11 @@ assert "ListView" not in picker_layout, "ListView в уведомлении не
 assert not os.path.exists("app/src/main/res/layout/notification_server_item.xml"), \
     "notification_server_item.xml относился к адаптерному списку и больше не нужен"
 
+# Тест пингов в диалоге серверов и экспорт логов
+assert "private fun pingNode(" in code, "Нет pingNode в MainActivity"
+assert "fun pingAllServers()" in code, "Нет локальной pingAllServers в диалоге"
+assert "ПОДЕЛИТЬСЯ ЛОГАМИ" in code, "Нет кнопки «Поделиться логами»"
+assert "private fun shareLogs()" in code, "Не найден shareLogs"
+assert os.path.exists("app/src/main/java/com/example/googleautotunnel/AppLog.kt"), "Нет AppLog.kt"
+
 print("OK: режимы автоотключения и выбор серверов (экран + строки в шторке) согласованы")

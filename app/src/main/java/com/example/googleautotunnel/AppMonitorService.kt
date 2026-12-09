@@ -5,7 +5,6 @@ import android.content.Intent
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 
 class AppMonitorService : AccessibilityService() {
@@ -56,7 +55,7 @@ class AppMonitorService : AccessibilityService() {
 
     private fun setTunnelState(enable: Boolean) {
         val mode = Prefs.getMode(this)
-        Log.i(TAG, "Переключение туннеля: enable=$enable, mode=$mode")
+        AppLog.i(TAG, "Переключение туннеля: enable=$enable, mode=$mode")
 
         if (mode == Prefs.MODE_V2RAYNG) {
             val action = if (enable) {
@@ -70,7 +69,7 @@ class AppMonitorService : AccessibilityService() {
             try {
                 sendBroadcast(intent)
             } catch (e: Exception) {
-                Log.e(TAG, "Не удалось отправить команду v2rayNG", e)
+                AppLog.e(TAG, "Не удалось отправить команду v2rayNG", e)
             }
         } else {
             val intent = Intent(this, TunnelVpnService::class.java).apply {
@@ -83,7 +82,7 @@ class AppMonitorService : AccessibilityService() {
                     startService(intent)
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Не удалось переключить TunnelVpnService", e)
+                AppLog.e(TAG, "Не удалось переключить TunnelVpnService", e)
             }
         }
     }
