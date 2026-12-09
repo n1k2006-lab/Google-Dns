@@ -5,5 +5,7 @@
     <string name="server_picker_title">Выбор сервера</string>
     <string name="server_picker_subtitle">Нажмите на сервер для подключения</string>
     <string name="server_picker_empty">Список пуст — перезапустите VPN</string>
-    <string name="server_picker_count">Всего серверов: %1$d</string>
+    <string name="server_picker_page">Стр. %1$d/%2$d · всего %3$d</string>
+    <string name="server_picker_prev">◀ Назад</string>
+    <string name="server_picker_next">Ещё ▶</string>
 </resources>

@@ -65,8 +65,11 @@ class TunnelVpnService : VpnService() {
         private const val NOTIFICATION_ID = 1001
         private const val SERVERS_NOTIFICATION_ID = 1002
         const val ACTION_PICK_SERVER = "com.example.googleautotunnel.PICK_SERVER"
+        const val ACTION_PICKER_PAGE = "com.example.googleautotunnel.PICKER_PAGE"
+        const val EXTRA_PAGE = "page"
         private const val OPEN_APP_REQUEST_CODE = 5
         private const val SERVER_ROW_REQUEST_BASE = 100
+        private const val SERVER_PAGE_REQUEST_BASE = 120
         // RemoteViews в уведомлении не умеет AdapterView: строки списка фиксированные.
         private val PICKER_ROWS = intArrayOf(
             R.id.serverRow0,
@@ -114,6 +117,10 @@ class TunnelVpnService : VpnService() {
 
     private var platformInterfaceListener: Any? = null
     private var platformInterfaceCallback: ConnectivityManager.NetworkCallback? = null
+
+    /** Текущая страница списка серверов в шторке (по 5 строк). */
+    @Volatile
+    private var pickerPage: Int = 0
 
     @Volatile
     private var lastTrafficBytes = -1L
@@ -224,7 +231,14 @@ class TunnelVpnService : VpnService() {
                 val name = intent.getStringExtra(EXTRA_SERVER_NAME)
                 if (!name.isNullOrEmpty()) selectServer(name)
             }
-            ACTION_PICK_SERVER -> showServerPickerNotification()
+            ACTION_PICK_SERVER -> {
+                pickerPage = 0
+                showServerPickerNotification()
+            }
+            ACTION_PICKER_PAGE -> {
+                pickerPage = intent.getIntExtra(EXTRA_PAGE, 0)
+                showServerPickerNotification()
+            }
             ACTION_SCREEN_OFF_TIMEOUT -> {
                 val pm = getSystemService(POWER_SERVICE) as? PowerManager
                 val isScreenOn = pm?.isInteractive ?: false
@@ -1018,11 +1032,17 @@ class TunnelVpnService : VpnService() {
 
             if (!isRunning) return@Thread
 
+            val pageSize = PICKER_ROWS.size
+            val pageCount = if (entries.isEmpty()) 1 else (entries.size + pageSize - 1) / pageSize
+            val page = pickerPage.coerceIn(0, pageCount - 1)
+            pickerPage = page
+            val pageEntries = entries.drop(page * pageSize).take(pageSize)
+
             val rootView = RemoteViews(packageName, R.layout.notification_server_picker)
             val subtitle = if (entries.isEmpty()) {
                 getString(R.string.server_picker_empty)
             } else {
-                getString(R.string.server_picker_count, entries.size)
+                getString(R.string.server_picker_page, page + 1, pageCount, entries.size)
             }
             rootView.setTextViewText(R.id.serverPickerTitle, getString(R.string.server_picker_title))
             rootView.setTextViewText(R.id.serverPickerSubtitle, subtitle)
@@ -1033,7 +1053,7 @@ class TunnelVpnService : VpnService() {
 
             for (i in PICKER_ROWS.indices) {
                 val rowId = PICKER_ROWS[i]
-                val entry = entries.getOrNull(i)
+                val entry = pageEntries.getOrNull(i)
                 if (entry == null) {
                     rootView.setViewVisibility(rowId, View.GONE)
                     continue
@@ -1059,6 +1079,18 @@ class TunnelVpnService : VpnService() {
                         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                     )
                 )
+            }
+
+            // «Прокрутка» страницами: ListView/ScrollView в уведомлении недоступны.
+            val hasPrev = page > 0
+            val hasNext = page < pageCount - 1
+            rootView.setViewVisibility(R.id.serverPagePrev, if (hasPrev) View.VISIBLE else View.GONE)
+            rootView.setViewVisibility(R.id.serverPageNext, if (hasNext) View.VISIBLE else View.GONE)
+            if (hasPrev) {
+                rootView.setOnClickPendingIntent(R.id.serverPagePrev, pickerPageIntent(page - 1))
+            }
+            if (hasNext) {
+                rootView.setOnClickPendingIntent(R.id.serverPageNext, pickerPageIntent(page + 1))
             }
 
             val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1090,6 +1122,19 @@ class TunnelVpnService : VpnService() {
         val current: Boolean,
         val favorite: Boolean
     )
+
+    private fun pickerPageIntent(page: Int): PendingIntent {
+        val intent = Intent(this, TunnelVpnService::class.java).apply {
+            action = ACTION_PICKER_PAGE
+            putExtra(EXTRA_PAGE, page)
+        }
+        return PendingIntent.getService(
+            this,
+            SERVER_PAGE_REQUEST_BASE + page,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
 
     private fun openAppPendingIntent(): PendingIntent {
         val intent = Intent(this, MainActivity::class.java).apply {

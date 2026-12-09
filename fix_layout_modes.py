@@ -48,6 +48,8 @@ assert "Выбрать сервер" in service, "Кнопка «Выбрать 
 assert "setOnClickPendingIntent" in service, "Строки списка в шторке не кликабельны"
 assert "setRemoteAdapter" not in service, "Адаптерный список в уведомлении не работает — не использовать"
 assert "setPendingIntentTemplate" not in service, "PendingIntent-шаблон нужен только адаптерам"
+assert "ACTION_PICKER_PAGE" in service, "Нет листания страницами списка в шторке"
+assert "serverPagePrev" in service and "serverPageNext" in service, "Нет кнопок листания страниц"
 
 assert not os.path.exists(
     "app/src/main/java/com/example/googleautotunnel/ServerPickerService.kt"
@@ -59,6 +61,9 @@ assert ".ServerPickerService" not in manifest, "ServerPickerService не дол�
 picker_layout = open("app/src/main/res/layout/notification_server_picker.xml").read()
 for row in range(5):
     assert f"serverRow{row}" in picker_layout, f"В layout нет строки serverRow{row}"
+assert "serverPagePrev" in picker_layout and "serverPageNext" in picker_layout, \
+    "В layout нет кнопок листания страниц"
+assert "ListView" not in picker_layout, "ListView в уведомлении не привязывается — не использовать"
 assert not os.path.exists("app/src/main/res/layout/notification_server_item.xml"), \
     "notification_server_item.xml относился к адаптерному списку и больше не нужен"
 
