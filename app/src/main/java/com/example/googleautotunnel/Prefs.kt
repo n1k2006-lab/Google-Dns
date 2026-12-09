@@ -12,6 +12,7 @@ object Prefs {
     private const val KEY_LAST_FETCH = "last_fetch_time"
     private const val KEY_NODE_COUNT = "last_node_count"
     private const val KEY_CLASH_SECRET = "clash_secret"
+    private const val KEY_BATTERY_PROMPT_DONE = "battery_prompt_done"
 
     const val MODE_V2RAYNG = "v2rayng"
     const val MODE_BUILTIN = "builtin"
@@ -110,5 +111,16 @@ object Prefs {
         val generated = UUID.randomUUID().toString().replace("-", "")
         prefs.edit().putString(KEY_CLASH_SECRET, generated).apply()
         return generated
+    }
+
+    /** Спрашивали ли уже про отключение оптимизации батареи (спрашиваем один раз). */
+    fun wasBatteryPromptShown(context: Context): Boolean {
+        return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_BATTERY_PROMPT_DONE, false)
+    }
+
+    fun markBatteryPromptShown(context: Context) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_BATTERY_PROMPT_DONE, true).apply()
     }
 }

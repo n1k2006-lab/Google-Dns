@@ -83,6 +83,8 @@ class TunnelVpnService : VpnService() {
         private const val SCREEN_OFF_TIMEOUT_MS = 60_000L
         private const val IDLE_POLL_MS = 30_000L
         private const val IDLE_TIMEOUT_MS = 180_000L
+        private const val STATS_INTERVAL_MS = 3_000L
+        private const val STATS_INTERVAL_SCREEN_OFF_MS = 15_000L
         private const val CLASH_API_BASE = "http://127.0.0.1:9090"
 
         @Volatile
@@ -1235,76 +1237,114 @@ class TunnelVpnService : VpnService() {
         }
     }
 
+    /** Суммарный трафик туннеля из Clash API: upload и download в байтах. */
+    private fun clashTrafficTotals(): Pair<Long, Long>? {
+        val json = clashGet("/connections") ?: return null
+        return try {
+            val obj = JSONObject(json)
+            obj.optLong("uploadTotal", 0L) to obj.optLong("downloadTotal", 0L)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
     private fun startProMonitor() {
         stopProMonitor()
         proMonitorActive = true
         proMonitorThread = Thread {
-            var prevRx = android.net.TrafficStats.getTotalRxBytes()
-            var prevTx = android.net.TrafficStats.getTotalTxBytes()
+            var prevDown = -1L
+            var prevUp = -1L
+            var lastRxRate = -1L
+            var lastTxRate = -1L
+            var prevSampleMs = System.currentTimeMillis()
             var lastPingMs = -1
             var failCount = 0
             var tick = 0
 
             while (proMonitorActive && isRunning) {
+                val pm = getSystemService(POWER_SERVICE) as? android.os.PowerManager
+                val screenOn = pm?.isInteractive ?: true
+                // С погашенным экраном обновляем строку реже — меньше будить CPU.
+                val interval = if (screenOn) STATS_INTERVAL_MS else STATS_INTERVAL_SCREEN_OFF_MS
                 try {
-                    Thread.sleep(3000)
+                    Thread.sleep(interval)
                 } catch (_: InterruptedException) {
                     break
                 }
                 if (!proMonitorActive || !isRunning) break
 
-                val curRx = android.net.TrafficStats.getTotalRxBytes()
-                val curTx = android.net.TrafficStats.getTotalTxBytes()
-                val rxRate = ((curRx - prevRx).coerceAtLeast(0L)) / 3L
-                val txRate = ((curTx - prevTx).coerceAtLeast(0L)) / 3L
-                prevRx = curRx
-                prevTx = curTx
+                val now = System.currentTimeMillis()
+                val elapsedMs = (now - prevSampleMs).coerceAtLeast(1L)
+                prevSampleMs = now
+
+                // Скорость считаем по счётчикам Clash API: там только трафик туннеля,
+                // а TrafficStats.getTotalRxBytes() показывает весь телефон.
+                val totals = clashTrafficTotals()
+                if (totals != null) {
+                    val (up, down) = totals
+                    // После смены сервера /connections очищается: дельта отрицательная,
+                    // просто переустанавливаем базовую точку.
+                    if (prevDown >= 0 && down >= prevDown) {
+                        lastRxRate = (down - prevDown) * 1000L / elapsedMs
+                    }
+                    if (prevUp >= 0 && up >= prevUp) {
+                        lastTxRate = (up - prevUp) * 1000L / elapsedMs
+                    }
+                    prevDown = down
+                    prevUp = up
+                } else {
+                    // Clash API недоступен — не показываем «замороженную» скорость.
+                    lastRxRate = -1
+                    lastTxRate = -1
+                }
 
                 tick++
-                if (tick % 5 == 0) {
-                    val pm = getSystemService(POWER_SERVICE) as? android.os.PowerManager
-                    val screenOn = pm?.isInteractive ?: true
-                    if (screenOn) {
-                        try {
-                            val url = java.net.URL("http://127.0.0.1:9090/proxies/proxy/delay?timeout=3000&url=http://www.gstatic.com/generate_204")
-                            val conn = url.openConnection() as java.net.HttpURLConnection
-                            conn.connectTimeout = 3500
-                            conn.readTimeout = 3500
-                            conn.setRequestProperty(
-                                "Authorization",
-                                "Bearer ${Prefs.getClashSecret(this@TunnelVpnService)}"
-                            )
-                            if (conn.responseCode == 200) {
-                                val body = conn.inputStream.bufferedReader().readText()
-                                lastPingMs = org.json.JSONObject(body).optInt("delay", -1)
-                                failCount = 0
-                            } else {
-                                failCount++
-                            }
-                            conn.disconnect()
-                        } catch (_: Exception) {
+                if (tick % 5 == 0 && screenOn) {
+                    try {
+                        val url = java.net.URL(
+                            "$CLASH_API_BASE/proxies/proxy/delay?timeout=3000" +
+                                "&url=http://www.gstatic.com/generate_204"
+                        )
+                        val conn = url.openConnection() as java.net.HttpURLConnection
+                        conn.connectTimeout = 3500
+                        conn.readTimeout = 3500
+                        clashAuthorization(conn)
+                        if (conn.responseCode == 200) {
+                            val body = conn.inputStream.bufferedReader().readText()
+                            lastPingMs = org.json.JSONObject(body).optInt("delay", -1)
+                            failCount = 0
+                        } else {
                             failCount++
                         }
+                        conn.disconnect()
+                    } catch (_: Exception) {
+                        failCount++
+                    }
 
-                        if (failCount >= 2) {
-                            failCount = 0
-                            lastPingMs = -1
-                            try {
-                                startService(Intent(this, TunnelVpnService::class.java).apply {
-                                    action = ACTION_SWITCH_SERVER
-                                })
-                            } catch (_: Exception) {}
-                        }
+                    if (failCount >= 2) {
+                        failCount = 0
+                        lastPingMs = -1
+                        try {
+                            startService(Intent(this, TunnelVpnService::class.java).apply {
+                                action = ACTION_SWITCH_SERVER
+                            })
+                        } catch (_: Exception) {}
                     }
                 }
 
                 val pingStr = if (lastPingMs > 0) " | ${lastPingMs} мс" else ""
-                val statsLine = "↓ ${formatSpeed(rxRate)} ↑ ${formatSpeed(txRate)}$pingStr"
+                val rxStr = if (lastRxRate >= 0) formatSpeed(lastRxRate) else "—"
+                val txStr = if (lastTxRate >= 0) formatSpeed(lastTxRate) else "—"
+                val statsLine = "↓ $rxStr ↑ $txStr$pingStr"
                 val base = lastNotifText.substringBefore("\n")
                 if (base.isNotEmpty() && !base.startsWith("↓ ")) {
                     baseNotifLine = base
                 }
-                startForegroundNotification("$baseNotifLine\n$statsLine")
+                // Не перерисовываем уведомление, если строка не изменилась.
+                val newText = "$baseNotifLine\n$statsLine"
+                if (newText != lastNotifText) {
+                    startForegroundNotification(newText)
+                }
             }
         }
         proMonitorThread?.start()

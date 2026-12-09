@@ -212,17 +212,20 @@ class MainActivity : AppCompatActivity() {
     private fun requestIgnoreBatteryOptimizationIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             val pm = getSystemService(POWER_SERVICE) as? PowerManager ?: return
-            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
-                try {
-                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                        data = Uri.parse("package:$packageName")
-                    }
-                    startActivity(intent)
-                } catch (e: Exception) {
-                    try {
-                        startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                    } catch (_: Exception) {}
+            if (pm.isIgnoringBatteryOptimizations(packageName)) return
+            // Спрашиваем один раз: иначе диалог вылезает при каждом запуске приложения.
+            if (Prefs.wasBatteryPromptShown(this)) return
+            try {
+                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:$packageName")
                 }
+                startActivity(intent)
+                Prefs.markBatteryPromptShown(this)
+            } catch (e: Exception) {
+                try {
+                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    Prefs.markBatteryPromptShown(this)
+                } catch (_: Exception) {}
             }
         }
     }
