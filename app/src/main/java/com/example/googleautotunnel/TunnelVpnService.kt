@@ -47,6 +47,9 @@ class TunnelVpnService : VpnService() {
         const val ACTION_STOP = "com.example.googleautotunnel.STOP"
         const val ACTION_SWITCH_SERVER = "com.example.googleautotunnel.SWITCH_SERVER"
         const val ACTION_UPDATE_MODE = "com.example.googleautotunnel.UPDATE_MODE"
+        const val ACTION_PIN_NODE = "com.example.googleautotunnel.PIN_NODE"
+        const val EXTRA_MANUAL = "manual"
+        const val KEY_PIN_NODE = "pin_node"
         const val ACTION_TOGGLE_FAVORITE = "com.example.googleautotunnel.TOGGLE_FAVORITE"
         const val ACTION_SELECT_SERVER = "com.example.googleautotunnel.SELECT_SERVER"
         const val EXTRA_SERVER_NAME = "server_name"
@@ -225,8 +228,10 @@ class TunnelVpnService : VpnService() {
         when (intent?.action) {
             ACTION_START -> startTunnel()
             ACTION_STOP -> stopTunnel()
-            ACTION_SWITCH_SERVER -> switchToNextServer()
+            ACTION_SWITCH_SERVER ->
+                switchToNextServer(manual = intent.getBooleanExtra(EXTRA_MANUAL, false))
             ACTION_UPDATE_MODE -> applyStopMode()
+            ACTION_PIN_NODE -> pinCurrentNode()
             ACTION_TOGGLE_FAVORITE -> toggleFavoriteCurrentNode()
             ACTION_SELECT_SERVER -> {
                 val name = intent.getStringExtra(EXTRA_SERVER_NAME)
@@ -377,7 +382,10 @@ class TunnelVpnService : VpnService() {
                 boxService?.start()
 
                 isReady = true
-                startForegroundNotification("Туннель активен ($nodeCount узлов · EU/US)")
+                startForegroundNotification(
+                    if (isPinMode()) "Туннель активен ($nodeCount узлов · EU/US) 🔒"
+                    else "Туннель активен ($nodeCount узлов · EU/US)"
+                )
                 mainHandler.post { applyStopMode() }
                 updateCountryNotificationAsync()
             } catch (e: Exception) {
@@ -390,8 +398,12 @@ class TunnelVpnService : VpnService() {
         }.start()
     }
 
-    private fun switchToNextServer() {
+    private fun switchToNextServer(manual: Boolean) {
         if (!isRunning) return
+        if (!manual && isPinMode()) {
+            AppLog.i(TAG, "Автопереключение отключено: сервер закреплён")
+            return
+        }
         startForegroundNotification("Переключение сервера...")
 
         Thread {
@@ -441,7 +453,7 @@ class TunnelVpnService : VpnService() {
                 val delay = getLastDelay(proxies.optJSONObject(nextNode))
                 val label = formatNodeLabel(nextNode, delay)
                 if (isRunning) {
-                    startForegroundNotification("Активен · $label")
+                    startForegroundNotification(nodeStatusText(label))
                     resolveRealCountryAsync(delay)
                 }
             } catch (e: Exception) {
@@ -480,7 +492,7 @@ class TunnelVpnService : VpnService() {
                 val delay = getLastDelay(nodeObj)
                 val label = formatNodeLabel(nodeName, delay)
                 if (isRunning) {
-                    startForegroundNotification("Активен · $label")
+                    startForegroundNotification(nodeStatusText(label))
                     resolveRealCountryAsync(delay)
                 }
                 // Список в шторке больше не нужен: сервер выбран.
@@ -498,43 +510,82 @@ class TunnelVpnService : VpnService() {
                     .getString("last_node", null)
 
                 for (attempt in 1..6) {
-                    Thread.sleep(2000)
+                    // Первую попытку делаем сразу: иначе urltest успевает увести на другой узел.
+                    Thread.sleep(if (attempt == 1) 500L else 2000L)
                     if (!isRunning) return@Thread
 
                     val proxiesJson = clashGet("/proxies") ?: continue
                     val proxies = JSONObject(proxiesJson).optJSONObject("proxies") ?: continue
 
-                    var nodeTag = ""
-                    if (!savedNode.isNullOrEmpty() && proxies.has(savedNode)) {
-                        val savedDelay = getLastDelay(proxies.optJSONObject(savedNode))
-                        if (savedDelay > 0) {
-                            clashPut("/proxies/proxy", """{"name":"$savedNode"}""")
-                            clashDelete("/connections")
-                            nodeTag = savedNode
-                        }
-                    }
-
-                    if (nodeTag.isEmpty()) {
-                        nodeTag = proxies.optJSONObject("proxy")?.optString("now", "") ?: ""
-                        if (nodeTag == "auto") {
-                            nodeTag = proxies.optJSONObject("auto")?.optString("now", "") ?: ""
-                        }
-                    }
-
+                    val saved = savedNode?.takeIf { it.isNotEmpty() && proxies.has(it) }
+                    val nodeTag = saved ?: currentProxyNode(proxies)
                     if (nodeTag.isEmpty()) continue
 
-                    val delay = getLastDelay(proxies.optJSONObject(nodeTag))
-                    if (delay <= 0 && attempt < 4) continue
+                    // Закрепляем узел: иначе selector остаётся на "auto" (urltest)
+                    // и sing-box сам перескакивает на другой сервер.
+                    if (saved != null || isPinMode()) {
+                        clashPut("/proxies/proxy", """{"name":"$nodeTag"}""")
+                        clashDelete("/connections")
+                        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                            .edit()
+                            .putString("last_node", nodeTag)
+                            .apply()
+                        AppLog.i(TAG, "Сервер закреплён: $nodeTag")
+                    }
 
+                    val delay = getLastDelay(proxies.optJSONObject(nodeTag))
                     val label = formatNodeLabel(nodeTag, delay)
                     if (isRunning) {
-                        startForegroundNotification("Активен · $label")
+                        startForegroundNotification(nodeStatusText(label))
                         resolveRealCountryAsync(delay)
                     }
                     return@Thread
                 }
             } catch (e: Exception) {
                 AppLog.w(TAG, "Не удалось обновить страну в шторке", e)
+            }
+        }.start()
+    }
+
+    /** Текущий узел из Clash API (selector → urltest); пусто, если ещё "auto". */
+    private fun currentProxyNode(proxies: JSONObject): String {
+        var current = proxies.optJSONObject("proxy")?.optString("now", "") ?: ""
+        if (current == "auto") {
+            current = proxies.optJSONObject("auto")?.optString("now", "") ?: ""
+        }
+        return if (current == "auto") "" else current
+    }
+
+    private fun isPinMode(): Boolean =
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_PIN_NODE, false)
+
+    private fun nodeStatusText(label: String): String =
+        if (isPinMode()) "Активен · $label 🔒" else "Активен · $label"
+
+    /** Замыкает текущий узел в selector — для кнопки «закрепить» в приложении. */
+    private fun pinCurrentNode() {
+        if (!isRunning) return
+        Thread {
+            try {
+                val proxiesJson = clashGet("/proxies") ?: return@Thread
+                val proxies = JSONObject(proxiesJson).optJSONObject("proxies") ?: return@Thread
+                val current = currentProxyNode(proxies)
+                if (current.isEmpty()) return@Thread
+
+                clashPut("/proxies/proxy", """{"name":"$current"}""")
+                clashDelete("/connections")
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putString("last_node", current)
+                    .apply()
+                if (isRunning) {
+                    startForegroundNotification(
+                        nodeStatusText(formatNodeLabel(current, getLastDelay(proxies.optJSONObject(current))))
+                    )
+                }
+                AppLog.i(TAG, "Сервер закреплён вручную: $current")
+            } catch (e: Exception) {
+                AppLog.w(TAG, "Не удалось закрепить текущий сервер", e)
             }
         }.start()
     }
@@ -554,7 +605,7 @@ class TunnelVpnService : VpnService() {
                     if (code.length == 2 && isRunning) {
                         val country = countryLabels[code] ?: "${isoToFlag(code)} $code"
                         val pingStr = if (delay > 0) " (${delay} ms)" else ""
-                        startForegroundNotification("Активен · $country$pingStr")
+                        startForegroundNotification(nodeStatusText("$country$pingStr"))
                     }
                 }
             } catch (e: Exception) {
@@ -930,6 +981,8 @@ class TunnelVpnService : VpnService() {
 
         val switchIntent = Intent(this, TunnelVpnService::class.java).apply {
             action = ACTION_SWITCH_SERVER
+            // Ручное переключение из шторки работает и при закреплённом сервере.
+            putExtra(EXTRA_MANUAL, true)
         }
         val switchPendingIntent = PendingIntent.getService(
             this,

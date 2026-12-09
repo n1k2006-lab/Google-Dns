@@ -89,9 +89,12 @@ for view_id in (
     "adBlockCheckBox",
     "backupButton",
     "logsButton",
+    "pinNodeCheckBox",
 ):
     assert f"@+id/{view_id}" in main_layout, f"В activity_main.xml нет {view_id}"
 assert "ПОДЕЛИТЬСЯ ЛОГАМИ" in main_layout, "Нет кнопки «Поделиться логами»"
+assert "ACTION_PIN_NODE" in service, "Нет закрепления сервера (ACTION_PIN_NODE)"
+assert "fun switchToNextServer(manual: Boolean)" in service, "Ручное переключение не отделено от авто"
 
 # Главный экран больше не ищет view по тексту
 for hack in ("hideLegacyViews", "findSaveButton", "findPackagesEditText", "findVerticalContainer"):

@@ -50,6 +50,8 @@ class MainActivity : AppCompatActivity() {
         binding.packagesInput.setText(Prefs.getTargetPackages(this).joinToString("\n"))
         binding.proxyInput.setText(Prefs.getProxyUri(this))
         binding.adBlockCheckBox.isChecked = tunnelPrefs().getBoolean("adblock_dns", false)
+        binding.pinNodeCheckBox.isChecked =
+            tunnelPrefs().getBoolean(TunnelVpnService.KEY_PIN_NODE, false)
 
         setupModeSelector()
         setupStopModeSelector()
@@ -149,6 +151,21 @@ class MainActivity : AppCompatActivity() {
 
         binding.backupButton.setOnClickListener { showBackupDialog() }
         binding.logsButton.setOnClickListener { shareLogs() }
+
+        binding.pinNodeCheckBox.setOnCheckedChangeListener { _, checked ->
+            tunnelPrefs().edit().putBoolean(TunnelVpnService.KEY_PIN_NODE, checked).apply()
+            if (checked && TunnelVpnService.isRunning) {
+                startService(Intent(this, TunnelVpnService::class.java).apply {
+                    action = TunnelVpnService.ACTION_PIN_NODE
+                })
+            }
+            Toast.makeText(
+                this,
+                if (checked) "Сервер закреплён: автопереключение отключено"
+                else "Автопереключение включено",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
     }
 
     private fun saveSettings() {
@@ -566,6 +583,7 @@ class MainActivity : AppCompatActivity() {
             put("mode", Prefs.getMode(this@MainActivity))
             put("favorite_node", prefs.getString(TunnelVpnService.KEY_FAVORITE_NODE, "") ?: "")
             put("adblock_dns", prefs.getBoolean("adblock_dns", false))
+            put("pin_node", prefs.getBoolean(TunnelVpnService.KEY_PIN_NODE, false))
             put("stop_mode", prefs.getString("stop_mode", "screen_off") ?: "screen_off")
         }
 
@@ -604,15 +622,18 @@ class MainActivity : AppCompatActivity() {
                         binding.rbBuiltin.isChecked = !v2ray
                     }
                     val adBlock = obj.optBoolean("adblock_dns", false)
+                    val pinNode = obj.optBoolean("pin_node", false)
                     prefs.edit()
                         .putString(
                             TunnelVpnService.KEY_FAVORITE_NODE,
                             obj.optString("favorite_node", "")
                         )
                         .putBoolean("adblock_dns", adBlock)
+                        .putBoolean(TunnelVpnService.KEY_PIN_NODE, pinNode)
                         .putString("stop_mode", obj.optString("stop_mode", "screen_off"))
                         .apply()
                     binding.adBlockCheckBox.isChecked = adBlock
+                    binding.pinNodeCheckBox.isChecked = pinNode
                     when (obj.optString("stop_mode", TunnelVpnService.MODE_SCREEN_OFF)) {
                         TunnelVpnService.MODE_IDLE -> binding.rbStopIdle.isChecked = true
                         TunnelVpnService.MODE_MANUAL -> binding.rbStopManual.isChecked = true
