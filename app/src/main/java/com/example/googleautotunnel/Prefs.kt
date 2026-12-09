@@ -1,6 +1,7 @@
 package com.example.googleautotunnel
 
 import android.content.Context
+import java.util.UUID
 
 object Prefs {
     private const val PREF_NAME = "auto_tunnel_prefs"
@@ -10,9 +11,13 @@ object Prefs {
     private const val KEY_FORCE_REFRESH = "force_refresh"
     private const val KEY_LAST_FETCH = "last_fetch_time"
     private const val KEY_NODE_COUNT = "last_node_count"
+    private const val KEY_CLASH_SECRET = "clash_secret"
 
     const val MODE_V2RAYNG = "v2rayng"
     const val MODE_BUILTIN = "builtin"
+
+    /** Логин локального HTTP-инбаунда sing-box (127.0.0.1:2080). */
+    const val LOCAL_PROXY_USER = "auto-tunnel"
 
     const val DEFAULT_SUB_URL =
         "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/vless.txt"
@@ -91,5 +96,19 @@ object Prefs {
     fun setLastNodeCount(context: Context, count: Int) {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit().putInt(KEY_NODE_COUNT, count).apply()
+    }
+
+    /**
+     * Секрет Clash API (127.0.0.1:9090) и пароль локального HTTP-прокси (127.0.0.1:2080).
+     * Без него любое приложение на устройстве могло бы переключать узлы и читать соединения.
+     * Генерируется один раз и сохраняется в настройках.
+     */
+    fun getClashSecret(context: Context): String {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val existing = prefs.getString(KEY_CLASH_SECRET, null)
+        if (!existing.isNullOrBlank()) return existing
+        val generated = UUID.randomUUID().toString().replace("-", "")
+        prefs.edit().putString(KEY_CLASH_SECRET, generated).apply()
+        return generated
     }
 }

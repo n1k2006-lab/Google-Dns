@@ -45,6 +45,9 @@ jobs:
           cd /tmp/sing-box
           gomobile bind -v -androidapi 26 -target=android/arm64 -javapkg=io.nekohasekai -tags="with_gvisor,with_quic,with_utls,with_reality_server,with_clash_api" -o "$GITHUB_WORKSPACE/app/libs/libbox.aar" ./experimental/libbox
 
+      - name: Check UI consistency
+        run: python3 fix_layout_modes.py
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:

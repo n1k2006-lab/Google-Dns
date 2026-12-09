@@ -12,6 +12,11 @@ object SubscriptionParser {
 
     data class ParseResult(val configJson: String, val nodeCount: Int)
 
+    const val DEFAULT_DNS_ADDRESS = "1.1.1.1"
+    const val ADGUARD_DNS_ADDRESS = "94.140.14.14"
+    const val LOCAL_PROXY_PORT = 2080
+    const val CLASH_API_ADDRESS = "127.0.0.1:9090"
+
     private const val MAX_NODES = 50
     private val validFingerprints = setOf(
         "chrome", "firefox", "edge", "safari", "ios", "random", "randomized"
@@ -41,7 +46,13 @@ object SubscriptionParser {
         "US" to Triple("🇺🇸", listOf("united states", "usa", "new york", "dallas", "ashburn"), Regex("(?<![a-zA-Z])US(?![a-zA-Z])", RegexOption.IGNORE_CASE))
     )
 
-    fun fetchAndBuildConfig(primarySource: String, fallbacks: List<String> = emptyList()): ParseResult {
+    fun fetchAndBuildConfig(
+        primarySource: String,
+        fallbacks: List<String> = emptyList(),
+        clashSecret: String = "",
+        httpProxyPassword: String = "",
+        adBlockDns: Boolean = false
+    ): ParseResult {
         val sources = if (primarySource.startsWith("http://") || primarySource.startsWith("https://")) {
             listOf(primarySource) + fallbacks
         } else {
@@ -145,13 +156,22 @@ object SubscriptionParser {
             put("log", JSONObject().put("level", "warn"))
             put("experimental", JSONObject().apply {
                 put("clash_api", JSONObject().apply {
-                    put("external_controller", "127.0.0.1:9090")
+                    put("external_controller", CLASH_API_ADDRESS)
+                    if (clashSecret.isNotEmpty()) put("secret", clashSecret)
                 })
             })
             put("dns", JSONObject().apply {
                 put("strategy", "ipv4_only")
                 put("servers", JSONArray().apply {
-                    put(JSONObject().put("tag", "remote").put("address", "1.1.1.1").put("detour", "proxy"))
+                    put(
+                        JSONObject()
+                            .put("tag", "remote")
+                            .put(
+                                "address",
+                                if (adBlockDns) ADGUARD_DNS_ADDRESS else DEFAULT_DNS_ADDRESS
+                            )
+                            .put("detour", "proxy")
+                    )
                 })
             })
             put("inbounds", JSONArray().apply {
@@ -159,6 +179,8 @@ object SubscriptionParser {
                     put("type", "tun")
                     put("tag", "tun-in")
                     put("inet4_address", "172.19.0.1/30")
+                    // Без IPv6-адреса целевые приложения уходили бы в обход туннеля по IPv6
+                    put("inet6_address", "fdfe:dcba:9876::1/126")
                     put("mtu", 1280)
                     put("auto_route", true)
                     put("stack", "gvisor")
@@ -168,7 +190,15 @@ object SubscriptionParser {
                     put("type", "http")
                     put("tag", "http-in")
                     put("listen", "127.0.0.1")
-                    put("listen_port", 2080)
+                    put("listen_port", LOCAL_PROXY_PORT)
+                    if (httpProxyPassword.isNotEmpty()) {
+                        put("users", JSONArray().apply {
+                            put(JSONObject().apply {
+                                put("username", Prefs.LOCAL_PROXY_USER)
+                                put("password", httpProxyPassword)
+                            })
+                        })
+                    }
                 })
             })
             put("outbounds", finalOutbounds)

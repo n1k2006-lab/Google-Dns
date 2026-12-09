@@ -12,6 +12,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -20,7 +21,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
-import android.os.Process
 import android.util.Log
 import android.widget.Toast
 import android.widget.RemoteViews
@@ -31,8 +31,11 @@ import io.nekohasekai.libbox.SetupOptions
 import org.json.JSONObject
 import java.io.File
 import java.lang.reflect.Proxy
+import java.net.Authenticator
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.PasswordAuthentication
 import java.net.Proxy as NetProxy
 import java.net.URL
 
@@ -61,7 +64,7 @@ class TunnelVpnService : VpnService() {
         private const val NOTIFICATION_ID = 1001
         private const val SERVERS_NOTIFICATION_ID = 1002
         const val ACTION_PICK_SERVER = "com.example.googleautotunnel.PICK_SERVER"
-        private const val CACHE_FILE_NAME = "singbox_config_v11.json"
+        const val CACHE_FILE_NAME = "singbox_config_v12.json"
         private const val REFRESH_INTERVAL_MS = 30 * 60 * 1000L
         private const val SCREEN_OFF_TIMEOUT_MS = 60_000L
         private const val IDLE_POLL_MS = 30_000L
@@ -97,6 +100,9 @@ class TunnelVpnService : VpnService() {
     private var networkCallbackRegistered = false
     private var lastNetworkId: String? = null
     private val ignoredNodes = mutableSetOf<String>()
+
+    private var platformInterfaceListener: Any? = null
+    private var platformInterfaceCallback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile
     private var lastTrafficBytes = -1L
@@ -214,6 +220,9 @@ class TunnelVpnService : VpnService() {
                 if (isRunning && getStopMode() == MODE_SCREEN_OFF && !isScreenOn) {
                     Log.i(TAG, "Экран выключен более 60 сек (AlarmManager), останавливаем VPN")
                     stopTunnel()
+                } else if (!isRunning) {
+                    // Будильник сработал уже после остановки VPN — не оставляем сервис висеть.
+                    stopSelf()
                 }
             }
         }
@@ -281,11 +290,11 @@ class TunnelVpnService : VpnService() {
         isRunning = true
         isReady = false
         registerSystemWatchers()
+        installLocalProxyAuth()
         val fav = getFavoriteNode()
         if (fav.isNotEmpty()) {
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString("last_node", fav).apply()
         } // sync-favorite-on-start
-        applyAdBlockDnsIfNeeded()
         startForegroundNotification("Запуск туннеля...")
         startProMonitor()
         TunnelTileService.requestUpdate(this)
@@ -293,6 +302,11 @@ class TunnelVpnService : VpnService() {
 
         Thread {
             try {
+                if (resolveAllowedPackages().isEmpty()) {
+                    throw IllegalStateException(
+                        "Не выбрано ни одного установленного приложения для туннеля"
+                    )
+                }
                 val cacheFile = File(filesDir, CACHE_FILE_NAME)
                 val forceRefresh = Prefs.consumeForceRefresh(this)
                 val lastFetch = Prefs.getLastFetchTime(this)
@@ -303,7 +317,7 @@ class TunnelVpnService : VpnService() {
                 val nodeCount: Int
 
                 if (!forceRefresh && cacheFile.exists() && cacheFile.length() > 100) {
-                    configJson = cacheFile.readText()
+                    configJson = patchDnsForAdBlock(cacheFile.readText())
                     nodeCount = Prefs.getLastNodeCount(this)
                     if (isStale) {
                         refreshCacheInBackground(cacheFile)
@@ -311,7 +325,10 @@ class TunnelVpnService : VpnService() {
                 } else {
                     val result = SubscriptionParser.fetchAndBuildConfig(
                         Prefs.getProxyUri(this),
-                        Prefs.FALLBACK_SUB_URLS
+                        Prefs.FALLBACK_SUB_URLS,
+                        clashSecret = Prefs.getClashSecret(this),
+                        httpProxyPassword = Prefs.getClashSecret(this),
+                        adBlockDns = isAdBlockDnsEnabled()
                     )
                     writeCacheAtomically(cacheFile, result.configJson)
                     Prefs.setLastFetchTime(this, now)
@@ -324,6 +341,8 @@ class TunnelVpnService : VpnService() {
                     basePath = filesDir.path
                     workingPath = filesDir.path
                     tempPath = cacheDir.path
+                    // Обход golang/go#68760: запуск sing-box в отдельном потоке на Android
+                    fixAndroidStack = true
                 }
                 Libbox.setup(setupOptions)
 
@@ -536,12 +555,17 @@ class TunnelVpnService : VpnService() {
         return history.optJSONObject(history.length() - 1)?.optInt("delay", 0) ?: 0
     }
 
+    private fun clashAuthorization(conn: HttpURLConnection) {
+        conn.setRequestProperty("Authorization", "Bearer ${Prefs.getClashSecret(this)}")
+    }
+
     private fun clashGet(path: String): String? {
         return try {
             val conn = (URL("$CLASH_API_BASE$path").openConnection() as HttpURLConnection).apply {
                 connectTimeout = 2000
                 readTimeout = 2000
                 requestMethod = "GET"
+                clashAuthorization(this)
             }
             if (conn.responseCode in 200..299) {
                 conn.inputStream.bufferedReader().use { it.readText() }
@@ -559,6 +583,7 @@ class TunnelVpnService : VpnService() {
                 requestMethod = "PUT"
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
+                clashAuthorization(this)
             }
             conn.outputStream.use { it.write(body.toByteArray()) }
             conn.responseCode
@@ -573,6 +598,7 @@ class TunnelVpnService : VpnService() {
                 connectTimeout = 2000
                 readTimeout = 2000
                 requestMethod = "DELETE"
+                clashAuthorization(this)
             }
             conn.responseCode
         } catch (e: Exception) {
@@ -594,7 +620,10 @@ class TunnelVpnService : VpnService() {
             try {
                 val result = SubscriptionParser.fetchAndBuildConfig(
                     Prefs.getProxyUri(this),
-                    Prefs.FALLBACK_SUB_URLS
+                    Prefs.FALLBACK_SUB_URLS,
+                    clashSecret = Prefs.getClashSecret(this),
+                    httpProxyPassword = Prefs.getClashSecret(this),
+                    adBlockDns = isAdBlockDnsEnabled()
                 )
                 writeCacheAtomically(cacheFile, result.configJson)
                 Prefs.setLastFetchTime(this, System.currentTimeMillis())
@@ -613,7 +642,7 @@ class TunnelVpnService : VpnService() {
         ) { _, method, args ->
             when (method.name) {
                 "autoDetectInterfaceControl" -> {
-                    val fd = (args?.get(0) as? Number)?.toInt() ?: -1
+                    val fd = (args?.getOrNull(0) as? Number)?.toInt() ?: -1
                     if (fd >= 0) protect(fd)
                     null
                 }
@@ -623,6 +652,24 @@ class TunnelVpnService : VpnService() {
                 "useProcFS" -> false
                 "underNetworkExtension" -> false
                 "includeAllNetworks" -> false
+                "startDefaultInterfaceMonitor" -> {
+                    startPlatformInterfaceMonitor(args?.getOrNull(0))
+                    null
+                }
+                "closeDefaultInterfaceMonitor" -> {
+                    stopPlatformInterfaceMonitor()
+                    null
+                }
+                // Ниже методы с примитивными возвратами: вернуть из прокси null нельзя,
+                // это даст NPE внутри JNI-вызова libbox.
+                "findConnectionOwner" -> -1
+                "packageNameByUid" ->
+                    packageNameForUid((args?.getOrNull(0) as? Number)?.toInt() ?: -1)
+                "uidByPackageName" -> uidForPackage(args?.getOrNull(0) as? String)
+                "writeLog" -> {
+                    Log.i(TAG, "libbox: ${args?.getOrNull(0) ?: ""}")
+                    null
+                }
                 else -> when (method.returnType) {
                     Boolean::class.javaPrimitiveType -> false
                     Int::class.javaPrimitiveType -> 0
@@ -633,20 +680,153 @@ class TunnelVpnService : VpnService() {
         } as PlatformInterface
     }
 
+    private fun packageNameForUid(uid: Int): String? {
+        if (uid < 0) return null
+        return try {
+            packageManager.getNameForUid(uid)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun uidForPackage(pkg: String?): Int {
+        if (pkg.isNullOrEmpty()) return -1
+        return try {
+            packageManager.getPackageUid(pkg, 0)
+        } catch (e: Exception) {
+            -1
+        }
+    }
+
+    /**
+     * libbox ждёт от платформы актуальный default interface при
+     * usePlatformDefaultInterfaceMonitor = true. Без этих колбэков монитор
+     * остаётся с индексом -1, и sing-box не видит смену сети.
+     */
+    private fun startPlatformInterfaceMonitor(listener: Any?) {
+        if (listener == null) return
+        stopPlatformInterfaceMonitor()
+        platformInterfaceListener = listener
+        val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                notifyDefaultInterface(network)
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                notifyDefaultInterface(network)
+            }
+        }
+        // Только физическая сеть: сам VPN-интерфейс не должен стать «default interface».
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        try {
+            cm.registerNetworkCallback(request, callback)
+            platformInterfaceCallback = callback
+        } catch (e: Exception) {
+            Log.w(TAG, "Не удалось подписаться на default interface", e)
+        }
+    }
+
+    private fun stopPlatformInterfaceMonitor() {
+        val callback = platformInterfaceCallback ?: return
+        platformInterfaceCallback = null
+        platformInterfaceListener = null
+        try {
+            (getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager)
+                ?.unregisterNetworkCallback(callback)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun notifyDefaultInterface(network: Network) {
+        val listener = platformInterfaceListener ?: return
+        val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val name = try {
+            cm.getLinkProperties(network)?.interfaceName
+        } catch (e: Exception) {
+            null
+        } ?: return
+        val index = try {
+            NetworkInterface.getByName(name)?.index ?: 0
+        } catch (e: Exception) {
+            0
+        }
+        try {
+            // InterfaceUpdateListener генерируется gomobile: вызываем по имени,
+            // чтобы не зависеть от точного класса в конкретной сборке AAR.
+            listener.javaClass.methods
+                .firstOrNull { it.name == "updateDefaultInterface" && it.parameterTypes.size == 2 }
+                ?.invoke(listener, name, index)
+        } catch (e: Exception) {
+            Log.w(TAG, "Не удалось передать default interface в libbox", e)
+        }
+    }
+
+    private fun installLocalProxyAuth() {
+        val password = Prefs.getClashSecret(this)
+        try {
+            Authenticator.setDefault(object : Authenticator() {
+                override fun getPasswordAuthentication(): PasswordAuthentication? {
+                    if (requestorType != Authenticator.RequestorType.PROXY) return null
+                    return PasswordAuthentication(
+                        Prefs.LOCAL_PROXY_USER,
+                        password.toCharArray()
+                    )
+                }
+            })
+        } catch (e: Exception) {
+            Log.w(TAG, "Не удалось включить авторизацию локального прокси", e)
+        }
+    }
+
+    /** Пакеты из настроек, которые реально установлены на устройстве. */
+    private fun resolveAllowedPackages(): List<String> {
+        val pm = packageManager
+        val result = mutableListOf<String>()
+        for (pkg in Prefs.getTargetPackages(this)) {
+            val installed = try {
+                pm.getApplicationInfo(pkg, 0)
+                true
+            } catch (e: Exception) {
+                false
+            }
+            if (installed) {
+                result.add(pkg)
+            } else {
+                Log.w(TAG, "Пакет не найден: $pkg")
+            }
+        }
+        return result
+    }
+
     private fun openTunInterface(): Int {
         val builder = Builder()
             .setSession("GoogleAutoTunnel")
             .setMtu(1280)
             .addAddress("172.19.0.1", 30)
+            .addAddress("fdfe:dcba:9876::1", 126)
             .addRoute("0.0.0.0", 0)
-            .addDnsServer("1.1.1.1")
+            .addRoute("::", 0)
+            .addDnsServer(SubscriptionParser.DEFAULT_DNS_ADDRESS)
 
-        val targetPackages = Prefs.getTargetPackages(this)
-        for (pkg in targetPackages) {
+        var allowedCount = 0
+        for (pkg in resolveAllowedPackages()) {
             try {
                 builder.addAllowedApplication(pkg)
+                allowedCount++
             } catch (e: Exception) {
                 Log.w(TAG, "Пакет не найден: $pkg")
+            }
+        }
+        if (allowedCount == 0) {
+            // Fail-closed: пустой список не должен превращать per-app VPN в глобальный.
+            Log.e(TAG, "Нет доступных целевых приложений — туннелируем только свой процесс")
+            try {
+                builder.addAllowedApplication(packageName)
+            } catch (_: Exception) {
             }
         }
 
@@ -655,10 +835,14 @@ class TunnelVpnService : VpnService() {
     }
 
     private fun stopTunnel() {
-        if (!isRunning && boxService == null && tunInterface == null) return
+        if (!isRunning && boxService == null && tunInterface == null) {
+            stopSelf()
+            return
+        }
         isRunning = false
         isReady = false
         unregisterSystemWatchers()
+        stopPlatformInterfaceMonitor()
         stopProMonitor()
         stopForeground(STOP_FOREGROUND_REMOVE)
         TunnelTileService.requestUpdate(this)
@@ -681,8 +865,6 @@ class TunnelVpnService : VpnService() {
                 Log.e(TAG, "Ошибка закрытия TUN", e)
             }
             stopSelf()
-            Thread.sleep(200)
-            Process.killProcess(Process.myPid())
         }.start()
     }
 
@@ -697,6 +879,7 @@ class TunnelVpnService : VpnService() {
     }
 
     private fun startForegroundNotification(text: String) {
+        lastNotifText = text
         val manager = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
@@ -895,6 +1078,10 @@ class TunnelVpnService : VpnService() {
                 val conn = java.net.URL("http://127.0.0.1:9090/proxies").openConnection() as java.net.HttpURLConnection
                 conn.connectTimeout = 2000
                 conn.readTimeout = 2000
+                conn.setRequestProperty(
+                    "Authorization",
+                    "Bearer ${Prefs.getClashSecret(this@TunnelVpnService)}"
+                )
                 val body = conn.inputStream.bufferedReader().readText()
                 val proxies = org.json.JSONObject(body).optJSONObject("proxies") ?: return@Thread
                 val proxyGroup = proxies.optJSONObject("proxy") ?: return@Thread
@@ -932,20 +1119,25 @@ class TunnelVpnService : VpnService() {
         else String.format("%.0f КБ/с", kb)
     }
 
-    private fun applyAdBlockDnsIfNeeded() {
-        val adBlock = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean("adblock_dns", false)
-        val cfgFile = java.io.File(filesDir, "singbox_config_v11.json")
-        if (!cfgFile.exists()) return
-        try {
-            var json = cfgFile.readText()
-            if (adBlock) {
-                json = json.replace("https://dns.google/dns-query", "94.140.14.14")
-                    .replace("https://1.1.1.1/dns-query", "94.140.14.14")
-                    .replace("\"8.8.8.8\"", "\"94.140.14.14\"")
-                    .replace("\"1.1.1.1\"", "\"94.140.14.14\"")
-            }
-            cfgFile.writeText(json)
-        } catch (_: Exception) {}
+    private fun isAdBlockDnsEnabled(): Boolean =
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean("adblock_dns", false)
+
+    /**
+     * Подменяет DNS-сервер в готовом конфиге, не изменяя файл кэша:
+     * иначе фоновая докачка конфига возвращала бы обычный DNS и AdGuard «отключался» сам.
+     */
+    private fun patchDnsForAdBlock(configJson: String): String {
+        return if (isAdBlockDnsEnabled()) {
+            configJson.replace(
+                "\"${SubscriptionParser.DEFAULT_DNS_ADDRESS}\"",
+                "\"${SubscriptionParser.ADGUARD_DNS_ADDRESS}\""
+            )
+        } else {
+            configJson.replace(
+                "\"${SubscriptionParser.ADGUARD_DNS_ADDRESS}\"",
+                "\"${SubscriptionParser.DEFAULT_DNS_ADDRESS}\""
+            )
+        }
     }
 
     private fun startProMonitor() {
@@ -983,6 +1175,10 @@ class TunnelVpnService : VpnService() {
                             val conn = url.openConnection() as java.net.HttpURLConnection
                             conn.connectTimeout = 3500
                             conn.readTimeout = 3500
+                            conn.setRequestProperty(
+                                "Authorization",
+                                "Bearer ${Prefs.getClashSecret(this@TunnelVpnService)}"
+                            )
                             if (conn.responseCode == 200) {
                                 val body = conn.inputStream.bufferedReader().readText()
                                 lastPingMs = org.json.JSONObject(body).optInt("delay", -1)

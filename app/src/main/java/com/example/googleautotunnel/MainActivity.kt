@@ -100,13 +100,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         val proxyLabel = TextView(this).apply {
-            text = "Ссылка прокси (vless:// или socks5:// для встроенного движка):"
+            text = "Ссылка на подписку (http/https) или один ключ vless://:"
             textSize = 15f
             setPadding(0, 24, 0, 0)
         }
 
         val proxyInput = EditText(this).apply {
-            hint = "vless://... или socks5://user:pass@ip:port"
+            hint = "https://.../sub.txt или vless://uuid@host:443?...#Название"
             setText(Prefs.getProxyUri(this@MainActivity))
         }
 
@@ -198,6 +198,8 @@ class MainActivity : AppCompatActivity() {
         val vpnState = if (TunnelVpnService.isRunning) "АКТИВЕН" else "ОСТАНОВЛЕН"
         statusText.text = "Спецвозможности: $accStatus\nVPN-разрешение: $vpnPerm\nВстроенный TUN: $vpnState"
     }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     private fun requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -312,10 +314,11 @@ class MainActivity : AppCompatActivity() {
     private fun hideLegacyViews(view: View) {
         if (view is TextView) {
             val t = view.text?.toString() ?: ""
-            if (t.contains("v2rayNG", ignoreCase = true) ||
-                t.contains("СПЕЦВОЗМОЖНОСТ", ignoreCase = true) ||
-                t.contains("Режим работы:", ignoreCase = true) ||
-                t.contains("Встроенный TunnelVpnService", ignoreCase = true)
+            // Прячем только переключатель режимов (встроенный движок теперь основной),
+            // кнопка включения спецвозможностей должна оставаться доступной.
+            if (t.startsWith("Контроллер v2rayNG") ||
+                t.startsWith("Встроенный TunnelVpnService") ||
+                t.startsWith("Режим работы:")
             ) {
                 view.visibility = View.GONE
             }
@@ -370,7 +373,7 @@ class MainActivity : AppCompatActivity() {
         val btnRefreshNodes = Button(this).apply {
             text = "ОБНОВИТЬ БАЗУ СЕРВЕРОВ СЕЙЧАС"
             setOnClickListener {
-                File(filesDir, "singbox_config_v11.json").delete()
+                File(filesDir, TunnelVpnService.CACHE_FILE_NAME).delete()
                 getSharedPreferences(TunnelVpnService.PREFS_NAME, MODE_PRIVATE)
                     .edit()
                     .remove("last_node")
@@ -422,7 +425,7 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(scroll, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
-            1000
+            dp(360)
         ))
 
         // (name, label, delayMs)
@@ -473,6 +476,10 @@ class MainActivity : AppCompatActivity() {
                         connectTimeout = 2500
                         readTimeout = 2500
                         requestMethod = "GET"
+                        setRequestProperty(
+                            "Authorization",
+                            "Bearer " + Prefs.getClashSecret(this@MainActivity)
+                        )
                     }
                     if (conn.responseCode in 200..299) {
                         val body = conn.inputStream.bufferedReader().use { it.readText() }
@@ -587,7 +594,7 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(scroll, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
-            900
+            dp(360)
         ))
 
         fun renderList(query: String) {
@@ -634,7 +641,6 @@ class MainActivity : AppCompatActivity() {
             isChecked = prefs.getBoolean("adblock_dns", false)
             setOnCheckedChangeListener { _, checked ->
                 prefs.edit().putBoolean("adblock_dns", checked).apply()
-                File(filesDir, "singbox_config_v11.json").delete()
                 Toast.makeText(
                     this@MainActivity,
                     if (checked) "AdGuard DNS включён (перезапустите VPN)" else "Обычный DNS (перезапустите VPN)",
@@ -658,6 +664,8 @@ class MainActivity : AppCompatActivity() {
 
         val exportObj = org.json.JSONObject().apply {
             put("packages", pkgInput?.text?.toString() ?: "")
+            put("proxy_uri", Prefs.getProxyUri(this@MainActivity))
+            put("mode", Prefs.getMode(this@MainActivity))
             put("favorite_node", prefs.getString(TunnelVpnService.KEY_FAVORITE_NODE, "") ?: "")
             put("adblock_dns", prefs.getBoolean("adblock_dns", false))
             put("stop_mode", prefs.getString("stop_mode", "screen_off") ?: "screen_off")
@@ -685,12 +693,17 @@ class MainActivity : AppCompatActivity() {
                         pkgInput?.setText(pkgs)
                         findSaveButton(root)?.performClick()
                     }
+                    val proxy = obj.optString("proxy_uri", "")
+                    if (proxy.isNotEmpty()) Prefs.setProxyUri(this@MainActivity, proxy)
+                    val mode = obj.optString("mode", "")
+                    if (mode.isNotEmpty()) Prefs.setMode(this@MainActivity, mode)
                     prefs.edit()
                         .putString(TunnelVpnService.KEY_FAVORITE_NODE, obj.optString("favorite_node", ""))
                         .putBoolean("adblock_dns", obj.optBoolean("adblock_dns", false))
                         .putString("stop_mode", obj.optString("stop_mode", "screen_off"))
                         .apply()
-                    File(filesDir, "singbox_config_v11.json").delete()
+                    File(filesDir, TunnelVpnService.CACHE_FILE_NAME).delete()
+                    updateStatus()
                     Toast.makeText(this, "Настройки восстановлены", Toast.LENGTH_SHORT).show()
                 } catch (e: Exception) {
                     Toast.makeText(this, "Ошибка JSON: ${e.message}", Toast.LENGTH_LONG).show()
