@@ -70,8 +70,35 @@ assert not os.path.exists("app/src/main/res/layout/notification_server_item.xml"
 # Тест пингов в диалоге серверов и экспорт логов
 assert "private fun pingNode(" in code, "Нет pingNode в MainActivity"
 assert "fun pingAllServers()" in code, "Нет локальной pingAllServers в диалоге"
-assert "ПОДЕЛИТЬСЯ ЛОГАМИ" in code, "Нет кнопки «Поделиться логами»"
 assert "private fun shareLogs()" in code, "Не найден shareLogs"
+
+main_layout = open("app/src/main/res/layout/activity_main.xml").read()
+for view_id in (
+    "statusText",
+    "modeGroup",
+    "packagesInput",
+    "proxyInput",
+    "saveButton",
+    "accessibilityButton",
+    "vpnPermissionButton",
+    "testVpnButton",
+    "stopModeGroup",
+    "pickServerButton",
+    "pickAppsButton",
+    "refreshNodesButton",
+    "adBlockCheckBox",
+    "backupButton",
+    "logsButton",
+):
+    assert f"@+id/{view_id}" in main_layout, f"В activity_main.xml нет {view_id}"
+assert "ПОДЕЛИТЬСЯ ЛОГАМИ" in main_layout, "Нет кнопки «Поделиться логами»"
+
+# Главный экран больше не ищет view по тексту
+for hack in ("hideLegacyViews", "findSaveButton", "findPackagesEditText", "findVerticalContainer"):
+    assert hack not in code, f"В MainActivity остался хак {hack}"
+assert "ActivityMainBinding" in code, "MainActivity должен использовать ViewBinding"
+assert "viewBinding = true" in open("app/build.gradle.kts").read(), "ViewBinding не включён"
+
 assert os.path.exists("app/src/main/java/com/example/googleautotunnel/AppLog.kt"), "Нет AppLog.kt"
 assert os.path.exists("app/src/test/java/com/example/googleautotunnel/SubscriptionParserTest.kt"), \
     "Нет unit-тестов парсера подписок"

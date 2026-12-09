@@ -1,34 +1,28 @@
 package com.example.googleautotunnel
-import android.view.View
-import java.io.File
-import android.widget.CheckBox
-import android.text.TextWatcher
-import android.text.Editable
-import android.app.AlertDialog
-import android.view.ViewGroup
-import android.os.PowerManager
-import android.net.Uri
-import android.content.pm.PackageManager
-import android.Manifest
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityServiceInfo
-import android.content.Context
+import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.accessibility.AccessibilityManager
-import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.RadioButton
-import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import com.example.googleautotunnel.databinding.ActivityMainBinding
+import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
@@ -36,7 +30,7 @@ class MainActivity : AppCompatActivity() {
         private const val CLASH_API = "http://127.0.0.1:9090"
     }
 
-    private lateinit var statusText: TextView
+    private lateinit var binding: ActivityMainBinding
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -47,142 +41,19 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
         requestNotificationPermissionIfNeeded()
         requestIgnoreBatteryOptimizationIfNeeded()
-        window.decorView.post {
-            setupStopModeSelector()
-            setupExtraControls()
-        }
 
-        val scroll = ScrollView(this)
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(48, 80, 48, 80)
-        }
+        binding.packagesInput.setText(Prefs.getTargetPackages(this).joinToString("\n"))
+        binding.proxyInput.setText(Prefs.getProxyUri(this))
+        binding.adBlockCheckBox.isChecked = tunnelPrefs().getBoolean("adblock_dns", false)
 
-        val title = TextView(this).apply {
-            text = "Google Auto-Tunnel"
-            textSize = 24f
-            setPadding(0, 0, 0, 24)
-        }
-
-        statusText = TextView(this).apply {
-            textSize = 14f
-            setPadding(0, 0, 0, 32)
-        }
-
-        val modeLabel = TextView(this).apply {
-            text = "Режим работы:"
-            textSize = 16f
-            setPadding(0, 0, 0, 8)
-        }
-
-        val rbV2ray = RadioButton(this).apply {
-            id = 101
-            text = "Контроллер v2rayNG (рекомендуется для старта)"
-        }
-        val rbBuiltin = RadioButton(this).apply {
-            id = 102
-            text = "Встроенный TunnelVpnService (под libbox.aar)"
-        }
-
-        val radioGroup = RadioGroup(this).apply {
-            addView(rbV2ray)
-            addView(rbBuiltin)
-            check(if (Prefs.getMode(this@MainActivity) == Prefs.MODE_V2RAYNG) 101 else 102)
-            setPadding(0, 0, 0, 24)
-        }
-
-        val pkgLabel = TextView(this).apply {
-            text = "Пакеты для авто-туннеля (по одному на строку):"
-            textSize = 15f
-        }
-
-        val pkgInput = EditText(this).apply {
-            setText(Prefs.getTargetPackages(this@MainActivity).joinToString("\n"))
-            minLines = 3
-        }
-
-        val proxyLabel = TextView(this).apply {
-            text = "Ссылка на подписку (http/https) или один ключ vless://:"
-            textSize = 15f
-            setPadding(0, 24, 0, 0)
-        }
-
-        val proxyInput = EditText(this).apply {
-            hint = "https://.../sub.txt или vless://uuid@host:443?...#Название"
-            setText(Prefs.getProxyUri(this@MainActivity))
-        }
-
-        val saveBtn = Button(this).apply {
-            text = "Сохранить настройки"
-            setOnClickListener {
-                val mode = if (radioGroup.checkedRadioButtonId == 101) {
-                    Prefs.MODE_V2RAYNG
-                } else {
-                    Prefs.MODE_BUILTIN
-                }
-                Prefs.setMode(this@MainActivity, mode)
-                Prefs.setTargetPackages(this@MainActivity, pkgInput.text.toString())
-                Prefs.setProxyUri(this@MainActivity, proxyInput.text.toString())
-                Toast.makeText(this@MainActivity, "Настройки сохранены", Toast.LENGTH_SHORT).show()
-                updateStatus()
-            }
-        }
-
-        val accBtn = Button(this).apply {
-            text = "1. Включить в Спецвозможностях"
-            setOnClickListener {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            }
-        }
-
-        val vpnBtn = Button(this).apply {
-            text = "2. Выдать разрешение VPN"
-            setOnClickListener {
-                val intent = VpnService.prepare(this@MainActivity)
-                if (intent != null) {
-                    vpnPermissionLauncher.launch(intent)
-                } else {
-                    Toast.makeText(this@MainActivity, "VPN-разрешение уже выдано", Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-
-        val testBtn = Button(this).apply {
-            text = "Тест встроенного VPN (Вкл / Выкл)"
-            setOnClickListener {
-                val intent = Intent(this@MainActivity, TunnelVpnService::class.java).apply {
-                    action = if (TunnelVpnService.isRunning) {
-                        TunnelVpnService.ACTION_STOP
-                    } else {
-                        TunnelVpnService.ACTION_START
-                    }
-                }
-                if (!TunnelVpnService.isRunning && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    startForegroundService(intent)
-                } else {
-                    startService(intent)
-                }
-                window.decorView.postDelayed({ updateStatus() }, 400)
-            }
-        }
-
-        layout.addView(title)
-        layout.addView(statusText)
-        layout.addView(modeLabel)
-        layout.addView(radioGroup)
-        layout.addView(pkgLabel)
-        layout.addView(pkgInput)
-        layout.addView(proxyLabel)
-        layout.addView(proxyInput)
-        layout.addView(saveBtn)
-        layout.addView(accBtn)
-        layout.addView(vpnBtn)
-        layout.addView(testBtn)
-
-        scroll.addView(layout)
-        setContentView(scroll)
+        setupModeSelector()
+        setupStopModeSelector()
+        setupListeners()
     }
 
     override fun onResume() {
@@ -190,9 +61,122 @@ class MainActivity : AppCompatActivity() {
         updateStatus()
     }
 
+    private fun tunnelPrefs() =
+        getSharedPreferences(TunnelVpnService.PREFS_NAME, MODE_PRIVATE)
+
+    private fun setupModeSelector() {
+        val v2ray = Prefs.getMode(this) == Prefs.MODE_V2RAYNG
+        binding.rbV2rayNg.isChecked = v2ray
+        binding.rbBuiltin.isChecked = !v2ray
+        binding.modeGroup.setOnCheckedChangeListener { _, checkedId ->
+            Prefs.setMode(
+                this,
+                if (checkedId == R.id.rbV2rayNg) Prefs.MODE_V2RAYNG else Prefs.MODE_BUILTIN
+            )
+            updateStatus()
+        }
+    }
+
+    private fun setupStopModeSelector() {
+        val current = tunnelPrefs().getString(
+            TunnelVpnService.KEY_STOP_MODE,
+            TunnelVpnService.MODE_SCREEN_OFF
+        ) ?: TunnelVpnService.MODE_SCREEN_OFF
+
+        when (current) {
+            TunnelVpnService.MODE_IDLE -> binding.rbStopIdle.isChecked = true
+            TunnelVpnService.MODE_MANUAL -> binding.rbStopManual.isChecked = true
+            else -> binding.rbStopScreenOff.isChecked = true
+        }
+
+        binding.stopModeGroup.setOnCheckedChangeListener { _, checkedId ->
+            val mode = when (checkedId) {
+                R.id.rbStopIdle -> TunnelVpnService.MODE_IDLE
+                R.id.rbStopManual -> TunnelVpnService.MODE_MANUAL
+                else -> TunnelVpnService.MODE_SCREEN_OFF
+            }
+            tunnelPrefs().edit().putString(TunnelVpnService.KEY_STOP_MODE, mode).apply()
+            if (TunnelVpnService.isRunning) {
+                startService(Intent(this, TunnelVpnService::class.java).apply {
+                    action = TunnelVpnService.ACTION_UPDATE_MODE
+                })
+            }
+        }
+    }
+
+    private fun setupListeners() {
+        binding.saveButton.setOnClickListener { saveSettings() }
+
+        binding.accessibilityButton.setOnClickListener {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
+
+        binding.vpnPermissionButton.setOnClickListener {
+            val intent = VpnService.prepare(this)
+            if (intent != null) {
+                vpnPermissionLauncher.launch(intent)
+            } else {
+                Toast.makeText(this, "VPN-разрешение уже выдано", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        binding.testVpnButton.setOnClickListener {
+            val running = TunnelVpnService.isRunning
+            val intent = Intent(this, TunnelVpnService::class.java).apply {
+                action = if (running) TunnelVpnService.ACTION_STOP else TunnelVpnService.ACTION_START
+            }
+            if (!running && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+            binding.root.postDelayed({ updateStatus() }, 400)
+        }
+
+        binding.pickServerButton.setOnClickListener { showServerPickerDialog() }
+        binding.pickAppsButton.setOnClickListener { showAppPickerDialog() }
+        binding.refreshNodesButton.setOnClickListener { refreshNodeBase() }
+
+        binding.adBlockCheckBox.setOnCheckedChangeListener { _, checked ->
+            tunnelPrefs().edit().putBoolean("adblock_dns", checked).apply()
+            Toast.makeText(
+                this,
+                if (checked) "AdGuard DNS включён (перезапустите VPN)"
+                else "Обычный DNS (перезапустите VPN)",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        binding.backupButton.setOnClickListener { showBackupDialog() }
+        binding.logsButton.setOnClickListener { shareLogs() }
+    }
+
+    private fun saveSettings() {
+        Prefs.setMode(
+            this,
+            if (binding.rbV2rayNg.isChecked) Prefs.MODE_V2RAYNG else Prefs.MODE_BUILTIN
+        )
+        Prefs.setTargetPackages(this, binding.packagesInput.text.toString())
+        Prefs.setProxyUri(this, binding.proxyInput.text.toString())
+        Toast.makeText(this, "Настройки сохранены", Toast.LENGTH_SHORT).show()
+        updateStatus()
+    }
+
+    private fun refreshNodeBase() {
+        File(filesDir, TunnelVpnService.CACHE_FILE_NAME).delete()
+        tunnelPrefs().edit().remove("last_node").apply()
+        Toast.makeText(this, "Кэш серверов очищен. Перезапустите VPN.", Toast.LENGTH_SHORT).show()
+        if (TunnelVpnService.isRunning) {
+            startService(Intent(this, TunnelVpnService::class.java).apply {
+                action = TunnelVpnService.ACTION_STOP
+            })
+        }
+    }
+
     private fun isAccessibilityEnabled(): Boolean {
-        val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
-        val enabled = am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+        val am = getSystemService(ACCESSIBILITY_SERVICE) as AccessibilityManager
+        val enabled =
+            am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
         return enabled.any { it.resolveInfo.serviceInfo.packageName == packageName }
     }
 
@@ -200,14 +184,17 @@ class MainActivity : AppCompatActivity() {
         val accStatus = if (isAccessibilityEnabled()) "ВКЛ" else "ВЫКЛ"
         val vpnPerm = if (VpnService.prepare(this) == null) "ВЫДАНО" else "НЕТ"
         val vpnState = if (TunnelVpnService.isRunning) "АКТИВЕН" else "ОСТАНОВЛЕН"
-        statusText.text = "Спецвозможности: $accStatus\nVPN-разрешение: $vpnPerm\nВстроенный TUN: $vpnState"
+        binding.statusText.text =
+            "Спецвозможности: $accStatus\nVPN-разрешение: $vpnPerm\nВстроенный TUN: $vpnState"
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     private fun requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1002)
             }
         }
@@ -229,190 +216,23 @@ class MainActivity : AppCompatActivity() {
                 try {
                     startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                     Prefs.markBatteryPromptShown(this)
-                } catch (_: Exception) {}
-            }
-        }
-    }
-
-    private fun findFirstLinearLayout(view: ViewGroup): LinearLayout? {
-        if (view is LinearLayout && view.orientation == LinearLayout.VERTICAL) return view
-        for (i in 0 until view.childCount) {
-            val child = view.getChildAt(i)
-            if (child is ViewGroup) {
-                val found = findFirstLinearLayout(child)
-                if (found != null) return found
-            }
-        }
-        return null
-    }
-
-    private fun setupStopModeSelector() {
-        val root = findViewById<ViewGroup>(android.R.id.content) ?: return
-        val container = findFirstLinearLayout(root) ?: return
-
-        val prefs = getSharedPreferences(TunnelVpnService.PREFS_NAME, MODE_PRIVATE)
-        val currentMode = prefs.getString(
-            TunnelVpnService.KEY_STOP_MODE,
-            TunnelVpnService.MODE_SCREEN_OFF
-        ) ?: TunnelVpnService.MODE_SCREEN_OFF
-
-        val title = TextView(this).apply {
-            text = "Автоотключение VPN:"
-            textSize = 15f
-            setPadding(0, 32, 0, 8)
-        }
-
-        val rbScreenOff = RadioButton(this).apply {
-            id = 2001
-            text = "При блокировке экрана (60 сек)"
-        }
-        val rbIdle = RadioButton(this).apply {
-            id = 2002
-            text = "При простое трафика (3 мин)"
-        }
-        val rbManual = RadioButton(this).apply {
-            id = 2003
-            text = "Только вручную (кнопка в шторке)"
-        }
-
-        val group = RadioGroup(this).apply {
-            orientation = RadioGroup.VERTICAL
-            addView(rbScreenOff)
-            addView(rbIdle)
-            addView(rbManual)
-            check(
-                when (currentMode) {
-                    TunnelVpnService.MODE_IDLE -> rbIdle.id
-                    TunnelVpnService.MODE_MANUAL -> rbManual.id
-                    else -> rbScreenOff.id
-                }
-            )
-            setOnCheckedChangeListener { _, checkedId ->
-                val mode = when (checkedId) {
-                    rbIdle.id -> TunnelVpnService.MODE_IDLE
-                    rbManual.id -> TunnelVpnService.MODE_MANUAL
-                    else -> TunnelVpnService.MODE_SCREEN_OFF
-                }
-                prefs.edit().putString(TunnelVpnService.KEY_STOP_MODE, mode).apply()
-                if (TunnelVpnService.isRunning) {
-                    val intent = Intent(this@MainActivity, TunnelVpnService::class.java).apply {
-                        action = TunnelVpnService.ACTION_UPDATE_MODE
-                    }
-                    startService(intent)
+                } catch (_: Exception) {
                 }
             }
         }
-
-        container.addView(title)
-        container.addView(group)
-    }
-
-    private fun findVerticalContainer(view: View): LinearLayout? {
-        if (view is LinearLayout && view.orientation == LinearLayout.VERTICAL) return view
-        if (view is ViewGroup) {
-            for (i in 0 until view.childCount) {
-                val found = findVerticalContainer(view.getChildAt(i))
-                if (found != null) return found
-            }
-        }
-        return null
-    }
-
-    private fun hideLegacyViews(view: View) {
-        if (view is TextView) {
-            val t = view.text?.toString() ?: ""
-            // Прячем только переключатель режимов (встроенный движок теперь основной),
-            // кнопка включения спецвозможностей должна оставаться доступной.
-            if (t.startsWith("Контроллер v2rayNG") ||
-                t.startsWith("Встроенный TunnelVpnService") ||
-                t.startsWith("Режим работы:")
-            ) {
-                view.visibility = View.GONE
-            }
-        }
-        if (view is ViewGroup) {
-            for (i in 0 until view.childCount) {
-                hideLegacyViews(view.getChildAt(i))
-            }
-        }
-    }
-
-    private fun findPackagesEditText(view: View): EditText? {
-        if (view is EditText) {
-            val t = view.text?.toString() ?: ""
-            if (t.contains("com.google.") || (!t.startsWith("http") && !t.startsWith("vless"))) {
-                return view
-            }
-        }
-        if (view is ViewGroup) {
-            for (i in 0 until view.childCount) {
-                val found = findPackagesEditText(view.getChildAt(i))
-                if (found != null) return found
-            }
-        }
-        return null
-    }
-
-    private fun findSaveButton(view: View): Button? {
-        if (view is Button && view.text?.toString()?.contains("СОХРАНИТЬ", ignoreCase = true) == true) {
-            return view
-        }
-        if (view is ViewGroup) {
-            for (i in 0 until view.childCount) {
-                val found = findSaveButton(view.getChildAt(i))
-                if (found != null) return found
-            }
-        }
-        return null
-    }
-
-    private fun setupExtraControls() {
-        val root = findViewById<ViewGroup>(android.R.id.content) ?: return
-        hideLegacyViews(root)
-
-        val container = findVerticalContainer(root) ?: return
-
-        val btnPickApps = Button(this).apply {
-            text = "ВЫБРАТЬ ПРИЛОЖЕНИЯ (ГАЛОЧКАМИ)"
-            setOnClickListener { showAppPickerDialog(root) }
-        }
-
-        val btnRefreshNodes = Button(this).apply {
-            text = "ОБНОВИТЬ БАЗУ СЕРВЕРОВ СЕЙЧАС"
-            setOnClickListener {
-                File(filesDir, TunnelVpnService.CACHE_FILE_NAME).delete()
-                getSharedPreferences(TunnelVpnService.PREFS_NAME, MODE_PRIVATE)
-                    .edit()
-                    .remove("last_node")
-                    .apply()
-                Toast.makeText(this@MainActivity, "Кэш серверов очищен. Перезапустите VPN.", Toast.LENGTH_SHORT).show()
-                if (TunnelVpnService.isRunning) {
-                    startService(Intent(this@MainActivity, TunnelVpnService::class.java).apply {
-                        action = TunnelVpnService.ACTION_STOP
-                    })
-                }
-            }
-        }
-
-        val btnPickServer = Button(this).apply {
-            text = "ВЫБРАТЬ СЕРВЕР"
-            setOnClickListener { showServerPickerDialog() }
-        }
-
-        container.addView(btnPickServer)
-        container.addView(btnPickApps)
-        container.addView(btnRefreshNodes)
-        setupProControls(root, container)
     }
 
     private fun showServerPickerDialog() {
         if (!TunnelVpnService.isRunning) {
-            Toast.makeText(this, "Сначала запустите туннель (Тест встроенного VPN)", Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                this,
+                "Сначала запустите туннель (Тест встроенного VPN)",
+                Toast.LENGTH_LONG
+            ).show()
             return
         }
 
-        val prefs = getSharedPreferences(TunnelVpnService.PREFS_NAME, MODE_PRIVATE)
-        val favorite = prefs.getString(TunnelVpnService.KEY_FAVORITE_NODE, "") ?: ""
+        val favorite = tunnelPrefs().getString(TunnelVpnService.KEY_FAVORITE_NODE, "") ?: ""
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -430,10 +250,10 @@ class MainActivity : AppCompatActivity() {
         val scroll = ScrollView(this).apply {
             addView(listLayout)
         }
-        container.addView(scroll, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(360)
-        ))
+        container.addView(
+            scroll,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(360))
+        )
 
         // (name, label, delayMs)
         val servers = mutableListOf<Triple<String, String, Int>>()
@@ -504,7 +324,8 @@ class MainActivity : AppCompatActivity() {
                                 if (name.isEmpty() || name == "auto") continue
                                 val nodeObj = proxies?.optJSONObject(name)
                                 val delay = nodeObj?.optJSONArray("history")?.let { h ->
-                                    if (h.length() == 0) -1 else h.optJSONObject(h.length() - 1)?.optInt("delay", 0) ?: 0
+                                    if (h.length() == 0) -1
+                                    else h.optJSONObject(h.length() - 1)?.optInt("delay", 0) ?: 0
                                 } ?: -1
                                 result.add(Triple(name, nodeLabel(name), delay))
                             }
@@ -512,7 +333,11 @@ class MainActivity : AppCompatActivity() {
                     }
                 } catch (e: Exception) {
                     runOnUiThread {
-                        Toast.makeText(this@MainActivity, "Не удалось получить список: ${e.message}", Toast.LENGTH_LONG).show()
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Не удалось получить список: ${e.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
                     }
                 }
                 result.sortWith(compareBy({ it.first != cur }, { it.third <= 0 }, { it.third }))
@@ -587,6 +412,7 @@ class MainActivity : AppCompatActivity() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 if (loaded) renderList(s?.toString() ?: "")
             }
+
             override fun afterTextChanged(s: Editable?) {}
         })
 
@@ -653,9 +479,8 @@ class MainActivity : AppCompatActivity() {
         return "$country · $nodeTag"
     }
 
-    private fun showAppPickerDialog(root: ViewGroup) {
-        val pkgInput = findPackagesEditText(root)
-        val selected = (pkgInput?.text?.toString() ?: "")
+    private fun showAppPickerDialog() {
+        val selected = binding.packagesInput.text.toString()
             .lines()
             .map { it.trim() }
             .filter { it.isNotEmpty() }
@@ -663,10 +488,16 @@ class MainActivity : AppCompatActivity() {
 
         val pm = packageManager
         val apps = pm.getInstalledApplications(0)
-            .filter { pm.getLaunchIntentForPackage(it.packageName) != null || it.packageName in selected }
+            .filter {
+                pm.getLaunchIntentForPackage(it.packageName) != null ||
+                    it.packageName in selected
+            }
             .map { it.packageName to pm.getApplicationLabel(it).toString() }
             .distinctBy { it.first }
-            .sortedWith(compareByDescending<Pair<String, String>> { it.first in selected }.thenBy { it.second.lowercase() })
+            .sortedWith(
+                compareByDescending<Pair<String, String>> { it.first in selected }
+                    .thenBy { it.second.lowercase() }
+            )
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -684,17 +515,17 @@ class MainActivity : AppCompatActivity() {
         val scroll = ScrollView(this).apply {
             addView(listLayout)
         }
-        container.addView(scroll, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(360)
-        ))
+        container.addView(
+            scroll,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(360))
+        )
 
         fun renderList(query: String) {
             listLayout.removeAllViews()
             val q = query.trim().lowercase()
             for ((pkg, label) in apps) {
                 if (q.isNotEmpty() && !label.lowercase().contains(q) && !pkg.lowercase().contains(q)) continue
-                val cb = CheckBox(this).apply {
+                val cb = android.widget.CheckBox(this).apply {
                     text = "$label\n$pkg"
                     isChecked = pkg in selected
                     setOnCheckedChangeListener { _, isChecked ->
@@ -711,6 +542,7 @@ class MainActivity : AppCompatActivity() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 renderList(s?.toString() ?: "")
             }
+
             override fun afterTextChanged(s: Editable?) {}
         })
 
@@ -718,50 +550,18 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Приложения для туннеля")
             .setView(container)
             .setPositiveButton("Сохранить") { _, _ ->
-                pkgInput?.setText(selected.joinToString("\n"))
-                findSaveButton(root)?.performClick()
+                binding.packagesInput.setText(selected.joinToString("\n"))
+                saveSettings()
             }
             .setNegativeButton("Отмена", null)
             .show()
     }
 
-    private fun setupProControls(root: ViewGroup, container: LinearLayout) {
-        val prefs = getSharedPreferences(TunnelVpnService.PREFS_NAME, MODE_PRIVATE)
-
-        val cbAdBlock = CheckBox(this).apply {
-            text = "Блокировка рекламы (AdGuard DNS)"
-            isChecked = prefs.getBoolean("adblock_dns", false)
-            setOnCheckedChangeListener { _, checked ->
-                prefs.edit().putBoolean("adblock_dns", checked).apply()
-                Toast.makeText(
-                    this@MainActivity,
-                    if (checked) "AdGuard DNS включён (перезапустите VPN)" else "Обычный DNS (перезапустите VPN)",
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-        }
-
-        val btnBackup = Button(this).apply {
-            text = "ЭКСПОРТ / ИМПОРТ НАСТРОЕК (JSON)"
-            setOnClickListener { showBackupDialog(root) }
-        }
-
-        val btnLogs = Button(this).apply {
-            text = "ПОДЕЛИТЬСЯ ЛОГАМИ"
-            setOnClickListener { shareLogs() }
-        }
-
-        container.addView(cbAdBlock)
-        container.addView(btnBackup)
-        container.addView(btnLogs)
-    }
-
-    private fun showBackupDialog(root: ViewGroup) {
-        val prefs = getSharedPreferences(TunnelVpnService.PREFS_NAME, MODE_PRIVATE)
-        val pkgInput = findPackagesEditText(root)
+    private fun showBackupDialog() {
+        val prefs = tunnelPrefs()
 
         val exportObj = org.json.JSONObject().apply {
-            put("packages", pkgInput?.text?.toString() ?: "")
+            put("packages", binding.packagesInput.text.toString())
             put("proxy_uri", Prefs.getProxyUri(this@MainActivity))
             put("mode", Prefs.getMode(this@MainActivity))
             put("favorite_node", prefs.getString(TunnelVpnService.KEY_FAVORITE_NODE, "") ?: "")
@@ -779,8 +579,11 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Экспорт / Импорт (JSON)")
             .setView(input)
             .setNeutralButton("Копировать") { _, _ ->
-                val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                cm.setPrimaryClip(android.content.ClipData.newPlainText("vpn_backup", input.text.toString()))
+                val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                    as android.content.ClipboardManager
+                cm.setPrimaryClip(
+                    android.content.ClipData.newPlainText("vpn_backup", input.text.toString())
+                )
                 Toast.makeText(this, "Настройки скопированы", Toast.LENGTH_SHORT).show()
             }
             .setPositiveButton("Импортировать") { _, _ ->
@@ -788,18 +591,33 @@ class MainActivity : AppCompatActivity() {
                     val obj = org.json.JSONObject(input.text.toString())
                     val pkgs = obj.optString("packages", "")
                     if (pkgs.isNotEmpty()) {
-                        pkgInput?.setText(pkgs)
-                        findSaveButton(root)?.performClick()
+                        binding.packagesInput.setText(pkgs)
+                        saveSettings()
                     }
                     val proxy = obj.optString("proxy_uri", "")
-                    if (proxy.isNotEmpty()) Prefs.setProxyUri(this@MainActivity, proxy)
+                    if (proxy.isNotEmpty()) Prefs.setProxyUri(this, proxy)
                     val mode = obj.optString("mode", "")
-                    if (mode.isNotEmpty()) Prefs.setMode(this@MainActivity, mode)
+                    if (mode.isNotEmpty()) {
+                        Prefs.setMode(this, mode)
+                        val v2ray = mode == Prefs.MODE_V2RAYNG
+                        binding.rbV2rayNg.isChecked = v2ray
+                        binding.rbBuiltin.isChecked = !v2ray
+                    }
+                    val adBlock = obj.optBoolean("adblock_dns", false)
                     prefs.edit()
-                        .putString(TunnelVpnService.KEY_FAVORITE_NODE, obj.optString("favorite_node", ""))
-                        .putBoolean("adblock_dns", obj.optBoolean("adblock_dns", false))
+                        .putString(
+                            TunnelVpnService.KEY_FAVORITE_NODE,
+                            obj.optString("favorite_node", "")
+                        )
+                        .putBoolean("adblock_dns", adBlock)
                         .putString("stop_mode", obj.optString("stop_mode", "screen_off"))
                         .apply()
+                    binding.adBlockCheckBox.isChecked = adBlock
+                    when (obj.optString("stop_mode", TunnelVpnService.MODE_SCREEN_OFF)) {
+                        TunnelVpnService.MODE_IDLE -> binding.rbStopIdle.isChecked = true
+                        TunnelVpnService.MODE_MANUAL -> binding.rbStopManual.isChecked = true
+                        else -> binding.rbStopScreenOff.isChecked = true
+                    }
                     File(filesDir, TunnelVpnService.CACHE_FILE_NAME).delete()
                     updateStatus()
                     Toast.makeText(this, "Настройки восстановлены", Toast.LENGTH_SHORT).show()
@@ -836,11 +654,10 @@ class MainActivity : AppCompatActivity() {
             append("VPN: ").append(if (TunnelVpnService.isRunning) "ON" else "OFF")
             append(" · режим: ").append(Prefs.getMode(this@MainActivity))
             append(" · автостоп: ").append(
-                getSharedPreferences(TunnelVpnService.PREFS_NAME, MODE_PRIVATE)
-                    .getString(
-                        TunnelVpnService.KEY_STOP_MODE,
-                        TunnelVpnService.MODE_SCREEN_OFF
-                    ) ?: TunnelVpnService.MODE_SCREEN_OFF
+                tunnelPrefs().getString(
+                    TunnelVpnService.KEY_STOP_MODE,
+                    TunnelVpnService.MODE_SCREEN_OFF
+                ) ?: TunnelVpnService.MODE_SCREEN_OFF
             )
             append("\n\n")
             append(dump)
@@ -862,5 +679,3 @@ class MainActivity : AppCompatActivity() {
         }
     }
 }
-
-

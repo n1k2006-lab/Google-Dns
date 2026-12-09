@@ -1,0 +1,172 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="20dp">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/app_name"
+            android:textSize="24sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/statusText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:lineSpacingExtra="2dp"
+            android:textSize="14sp" />
+
+        <TextView
+            style="@style/SectionTitle"
+            android:layout_marginTop="16dp"
+            android:text="Движок" />
+
+        <RadioGroup
+            android:id="@+id/modeGroup"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <RadioButton
+                android:id="@+id/rbBuiltin"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Встроенный VPN (sing-box)" />
+
+            <RadioButton
+                android:id="@+id/rbV2rayNg"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Контроллер v2rayNG (должен быть установлен)" />
+        </RadioGroup>
+
+        <TextView
+            style="@style/SectionTitle"
+            android:text="Приложения в туннеле" />
+
+        <EditText
+            android:id="@+id/packagesInput"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="com.google.android.googlequicksearchbox"
+            android:inputType="textMultiLine|textNoSuggestions"
+            android:minLines="3"
+            android:textSize="14sp" />
+
+        <Button
+            android:id="@+id/pickAppsButton"
+            style="@style/MainButton"
+            android:text="ВЫБРАТЬ ПРИЛОЖЕНИЯ (ГАЛОЧКАМИ)" />
+
+        <TextView
+            style="@style/SectionTitle"
+            android:text="Подписка" />
+
+        <EditText
+            android:id="@+id/proxyInput"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="https://.../sub.txt или vless://uuid@host:443?...#Название"
+            android:inputType="textUri"
+            android:textSize="14sp" />
+
+        <Button
+            android:id="@+id/saveButton"
+            style="@style/MainButton"
+            android:layout_marginTop="12dp"
+            android:text="СОХРАНИТЬ НАСТРОЙКИ" />
+
+        <TextView
+            style="@style/SectionTitle"
+            android:text="Разрешения" />
+
+        <Button
+            android:id="@+id/accessibilityButton"
+            style="@style/MainButton"
+            android:text="1. Включить в Спецвозможностях" />
+
+        <Button
+            android:id="@+id/vpnPermissionButton"
+            style="@style/MainButton"
+            android:text="2. Выдать разрешение VPN" />
+
+        <Button
+            android:id="@+id/testVpnButton"
+            style="@style/MainButton"
+            android:text="Тест встроенного VPN (Вкл / Выкл)" />
+
+        <TextView
+            style="@style/SectionTitle"
+            android:text="Автоотключение VPN" />
+
+        <RadioGroup
+            android:id="@+id/stopModeGroup"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <RadioButton
+                android:id="@+id/rbStopScreenOff"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="При блокировке экрана (60 сек)" />
+
+            <RadioButton
+                android:id="@+id/rbStopIdle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="При простое трафика (3 мин)" />
+
+            <RadioButton
+                android:id="@+id/rbStopManual"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Только вручную (кнопка в шторке)" />
+        </RadioGroup>
+
+        <TextView
+            style="@style/SectionTitle"
+            android:text="Серверы" />
+
+        <Button
+            android:id="@+id/pickServerButton"
+            style="@style/MainButton"
+            android:text="ВЫБРАТЬ СЕРВЕР" />
+
+        <Button
+            android:id="@+id/refreshNodesButton"
+            style="@style/MainButton"
+            android:text="ОБНОВИТЬ БАЗУ СЕРВЕРОВ СЕЙЧАС" />
+
+        <TextView
+            style="@style/SectionTitle"
+            android:text="Прочее" />
+
+        <CheckBox
+            android:id="@+id/adBlockCheckBox"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Блокировка рекламы (AdGuard DNS)" />
+
+        <Button
+            android:id="@+id/backupButton"
+            style="@style/MainButton"
+            android:text="ЭКСПОРТ / ИМПОРТ НАСТРОЕК (JSON)" />
+
+        <Button
+            android:id="@+id/logsButton"
+            style="@style/MainButton"
+            android:text="ПОДЕЛИТЬСЯ ЛОГАМИ" />
+
+    </LinearLayout>
+</ScrollView>
