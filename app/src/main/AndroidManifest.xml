@@ -71,11 +71,6 @@
         </activity>
     
         <service
-            android:name=".ServerPickerService"
-            android:exported="false"
-            android:permission="android.permission.BIND_REMOTEVIEWS" />
-
-        <service
             android:name=".TunnelTileService"
             android:icon="@drawable/ic_tunnel"
             android:label="Auto-Tunnel"

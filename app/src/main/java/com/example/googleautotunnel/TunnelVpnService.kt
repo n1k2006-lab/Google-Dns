@@ -22,6 +22,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import android.view.View
 import android.widget.Toast
 import android.widget.RemoteViews
 import io.nekohasekai.libbox.BoxService
@@ -64,6 +65,16 @@ class TunnelVpnService : VpnService() {
         private const val NOTIFICATION_ID = 1001
         private const val SERVERS_NOTIFICATION_ID = 1002
         const val ACTION_PICK_SERVER = "com.example.googleautotunnel.PICK_SERVER"
+        private const val OPEN_APP_REQUEST_CODE = 5
+        private const val SERVER_ROW_REQUEST_BASE = 100
+        // RemoteViews в уведомлении не умеет AdapterView: строки списка фиксированные.
+        private val PICKER_ROWS = intArrayOf(
+            R.id.serverRow0,
+            R.id.serverRow1,
+            R.id.serverRow2,
+            R.id.serverRow3,
+            R.id.serverRow4
+        )
         const val CACHE_FILE_NAME = "singbox_config_v12.json"
         private const val REFRESH_INTERVAL_MS = 30 * 60 * 1000L
         private const val SCREEN_OFF_TIMEOUT_MS = 60_000L
@@ -457,6 +468,8 @@ class TunnelVpnService : VpnService() {
                     startForegroundNotification("Активен · $label")
                     resolveRealCountryAsync(delay)
                 }
+                // Список в шторке больше не нужен: сервер выбран.
+                getSystemService(NotificationManager::class.java).cancel(SERVERS_NOTIFICATION_ID)
             } catch (e: Exception) {
                 Log.w(TAG, "Ошибка выбора сервера $nodeName", e)
             }
@@ -932,6 +945,7 @@ class TunnelVpnService : VpnService() {
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_tunnel)
             .setOngoing(true)
+            .setContentIntent(openAppPendingIntent())
             .addAction(
                 Notification.Action.Builder(null, "Выбрать сервер", pickPendingIntent).build()
             )
@@ -961,10 +975,8 @@ class TunnelVpnService : VpnService() {
         }
 
         Thread {
-            val names = mutableListOf<String>()
-            val labels = mutableListOf<String>()
-            val delays = mutableListOf<Int>()
             var current = ""
+            var entries = emptyList<PickerEntry>()
             try {
                 val proxiesJson = clashGet("/proxies")
                 val proxies = proxiesJson?.let { JSONObject(it).optJSONObject("proxies") }
@@ -975,60 +987,79 @@ class TunnelVpnService : VpnService() {
                     if (current == "auto") {
                         current = proxies?.optJSONObject("auto")?.optString("now", "") ?: ""
                     }
-                    val sorted = mutableListOf<Triple<String, Int, String>>()
+                    val favorite = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                        .getString(KEY_FAVORITE_NODE, "") ?: ""
+                    val list = mutableListOf<PickerEntry>()
                     for (i in 0 until all.length()) {
                         val name = all.optString(i, "")
                         if (name.isEmpty() || name == "auto") continue
-                        val delay = getLastDelay(proxies?.optJSONObject(name))
-                        sorted.add(Triple(name, delay, formatNodeLabel(name, delay)))
+                        list.add(
+                            PickerEntry(
+                                name = name,
+                                label = formatNodeLabel(name, 0),
+                                delay = getLastDelay(proxies?.optJSONObject(name)),
+                                current = name == current,
+                                favorite = name == favorite
+                            )
+                        )
                     }
-                    sorted.sortBy { it.second <= 0 }
-                    for ((name, delay, label) in sorted) {
-                        names.add(name)
-                        delays.add(delay)
-                        labels.add(label)
-                    }
+                    entries = list.sortedWith(
+                        compareBy<PickerEntry>(
+                            { !it.current },
+                            { !it.favorite },
+                            { it.delay <= 0 },
+                            { it.delay }
+                        )
+                    )
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Не удалось получить список серверов для шторки", e)
             }
 
-            val favorite = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                .getString(KEY_FAVORITE_NODE, "") ?: ""
-            ServerPickerFactory.update(
-                names.indices.map { i ->
-                    ServerEntry(
-                        name = names[i],
-                        label = labels[i],
-                        delay = delays[i],
-                        current = names[i] == current,
-                        favorite = names[i] == favorite
-                    )
-                }
-            )
+            if (!isRunning) return@Thread
 
             val rootView = RemoteViews(packageName, R.layout.notification_server_picker)
+            val subtitle = if (entries.isEmpty()) {
+                getString(R.string.server_picker_empty)
+            } else {
+                getString(R.string.server_picker_count, entries.size)
+            }
             rootView.setTextViewText(R.id.serverPickerTitle, getString(R.string.server_picker_title))
-            rootView.setTextViewText(
-                R.id.serverPickerSubtitle,
-                if (names.isEmpty()) getString(R.string.server_picker_empty)
-                else getString(R.string.server_picker_count, names.size)
+            rootView.setTextViewText(R.id.serverPickerSubtitle, subtitle)
+            rootView.setViewVisibility(
+                R.id.serverPickerEmpty,
+                if (entries.isEmpty()) View.VISIBLE else View.GONE
             )
 
-            val adapterIntent = Intent(this@TunnelVpnService, ServerPickerService::class.java)
-            rootView.setRemoteAdapter(R.id.serverPickerList, adapterIntent)
-            rootView.setEmptyView(R.id.serverPickerList, R.id.serverPickerEmpty)
-            rootView.setPendingIntentTemplate(
-                R.id.serverPickerList,
-                PendingIntent.getService(
-                    this@TunnelVpnService,
-                    10,
-                    Intent(this@TunnelVpnService, TunnelVpnService::class.java).apply {
-                        action = ACTION_SELECT_SERVER
-                    },
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            for (i in PICKER_ROWS.indices) {
+                val rowId = PICKER_ROWS[i]
+                val entry = entries.getOrNull(i)
+                if (entry == null) {
+                    rootView.setViewVisibility(rowId, View.GONE)
+                    continue
+                }
+                val marker = when {
+                    entry.current && entry.favorite -> "▶ ⭐ "
+                    entry.current -> "▶ "
+                    entry.favorite -> "⭐ "
+                    else -> ""
+                }
+                val delayStr = if (entry.delay > 0) " · ${entry.delay} мс" else ""
+                rootView.setTextViewText(rowId, "$marker${entry.label} · ${entry.name}$delayStr")
+                rootView.setViewVisibility(rowId, View.VISIBLE)
+                rootView.setOnClickPendingIntent(
+                    rowId,
+                    PendingIntent.getService(
+                        this@TunnelVpnService,
+                        SERVER_ROW_REQUEST_BASE + i,
+                        Intent(this@TunnelVpnService, TunnelVpnService::class.java).apply {
+                            action = ACTION_SELECT_SERVER
+                            putExtra(EXTRA_SERVER_NAME, entry.name)
+                        },
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
                 )
-            )
+            }
 
             val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 Notification.Builder(this@TunnelVpnService, CHANNEL_ID_SERVERS)
@@ -1039,18 +1070,37 @@ class TunnelVpnService : VpnService() {
 
             builder
                 .setContentTitle(getString(R.string.server_picker_title))
-                .setContentText(
-                    if (names.isEmpty()) getString(R.string.server_picker_empty)
-                    else getString(R.string.server_picker_count, names.size)
-                )
+                .setContentText(subtitle)
                 .setSmallIcon(R.drawable.ic_tunnel)
                 .setStyle(Notification.DecoratedCustomViewStyle())
                 .setCustomContentView(rootView)
+                .setContentIntent(openAppPendingIntent())
                 .setAutoCancel(true)
                 .setOnlyAlertOnce(true)
 
             manager.notify(SERVERS_NOTIFICATION_ID, builder.build())
         }.start()
+    }
+
+    /** Один сервер в списке шторки. */
+    private data class PickerEntry(
+        val name: String,
+        val label: String,
+        val delay: Int,
+        val current: Boolean,
+        val favorite: Boolean
+    )
+
+    private fun openAppPendingIntent(): PendingIntent {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        return PendingIntent.getActivity(
+            this,
+            OPEN_APP_REQUEST_CODE,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
     }
 
     private var lastNotifText: String = "Подключение..."

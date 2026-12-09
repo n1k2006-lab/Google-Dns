@@ -1,4 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  Список серверов в шторке уведомления.
+
+  ВАЖНО: RemoteViews внутри уведомления не поддерживает AdapterView/RemoteViewsService
+  (SystemUI применяет RemoteViews без хоста RemoteViewsAdapter), поэтому адаптерный
+  список всегда оставался пустым. Здесь строки фиксированные, а содержимое
+  подставляется через setTextViewText/setViewVisibility/setOnClickPendingIntent.
+-->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
@@ -9,7 +17,7 @@
         android:id="@+id/serverPickerTitle"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="Выбор сервера"
+        android:text="@string/server_picker_title"
         android:textColor="#FFFFFF"
         android:textSize="15sp"
         android:textStyle="bold"
@@ -19,25 +27,36 @@
         android:id="@+id/serverPickerSubtitle"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="Нажмите на сервер для подключения"
+        android:text="@string/server_picker_subtitle"
         android:textColor="#AAAAAA"
         android:textSize="11sp"
         android:paddingBottom="6dp" />
 
-    <ListView
-        android:id="@+id/serverPickerList"
-        android:layout_width="match_parent"
-        android:layout_height="320dp"
-        android:divider="#333333"
-        android:dividerHeight="1dp"
-        android:fadingEdge="vertical"
-        android:scrollbars="vertical" />
+    <TextView
+        android:id="@+id/serverRow0"
+        style="@style/ServerPickerRow" />
+
+    <TextView
+        android:id="@+id/serverRow1"
+        style="@style/ServerPickerRow" />
+
+    <TextView
+        android:id="@+id/serverRow2"
+        style="@style/ServerPickerRow" />
+
+    <TextView
+        android:id="@+id/serverRow3"
+        style="@style/ServerPickerRow" />
+
+    <TextView
+        android:id="@+id/serverRow4"
+        style="@style/ServerPickerRow" />
 
     <TextView
         android:id="@+id/serverPickerEmpty"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="Список пуст"
+        android:text="@string/server_picker_empty"
         android:textColor="#AAAAAA"
         android:textSize="12sp"
         android:gravity="center"
@@ -46,3 +65,4 @@
         android:visibility="gone" />
 
 </LinearLayout>
+

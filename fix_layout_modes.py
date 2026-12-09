@@ -2,6 +2,8 @@
 # поэтому выбор режима автоотключения создаётся в коде (setupStopModeSelector).
 # Скрипт ничего не изменяет, только проверяет согласованность констант и элементов UI.
 
+import os
+
 main_path = "app/src/main/java/com/example/googleautotunnel/MainActivity.kt"
 service_path = "app/src/main/java/com/example/googleautotunnel/TunnelVpnService.kt"
 
@@ -35,31 +37,29 @@ for const in ("ACTION_SELECT_SERVER", "EXTRA_SERVER_NAME"):
     assert f"const val {const}" in service, f"В TunnelVpnService нет {const}"
     assert f"TunnelVpnService.{const}" in code, f"MainActivity не использует {const}"
 
-# Проверка выбора серверов прямо из шторки уведомления
+# Проверка выбора серверов прямо из шторки уведомления.
+# RemoteViews внутри уведомления не поддерживает AdapterView/RemoteViewsService:
+# адаптер не привязывается и список остаётся пустым. Поэтому строки фиксированные
+# (serverRow0..serverRow4), а содержимое ставится через setTextViewText/setOnClickPendingIntent.
 assert "ACTION_PICK_SERVER" in service, "В TunnelVpnService нет ACTION_PICK_SERVER"
 assert "private fun showServerPickerNotification()" in service, "Не найден showServerPickerNotification"
 assert "showServerPickerNotification()" in service, "showServerPickerNotification не вызывается"
 assert "Выбрать сервер" in service, "Кнопка «Выбрать сервер» не добавлена в уведомление"
-assert "setRemoteAdapter" in service, "Список серверов не подключён через RemoteViews"
-assert "setPendingIntentTemplate" in service, "Нет PendingIntent-шаблона для списка"
+assert "setOnClickPendingIntent" in service, "Строки списка в шторке не кликабельны"
+assert "setRemoteAdapter" not in service, "Адаптерный список в уведомлении не работает — не использовать"
+assert "setPendingIntentTemplate" not in service, "PendingIntent-шаблон нужен только адаптерам"
 
-# Проверка RemoteViewsService и фабрики
-picker_path = "app/src/main/java/com/example/googleautotunnel/ServerPickerService.kt"
-picker = open(picker_path).read()
-assert "class ServerPickerService" in picker, "Нет ServerPickerService"
-assert "RemoteViewsService.RemoteViewsFactory" in picker, "Нет RemoteViewsFactory"
-assert "setOnClickFillInIntent" in picker, "Нет fill-in интента для элемента списка"
-assert "RemoteViewsService.RemoteViewsFactory.Stub" not in picker, "Stub приватный — не использовать"
-assert "RemoteViewsService()" in picker, "ServerPickerService должен наследовать RemoteViewsService"
-assert "override fun onGetViewFactory" in picker, "Нужен override onGetViewFactory"
-assert "override fun onBind" not in picker, "Не переопределять onBind — это делает RemoteViewsService"
+assert not os.path.exists(
+    "app/src/main/java/com/example/googleautotunnel/ServerPickerService.kt"
+), "Адаптерный ServerPickerService больше не нужен"
 
-# Проверка регистрации сервиса и ресурсов в манифесте
 manifest = open("app/src/main/AndroidManifest.xml").read()
-assert ".ServerPickerService" in manifest, "ServerPickerService не объявлен в манифесте"
-assert "BIND_REMOTEVIEWS" in manifest, "Нет разрешения BIND_REMOTEVIEWS"
+assert ".ServerPickerService" not in manifest, "ServerPickerService не должен быть в манифесте"
 
-for layout in ("notification_server_picker", "notification_server_item"):
-    assert __import__("os").path.exists(f"app/src/main/res/layout/{layout}.xml"), f"Нет layout {layout}.xml"
+picker_layout = open("app/src/main/res/layout/notification_server_picker.xml").read()
+for row in range(5):
+    assert f"serverRow{row}" in picker_layout, f"В layout нет строки serverRow{row}"
+assert not os.path.exists("app/src/main/res/layout/notification_server_item.xml"), \
+    "notification_server_item.xml относился к адаптерному списку и больше не нужен"
 
-print("OK: режимы автоотключения и выбор серверов (экран + прокручиваемый список в шторке) согласованы")
+print("OK: режимы автоотключения и выбор серверов (экран + строки в шторке) согласованы")
