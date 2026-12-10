@@ -162,4 +162,57 @@ assert os.path.exists("app/src/main/java/com/example/googleautotunnel/AppLog.kt"
 assert os.path.exists("app/src/test/java/com/example/googleautotunnel/SubscriptionParserTest.kt"), \
     "Нет unit-тестов парсера подписок"
 
+# --- Доверенные узлы и кэш стран не должны слетать сами ---
+cache_code = open(
+    "app/src/main/java/com/example/googleautotunnel/NodeCountryCache.kt"
+).read()
+assert "retainTrustedOnly" in cache_code, \
+    "Нет retainTrustedOnly: доверенные узлы сотрутся при обновлении подписки"
+assert "pruneCountryCacheKeepTrusted" in service, \
+    "Обновление подписки должно сохранять доверенные узлы"
+assert "clearCountryCache" not in service, "Полная очистка кэша стран больше не используется"
+assert "!isFresh(entry, now) && !isTrusted(entry, now)" in cache_code, \
+    "serialize() не должен выбрасывать доверенные записи раньше TRUSTED_TTL_MS"
+assert "trusted = isTrusted(previous, now)" in cache_code, \
+    "put() обязан сохранять флаг trusted при повторной проверке"
+assert "pageBlocked = verdict == GeminiProbe.Verdict.BLOCKED" in service, \
+    "pageBlocked ставится только по ответу страницы Gemini"
+assert "verdict == GeminiProbe.Verdict.BLOCKED ||" not in service, \
+    "Гео-IP нельзя кэшировать как подтверждённую блокировку страницы"
+status_view = open(
+    "app/src/main/java/com/example/googleautotunnel/NodeStatusView.kt"
+).read()
+assert "byPage" in status_view and "по гео-IP" in status_view, \
+    "Метки должны отличать вердикт страницы от вердикта гео-IP"
+
+# --- Подписка перечитывается только при реальном изменении ---
+prefs_code = open("app/src/main/java/com/example/googleautotunnel/Prefs.kt").read()
+assert "sameSourceList" in prefs_code, "setProxyUri должен сравнивать список подписок"
+assert "putBoolean(KEY_FORCE_REFRESH, true)" not in prefs_code, \
+    "force_refresh нельзя ставить безусловно: это стирает кэш при каждом сохранении"
+assert "sameSourceList" in open(
+    "app/src/main/java/com/example/googleautotunnel/SubscriptionParser.kt"
+).read(), "Нет сравнения списков подписок (sameSourceList)"
+
+# --- Имя узла в Clash API кодируется как сегмент пути (пробел = %20, не '+') ---
+for path in (main_path, service_path):
+    assert "URLEncoder.encode(" not in open(path).read(), \
+        f"{path}: используйте ClashApiPath.encodeSegment вместо URLEncoder.encode"
+assert "ClashApiPath.encodeSegment" in code, "MainActivity: пинги узлов без кодирования пути"
+assert "ClashApiPath.encodeSegment" in service, "Сервис: задержки узлов без кодирования пути"
+assert os.path.exists("app/src/main/java/com/example/googleautotunnel/ClashApiPath.kt"), \
+    "Нет ClashApiPath.kt"
+assert os.path.exists("app/src/test/java/com/example/googleautotunnel/ClashApiPathTest.kt"), \
+    "Нет тестов ClashApiPath"
+
+# --- Дедлайн скана доходит до сетевых проб ---
+assert os.path.exists("app/src/main/java/com/example/googleautotunnel/ProbeBudget.kt"), \
+    "Нет ProbeBudget.kt"
+assert os.path.exists("app/src/test/java/com/example/googleautotunnel/ProbeBudgetTest.kt"), \
+    "Нет тестов ProbeBudget"
+assert "ProbeBudget.canProbe" in service, "Сетевые пробы должны учитывать дедлайн скана"
+assert "probeExitCountry(deadlineMs" in service, "probeExitCountry должен принимать дедлайн"
+assert "probeNodeState(candidate.name, deadlineMs)" in service, \
+    "Скан должен передавать дедлайн в проверку узла"
+
 print("OK: режимы автоотключения и выбор серверов (экран + строки в шторке) согласованы")
