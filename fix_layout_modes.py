@@ -126,6 +126,18 @@ assert os.path.exists("app/src/main/java/com/example/googleautotunnel/GeminiProb
     "Нет GeminiProbe.kt (правило 200/302 + маркеры заглушки)"
 assert os.path.exists("app/src/test/java/com/example/googleautotunnel/GeminiProbeTest.kt"), \
     "Нет тестов GeminiProbe"
+assert os.path.exists("app/src/main/java/com/example/googleautotunnel/NodeStatusView.kt"), \
+    "Нет NodeStatusView.kt (метки ✅/🚫/❔ для списка серверов)"
+assert os.path.exists("app/src/test/java/com/example/googleautotunnel/NodeStatusViewTest.kt"), \
+    "Нет тестов NodeStatusView"
+assert os.path.exists("app/src/main/java/com/example/googleautotunnel/LogSharing.kt"), \
+    "Нет LogSharing.kt (защита от слишком большого лога)"
+assert os.path.exists("app/src/test/java/com/example/googleautotunnel/LogSharingTest.kt"), \
+    "Нет тестов LogSharing"
+assert "LogSharing.prepare(" in code, "Логи не обрезаются перед отправкой"
+assert "NodeStatusView.badge(" in code, "В списке серверов нет меток статуса"
+assert "ACTION_TRUST_NODE" in code and "EXTRA_SERVER_NAME" in code, \
+    "Нельзя доверять выбранному серверу из списка"
 assert "private fun verifyGeminiAsync(" in service, "Нет автоподбора Gemini-совместимого узла"
 assert "private fun probeExitCountry(" in service, "Нет проверки реальной страны выхода"
 assert "private fun measureNodeDelays(" in service, "Нет предварительного отсева мёртвых узлов"

@@ -29,7 +29,10 @@ object GeminiRegions {
     val FALLBACK_PROBE_URLS = listOf(
         "https://www.cloudflare.com/cdn-cgi/trace",
         "https://ipinfo.io/country",
-        "https://ifconfig.co/country-iso"
+        "https://ifconfig.co/country-iso",
+        // Разные провайдеры блокируют разные сервисы — чем больше резервов, тем лучше.
+        "https://ipwho.is/",
+        "https://api.ip.sb/geoip"
     )
 
     data class Country(
@@ -225,7 +228,12 @@ object GeminiRegions {
         }
         if (url.contains("ipinfo.io") || url.contains("ifconfig.co")) return normalize(body)
         return try {
-            normalize(JSONObject(body).optString("country", ""))
+            val obj = JSONObject(body)
+            // api.country.is → country; ipwho.is и api.ip.sb → country_code; ip-api → countryCode.
+            normalize(
+                obj.optString("country").ifEmpty { obj.optString("country_code") }
+                    .ifEmpty { obj.optString("countryCode") }
+            )
         } catch (_: Exception) {
             null
         }

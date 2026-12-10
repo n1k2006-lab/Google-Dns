@@ -360,26 +360,76 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(360))
         )
 
-        // (name, label, delayMs)
+        val legend = TextView(this).apply {
+            text = "✅ проверено · ✅ по тегу · 🚫 закрыт · ❔ не проверен\n" +
+                "Тап по строке — переключиться, ✅ справа — доверять серверу (30 дней)"
+            textSize = 12f
+            setPadding(8, 8, 8, 8)
+        }
+        container.addView(legend)
+
+        // (name, baseLabel, delayMs) — метку статуса рисуем при каждом обновлении.
         val servers = mutableListOf<Triple<String, String, Int>>()
         var currentName = ""
         var loaded = false
         var pinging = false
         var dialogRef: AlertDialog? = null
-        // Статус региона Gemini из кэша сервиса: ✅ / 🚫 / неизвестно.
-        val geminiStatus = mutableMapOf<String, GeminiRegions.Status>()
+        var cacheSnapshot: Map<String, NodeCountryCache.Entry> = emptyMap()
 
-        fun statusRank(name: String): Int = when (geminiStatus[name]) {
-            GeminiRegions.Status.OK -> 0
-            GeminiRegions.Status.UNSUPPORTED -> 2
-            else -> 1
+        fun refreshCacheSnapshot() {
+            cacheSnapshot = NodeCountryCache.parse(
+                tunnelPrefs().getString(TunnelVpnService.KEY_NODE_COUNTRY_CACHE, null)
+            )
+        }
+
+        fun stateOf(name: String): NodeStatusView.State =
+            NodeStatusView.of(name, cacheSnapshot[name], System.currentTimeMillis())
+
+        fun resortServers() {
+            servers.sortWith(
+                compareBy<Triple<String, String, Int>>(
+                    { it.first != currentName },
+                    { NodeStatusView.rank(stateOf(it.first)) },
+                    { it.third <= 0 },
+                    { it.third.coerceAtLeast(0) }
+                )
+            )
+        }
+
+        fun switchToServer(name: String, label: String) {
+            startService(Intent(this@MainActivity, TunnelVpnService::class.java).apply {
+                action = TunnelVpnService.ACTION_SELECT_SERVER
+                putExtra(TunnelVpnService.EXTRA_SERVER_NAME, name)
+            })
+            Toast.makeText(this@MainActivity, "Переключение на $label", Toast.LENGTH_SHORT).show()
+            dialogRef?.dismiss()
+        }
+
+        fun trustServer(name: String, label: String) {
+            startService(Intent(this@MainActivity, TunnelVpnService::class.java).apply {
+                action = TunnelVpnService.ACTION_TRUST_NODE
+                putExtra(TunnelVpnService.EXTRA_SERVER_NAME, name)
+            })
+            Toast.makeText(
+                this@MainActivity,
+                "Доверяем серверу: $label (Gemini здесь работает)",
+                Toast.LENGTH_SHORT
+            ).show()
         }
 
         fun renderList(query: String) {
             listLayout.removeAllViews()
             val q = query.trim().lowercase()
-            for ((name, label, delay) in servers) {
-                if (q.isNotEmpty() && !label.lowercase().contains(q) && !name.lowercase().contains(q)) continue
+            for ((name, baseLabel, delay) in servers) {
+                val state = stateOf(name)
+                val badge = NodeStatusView.badge(state)
+                val fullLabel = "$baseLabel · $badge"
+                if (q.isNotEmpty() &&
+                    !fullLabel.lowercase().contains(q) &&
+                    !name.lowercase().contains(q)
+                ) {
+                    continue
+                }
                 val isCurrent = name == currentName
                 val isFav = name == favorite
                 val prefix = when {
@@ -389,21 +439,32 @@ class MainActivity : AppCompatActivity() {
                     else -> "     "
                 }
                 val delayStr = if (delay > 0) " · ${delay} мс" else ""
+
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                }
                 val tv = TextView(this).apply {
-                    text = "$prefix$label$delayStr"
+                    text = "$prefix$fullLabel$delayStr"
                     textSize = 16f
-                    setPadding(16, 28, 16, 28)
-                    setOnClickListener {
-                        val intent = Intent(this@MainActivity, TunnelVpnService::class.java).apply {
-                            action = TunnelVpnService.ACTION_SELECT_SERVER
-                            putExtra(TunnelVpnService.EXTRA_SERVER_NAME, name)
-                        }
-                        startService(intent)
-                        Toast.makeText(this@MainActivity, "Переключение на $label", Toast.LENGTH_SHORT).show()
-                        dialogRef?.dismiss()
+                    setPadding(16, 28, 8, 28)
+                    setOnClickListener { switchToServer(name, baseLabel) }
+                    setOnLongClickListener {
+                        switchToServer(name, baseLabel)
+                        true
                     }
                 }
-                listLayout.addView(tv)
+                // «Галочка»: доверять этому серверу, даже если проверка недоступна.
+                val trust = TextView(this).apply {
+                    text = "✅"
+                    textSize = 20f
+                    setPadding(16, 20, 20, 20)
+                    contentDescription = "Доверять серверу $name"
+                    setOnClickListener { trustServer(name, baseLabel) }
+                }
+                row.addView(tv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                row.addView(trust)
+                listLayout.addView(row)
             }
         }
 
@@ -411,10 +472,7 @@ class MainActivity : AppCompatActivity() {
             Thread {
                 val result = mutableListOf<Triple<String, String, Int>>()
                 var cur = ""
-                val now = System.currentTimeMillis()
-                val cache = NodeCountryCache.parse(
-                    tunnelPrefs().getString(TunnelVpnService.KEY_NODE_COUNTRY_CACHE, null)
-                )
+                refreshCacheSnapshot()
                 try {
                     val conn = (java.net.URL("$CLASH_API/proxies").openConnection()
                         as java.net.HttpURLConnection).apply {
@@ -444,14 +502,7 @@ class MainActivity : AppCompatActivity() {
                                     if (h.length() == 0) -1
                                     else h.optJSONObject(h.length() - 1)?.optInt("delay", 0) ?: 0
                                 } ?: -1
-                                val status = NodeCountryCache.status(cache[name], now)
-                                geminiStatus[name] = status
-                                val suffix = when (status) {
-                                    GeminiRegions.Status.OK -> " · ✅ Gemini"
-                                    GeminiRegions.Status.UNSUPPORTED -> " · 🚫 Gemini нет"
-                                    GeminiRegions.Status.UNKNOWN -> ""
-                                }
-                                result.add(Triple(name, nodeLabel(name) + suffix, delay))
+                                result.add(Triple(name, nodeLabel(name), delay))
                             }
                         }
                     }
@@ -464,19 +515,12 @@ class MainActivity : AppCompatActivity() {
                         ).show()
                     }
                 }
-                result.sortWith(
-                    compareBy<Triple<String, String, Int>>(
-                        { it.first != cur },
-                        { statusRank(it.first) },
-                        { it.third <= 0 },
-                        { it.third.coerceAtLeast(0) }
-                    )
-                )
                 runOnUiThread {
                     servers.clear()
                     servers.addAll(result)
                     currentName = cur
                     loaded = true
+                    resortServers()
                     renderList(searchBox.text?.toString() ?: "")
                     if (result.isEmpty()) {
                         Toast.makeText(this@MainActivity, "Список серверов пуст", Toast.LENGTH_SHORT).show()
@@ -517,15 +561,8 @@ class MainActivity : AppCompatActivity() {
                         Triple(name, label, if (fresh > 0) fresh else delay)
                     }
                     servers.clear()
-                    servers.addAll(
-                        updated.sortedWith(
-                            compareBy<Triple<String, String, Int>>(
-                                { it.first != currentName },
-                                { it.third <= 0 },
-                                { it.third }
-                            )
-                        )
-                    )
+                    servers.addAll(updated)
+                    resortServers()
                     renderList(searchBox.text?.toString() ?: "")
                     dialogRef?.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = true
                     val alive = delays.count { it.value > 0 }
@@ -547,6 +584,20 @@ class MainActivity : AppCompatActivity() {
             override fun afterTextChanged(s: Editable?) {}
         })
 
+        // Пока диалог открыт — раз в 2 секунды подтягиваем свежие статусы из кэша сервиса,
+        // чтобы метки появлялись сами после проверки региона.
+        val refreshHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        val refreshTask = object : Runnable {
+            override fun run() {
+                refreshCacheSnapshot()
+                if (loaded) {
+                    resortServers()
+                    renderList(searchBox.text?.toString() ?: "")
+                }
+                refreshHandler.postDelayed(this, 2000)
+            }
+        }
+
         val dialog = AlertDialog.Builder(this)
             .setTitle("Выбор сервера")
             .setView(container)
@@ -559,7 +610,9 @@ class MainActivity : AppCompatActivity() {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { pingAllServers() }
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { loadServers() }
         }
+        dialog.setOnDismissListener { refreshHandler.removeCallbacks(refreshTask) }
         dialog.show()
+        refreshHandler.post(refreshTask)
         loadServers()
     }
 
@@ -764,53 +817,127 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    /** Отдаёт логи через «Поделиться»: logcat стороннему приложению недоступен. */
+    /**
+     * Логи: показываем их в диалоге и сразу копируем в буфер — кнопка не «молчит»,
+     * даже если меню «Поделиться» на прошивке недоступно или текст слишком большой.
+     */
     private fun shareLogs() {
+        AppLog.init(applicationContext)
         val dump = AppLog.dump()
         if (dump.isBlank()) {
-            Toast.makeText(this, "Логов пока нет", Toast.LENGTH_SHORT).show()
+            AlertDialog.Builder(this)
+                .setTitle("Логи")
+                .setMessage(
+                    "Лог пока пуст: приложение ещё не писало событий.\n" +
+                        "Запустите VPN или проверку региона и нажмите кнопку снова."
+                )
+                .setPositiveButton("Закрыть", null)
+                .show()
             return
         }
-        val report = buildString {
-            append("Google Auto-Tunnel")
-            try {
-                val info = packageManager.getPackageInfo(packageName, 0)
-                append(' ').append(info.versionName)
-                append(" (").append(
-                    androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(info)
-                )
-                append(')')
-            } catch (_: Exception) {
-            }
-            append(" · Android ").append(Build.VERSION.RELEASE)
-            append(" (API ").append(Build.VERSION.SDK_INT).append(')')
-            append(" · ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
-            append('\n')
-            append("VPN: ").append(if (TunnelVpnService.isRunning) "ON" else "OFF")
-            append(" · режим: ").append(Prefs.getMode(this@MainActivity))
-            append(" · автостоп: ").append(
-                tunnelPrefs().getString(
-                    TunnelVpnService.KEY_STOP_MODE,
-                    TunnelVpnService.MODE_SCREEN_OFF
-                ) ?: TunnelVpnService.MODE_SCREEN_OFF
-            )
-            append("\n\n")
-            append(dump)
+
+        val prepared = LogSharing.prepare(dump, buildLogHeader())
+        val copied = copyLogsToClipboard(prepared.text)
+        val toastText = if (copied) {
+            "Логи уже в буфере обмена — можно вставить в чат"
+        } else {
+            "Не удалось скопировать автоматически, нажмите «Копировать»"
         }
+        Toast.makeText(this, toastText, Toast.LENGTH_LONG).show()
+
+        val textView = TextView(this).apply {
+            text = prepared.text
+            typeface = android.graphics.Typeface.MONOSPACE
+            textSize = 11f
+            setTextIsSelectable(true)
+            setPadding(24, 16, 24, 16)
+        }
+        val scroll = ScrollView(this).apply { addView(textView) }
+        val sizeNote = if (prepared.truncated) {
+            "показаны последние строки (всего ${prepared.totalChars} символов)"
+        } else {
+            "весь лог (${prepared.totalChars} символов)"
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Логи: $sizeNote")
+            .setView(scroll)
+            .setPositiveButton("Поделиться") { _, _ -> shareLogText(prepared.text) }
+            .setNeutralButton("Копировать") { _, _ ->
+                if (copyLogsToClipboard(prepared.text)) {
+                    Toast.makeText(this, "Логи в буфере обмена", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Закрыть", null)
+            .show()
+    }
+
+    /** Шапка лога: версия, Android, модель, состояние туннеля. */
+    private fun buildLogHeader(): String = buildString {
+        append("Google Auto-Tunnel")
+        try {
+            val info = packageManager.getPackageInfo(packageName, 0)
+            append(' ').append(info.versionName)
+            append(" (").append(
+                androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(info)
+            )
+            append(')')
+        } catch (_: Exception) {
+        }
+        append(" · Android ").append(Build.VERSION.RELEASE)
+        append(" (API ").append(Build.VERSION.SDK_INT).append(')')
+        append(" · ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
+        append('\n')
+        append("VPN: ").append(if (TunnelVpnService.isRunning) "ON" else "OFF")
+        append(" · режим: ").append(Prefs.getMode(this@MainActivity))
+        append(" · автостоп: ").append(
+            tunnelPrefs().getString(
+                TunnelVpnService.KEY_STOP_MODE,
+                TunnelVpnService.MODE_SCREEN_OFF
+            ) ?: TunnelVpnService.MODE_SCREEN_OFF
+        )
+        append('\n')
+        append("Gemini: проверка ").append(
+            if (tunnelPrefs().getBoolean(TunnelVpnService.KEY_GEMINI_ONLY, true)) "ON" else "OFF"
+        )
+        append(", строгий режим ").append(
+            if (tunnelPrefs().getBoolean(TunnelVpnService.KEY_GEMINI_STRICT, false)) "ON" else "OFF"
+        )
+        append(", страница ").append(
+            if (tunnelPrefs().getBoolean(TunnelVpnService.KEY_GEMINI_PAGE_CHECK, true)) "ON" else "OFF"
+        )
+        append("\n\n")
+    }
+
+    private fun copyLogsToClipboard(text: String): Boolean {
+        return try {
+            val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                as android.content.ClipboardManager
+            cm.setPrimaryClip(
+                android.content.ClipData.newPlainText("google_auto_tunnel_logs", text)
+            )
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun shareLogText(text: String) {
         val share = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_SUBJECT, "Google Auto-Tunnel logs")
-            putExtra(Intent.EXTRA_TEXT, report)
+            putExtra(Intent.EXTRA_TEXT, text)
         }
         try {
             startActivity(Intent.createChooser(share, "Поделиться логами"))
         } catch (e: Exception) {
-            val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE)
-                as android.content.ClipboardManager
-            cm.setPrimaryClip(
-                android.content.ClipData.newPlainText("google_auto_tunnel_logs", report)
-            )
-            Toast.makeText(this, "Логи скопированы в буфер", Toast.LENGTH_SHORT).show()
+            val copied = copyLogsToClipboard(text)
+            Toast.makeText(
+                this,
+                if (copied) "Меню «Поделиться» не открылось — логи уже в буфере"
+                else "Не удалось ни поделиться, ни скопировать",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 }

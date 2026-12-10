@@ -106,8 +106,14 @@ class TunnelVpnService : VpnService() {
         /** Автоматические повторные сканы не чаще, чем раз в столько. */
         private const val GEMINI_AUTO_RESCAN_MS = 2 * 60 * 1000L
         /** Если у стольких живых узлов подряд не вышло узнать страну — проверка недоступна. */
-        private const val MAX_PROBE_FAILURES = 3
-        private const val PROBE_TIMEOUT_MS = 1_600
+        private const val MAX_PROBE_FAILURES = 5
+        /** Таймаут запроса страны: первый запрос через новый узел — это ещё TLS-хендшейк. */
+        private const val COUNTRY_PROBE_TIMEOUT_MS = 4_000
+        /** Страницу Gemini читаем дольше: там больше данных. */
+        private const val PAGE_PROBE_TIMEOUT_MS = 5_000
+        private const val PROBE_RETRY_DELAY_MS = 800L
+        /** Пауза после переключения узла, чтобы sing-box успел поднять соединение. */
+        private const val WARMUP_DELAY_MS = 700L
         private const val DELAY_TIMEOUT_MS = 1_500
         /** Сколько узлов максимум пингуем перед проверкой региона. */
         private const val MAX_DELAY_CHECKS = 40
@@ -248,7 +254,7 @@ class TunnelVpnService : VpnService() {
                 switchToNextServer(manual = intent.getBooleanExtra(EXTRA_MANUAL, false))
             ACTION_UPDATE_MODE -> applyStopMode()
             ACTION_VERIFY_GEMINI -> verifyGeminiAsync(force = true)
-            ACTION_TRUST_NODE -> trustCurrentNodeAsync()
+            ACTION_TRUST_NODE -> trustNodeAsync(intent.getStringExtra(EXTRA_SERVER_NAME))
             ACTION_PIN_NODE -> pinCurrentNode()
             ACTION_TOGGLE_FAVORITE -> toggleFavoriteCurrentNode()
             ACTION_SELECT_SERVER -> {
@@ -664,7 +670,7 @@ class TunnelVpnService : VpnService() {
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString("last_node", node).apply()
         // Даём sing-box пересоздать соединения, иначе проба уйдёт через прежний узел.
         try {
-            Thread.sleep(300)
+            Thread.sleep(WARMUP_DELAY_MS)
         } catch (_: InterruptedException) {
         }
     }
@@ -672,41 +678,73 @@ class TunnelVpnService : VpnService() {
     /**
      * Запрос через локальный HTTP-прокси: отвечает тот узел, который выбран в selector.
      * Возвращает тело ответа или null, если узел не пустил запрос.
+     * Причину неудачи складываем в [lastProbeError], чтобы показать её пользователю.
      */
-    private fun fetchThroughLocalProxy(url: String): String? {
+    private fun fetchThroughLocalProxy(url: String, timeoutMs: Int = COUNTRY_PROBE_TIMEOUT_MS): String? {
         val proxy = NetProxy(
             NetProxy.Type.HTTP,
             InetSocketAddress("127.0.0.1", SubscriptionParser.LOCAL_PROXY_PORT)
         )
         return try {
             val conn = (URL(url).openConnection(proxy) as HttpURLConnection).apply {
-                connectTimeout = PROBE_TIMEOUT_MS
-                readTimeout = PROBE_TIMEOUT_MS
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
                 requestMethod = "GET"
                 setRequestProperty("User-Agent", "GoogleAutoTunnel")
             }
             try {
-                if (conn.responseCode in 200..299) {
+                val code = conn.responseCode
+                if (code in 200..299) {
                     conn.inputStream.bufferedReader().use { it.readText() }
                 } else {
+                    lastProbeError = "HTTP $code ($url)"
                     null
                 }
             } finally {
                 conn.disconnect()
             }
         } catch (e: Exception) {
-            AppLog.w(TAG, "Запрос через $url не удался: ${e.message}")
+            lastProbeError = describeProbeError(e, url)
+            AppLog.w(TAG, "Запрос через $url не удался: $lastProbeError")
             null
+        }
+    }
+
+    /** Человеческая причина, почему не удалось проверить страну. */
+    private fun describeProbeError(e: Exception, url: String): String {
+        val host = try {
+            URL(url).host
+        } catch (_: Exception) {
+            url
+        }
+        return when (e) {
+            is java.net.UnknownHostException -> "нет DNS для $host через узел"
+            is java.net.SocketTimeoutException -> "таймаут ответа $host"
+            is java.net.ConnectException -> "узел не принял соединение"
+            else -> "${e.javaClass.simpleName}: ${e.message ?: host}"
         }
     }
 
     /** Реальная страна выхода текущего узла (ISO-код) или null. */
     private fun probeExitCountry(): String? {
         val urls = listOf(GeminiRegions.COUNTRY_API_URL) + GeminiRegions.FALLBACK_PROBE_URLS
+        lastProbeError = null
         for (url in urls) {
-            val body = fetchThroughLocalProxy(url) ?: continue
-            val code = GeminiRegions.parseProbeResponse(url, body)
-            if (code != null) return code
+            // Две попытки: первый запрос через только что выбранный узел часто обрывается.
+            for (attempt in 1..2) {
+                val body = fetchThroughLocalProxy(url)
+                if (body != null) {
+                    val code = GeminiRegions.parseProbeResponse(url, body)
+                    if (code != null) return code
+                    lastProbeError = "непонятный ответ $url"
+                }
+                if (attempt < 2) {
+                    try {
+                        Thread.sleep(PROBE_RETRY_DELAY_MS)
+                    } catch (_: InterruptedException) {
+                    }
+                }
+            }
         }
         return null
     }
@@ -798,8 +836,8 @@ class TunnelVpnService : VpnService() {
         )
         return try {
             val conn = (URL(url).openConnection(proxy) as HttpURLConnection).apply {
-                connectTimeout = PROBE_TIMEOUT_MS
-                readTimeout = PROBE_TIMEOUT_MS
+                connectTimeout = PAGE_PROBE_TIMEOUT_MS
+                readTimeout = PAGE_PROBE_TIMEOUT_MS
                 requestMethod = "GET"
                 instanceFollowRedirects = false
                 setRequestProperty("User-Agent", BROWSER_USER_AGENT)
@@ -810,7 +848,7 @@ class TunnelVpnService : VpnService() {
             try {
                 val code = conn.responseCode
                 val location = conn.getHeaderField("Location")
-                val body = if (code in 200..299) readLimitedText(conn.inputStream) else ""
+                val body = if (code in 200..299) readLimitedText(conn.inputStream, 64 * 1024) else ""
                 val verdict = GeminiProbe.verdict(code, location, body)
                 val redirect = if (location.isNullOrBlank()) "" else " → $location"
                 AppLog.i(TAG, "Gemini-страница $url: HTTP $code$redirect = $verdict")
@@ -824,9 +862,8 @@ class TunnelVpnService : VpnService() {
         }
     }
 
-    /** Читаем не больше 128 КБ: дальше идёт скриптовая «начинка» страницы. */
-    private fun readLimitedText(stream: InputStream): String {
-        val limit = 128 * 1024
+    /** Читаем не больше [limit] символов: дальше идёт скриптовая «начинка» страницы. */
+    private fun readLimitedText(stream: InputStream, limit: Int): String {
         return try {
             stream.bufferedReader().use { reader ->
                 val buffer = CharArray(8 * 1024)
@@ -895,17 +932,24 @@ class TunnelVpnService : VpnService() {
         startForegroundNotification(nodeStatusText("$label$pingStr"))
     }
 
-    /** Кнопка «✅ Gemini здесь работает»: узел доверенный, автопереключение его не трогает. */
-    private fun trustCurrentNodeAsync() {
+    /**
+     * «✅ Gemini здесь работает»: узел (по имени или текущий) помечается доверенным,
+     * автопереключение его не трогает. Доверие живёт 30 дней.
+     */
+    private fun trustNodeAsync(nodeName: String?) {
         if (!isRunning) {
             toast("Сначала запустите туннель")
             return
         }
         Thread {
-            val node = currentSelectedNode()
+            val requested = nodeName?.takeIf { it.isNotEmpty() }
+            val node = requested ?: currentSelectedNode()
             if (node == null) {
                 toast("Не удалось определить текущий узел")
                 return@Thread
+            }
+            if (requested != null) {
+                selectNodeInternal(requested)
             }
             val country = probeExitCountry()
             val entries = loadCountryCache()
@@ -924,6 +968,10 @@ class TunnelVpnService : VpnService() {
     /** Когда автоматический скан запускался в последний раз (для «остывания»). */
     @Volatile
     private var lastAutoGeminiScanAt = 0L
+
+    /** Последняя причина, почему не удалось определить страну (для отчёта и логов). */
+    @Volatile
+    private var lastProbeError: String? = null
 
     /**
      * Проверка Gemini-совместимости узла.
@@ -1093,7 +1141,10 @@ class TunnelVpnService : VpnService() {
                 "⚠️ Gemini: узлы только из закрытых регионов ($known) — нужна другая подписка"
             }
             aliveCount == 0 -> "⚠️ Gemini: нет живых узлов — проверьте подписку"
-            probeBlocked -> "⚠️ Gemini: страну выхода определить не удалось (проверка недоступна)"
+            probeBlocked -> {
+                val reason = lastProbeError?.let { ": $it" } ?: ""
+                "⚠️ Gemini: не удалось определить страну$reason. Если Gemini открывается — нажмите «GEMINI ЗДЕСЬ РАБОТАЕТ»"
+            }
             closedCountries.isNotEmpty() -> {
                 val list = closedCountries.take(4).joinToString(", ")
                 "⚠️ Gemini: проверено $checked из $aliveCount — закрытые регионы: $list"
@@ -1591,13 +1642,8 @@ class TunnelVpnService : VpnService() {
                     for (i in 0 until all.length()) {
                         val name = all.optString(i, "")
                         if (name.isEmpty() || name == "auto") continue
-                        val status = NodeCountryCache.status(cache[name], now)
-                        val suffix = when (status) {
-                            GeminiRegions.Status.OK -> " · ✅ Gemini"
-                            GeminiRegions.Status.UNSUPPORTED ->
-                                " · 🚫 ${cache[name]?.country ?: "?"} — Gemini нет"
-                            GeminiRegions.Status.UNKNOWN -> ""
-                        }
+                        val state = NodeStatusView.of(name, cache[name], now)
+                        val suffix = " · ${NodeStatusView.badge(state)}"
                         list.add(
                             PickerEntry(
                                 name = name,
@@ -1605,7 +1651,7 @@ class TunnelVpnService : VpnService() {
                                 delay = getLastDelay(proxies.optJSONObject(name)),
                                 current = name == current,
                                 favorite = name == favorite,
-                                status = status
+                                status = state.status
                             )
                         )
                     }
