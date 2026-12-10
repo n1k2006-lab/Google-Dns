@@ -85,6 +85,12 @@ class TunnelVpnService : VpnService() {
         private const val OPEN_APP_REQUEST_CODE = 5
         private const val SERVER_ROW_REQUEST_BASE = 100
         private const val SERVER_PAGE_REQUEST_BASE = 120
+        /** Request-code для «Проверить Gemini» внутри списка серверов в шторке. */
+        private const val PICKER_CHECK_REQUEST = 130
+        /** Request-code для той же команды в постоянном уведомлении. */
+        private const val NOTIF_CHECK_REQUEST = 131
+        /** Сколько ждём пинги серверов, прежде чем показать строку в шторке. */
+        private const val MAX_PICKER_PING_WAIT_MS = 8_000L
         // RemoteViews в уведомлении не умеет AdapterView: строки списка фиксированные.
         private val PICKER_ROWS = intArrayOf(
             R.id.serverRow0,
@@ -968,15 +974,40 @@ class TunnelVpnService : VpnService() {
         if (!isRunning) return
         val label = if (country != null) GeminiRegions.label(country) else formatNodeLabel(node, delay)
         val pingStr = if (delay > 0) " (${delay} мс)" else ""
+        // Сводка проверки: в шторке сразу видно, сколько серверов реально работает с Gemini.
+        val summary = verificationSummary()
+        val suffix = if (summary.isEmpty()) "" else " · $summary"
         val text = when {
             status == GeminiRegions.Status.OK && pageVerified ->
-                "✅ Gemini (проверено страницей) · $label$pingStr"
-            status == GeminiRegions.Status.OK -> "✅ Gemini · $label$pingStr"
+                "✅ Gemini (проверено страницей) · $label$pingStr$suffix"
+            status == GeminiRegions.Status.OK -> "✅ Gemini · $label$pingStr$suffix"
             status == GeminiRegions.Status.UNSUPPORTED ->
-                "🚫 Регион не поддерживает Gemini: $label$pingStr"
-            else -> "❔ Регион не проверен · $label$pingStr"
+                "🚫 Регион не поддерживает Gemini: $label$pingStr$suffix"
+            else -> "❔ Регион не проверен · $label$pingStr$suffix"
         }
         startForegroundNotification(nodeStatusText(text))
+    }
+
+    /**
+     * Короткая сводка проверок для строки уведомления: «✅ 5/40 в списке».
+     * Считается по кэшу, поэтому не требует сети и обновляется вместе со статусом.
+     */
+    private fun verificationSummary(): String {
+        val cache = loadCountryCache()
+        if (cache.isEmpty()) return ""
+        val now = System.currentTimeMillis()
+        var ok = 0
+        var blocked = 0
+        for (entry in cache.values) {
+            when (NodeCountryCache.status(entry, now)) {
+                GeminiRegions.Status.OK -> ok++
+                GeminiRegions.Status.UNSUPPORTED -> blocked++
+                GeminiRegions.Status.UNKNOWN -> {}
+            }
+        }
+        val parts = mutableListOf("✅ $ok/${cache.size}")
+        if (blocked > 0) parts.add("🚫 $blocked")
+        return parts.joinToString(" · ")
     }
 
     /**
@@ -1227,6 +1258,18 @@ class TunnelVpnService : VpnService() {
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString("last_node", node).apply()
         showNodeStatus(node, country, delay, GeminiRegions.Status.OK, pageVerified)
         AppLog.i(TAG, "Выбран узел для Gemini: $node (${country ?: "?"}, страница: $pageVerified)")
+        refreshPickerIfVisible()
+    }
+
+    /** Перерисовывает список серверов в шторке, если он открыт: метки появляются сами. */
+    private fun refreshPickerIfVisible() {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        val visible = try {
+            manager.activeNotifications?.any { it.id == SERVERS_NOTIFICATION_ID } == true
+        } catch (e: Exception) {
+            false
+        }
+        if (visible) showServerPickerNotification()
     }
 
     /**
@@ -1261,6 +1304,7 @@ class TunnelVpnService : VpnService() {
             Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
         }
         AppLog.w(TAG, message)
+        refreshPickerIfVisible()
     }
 
     /** Параллельно спрашивает у Clash API задержку узлов; мёртвые вернут -1. */
@@ -1698,6 +1742,18 @@ class TunnelVpnService : VpnService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        // Проверка Gemini прямо из шторки: полный проход по серверам, метки появятся в списке.
+        val checkIntent = Intent(this, TunnelVpnService::class.java).apply {
+            action = ACTION_VERIFY_GEMINI
+            putExtra(EXTRA_SWEEP_ALL, true)
+        }
+        val checkPendingIntent = PendingIntent.getService(
+            this,
+            NOTIF_CHECK_REQUEST,
+            checkIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
@@ -1716,6 +1772,9 @@ class TunnelVpnService : VpnService() {
             )
             .addAction(
                 Notification.Action.Builder(null, "Сменить сервер", switchPendingIntent).build()
+            )
+            .addAction(
+                Notification.Action.Builder(null, "Проверить Gemini", checkPendingIntent).build()
             )
             .addAction(0, if (getFavoriteNode().isNotEmpty()) "★ Избранный" else "☆ В избранное", getFavoritePendingIntent())
             .addAction(
@@ -1742,6 +1801,9 @@ class TunnelVpnService : VpnService() {
         Thread {
             var current = ""
             var entries = emptyList<PickerEntry>()
+            var okCount = 0
+            var blockedCount = 0
+            var unknownCount = 0
             try {
                 val proxies = clashProxies()
                 val group = proxies?.optJSONObject("proxy")
@@ -1760,11 +1822,16 @@ class TunnelVpnService : VpnService() {
                         val name = all.optString(i, "")
                         if (name.isEmpty() || name == "auto") continue
                         val state = NodeStatusView.of(name, cache[name], now)
-                        val suffix = " · ${NodeStatusView.badge(state)}"
+                        when (state.status) {
+                            GeminiRegions.Status.OK -> okCount++
+                            GeminiRegions.Status.UNSUPPORTED -> blockedCount++
+                            GeminiRegions.Status.UNKNOWN -> unknownCount++
+                        }
                         list.add(
                             PickerEntry(
                                 name = name,
-                                label = formatNodeLabel(name, 0) + suffix,
+                                label = formatNodeLabel(name, 0),
+                                badge = NodeStatusView.badge(state),
                                 delay = getLastDelay(proxies.optJSONObject(name)),
                                 current = name == current,
                                 favorite = name == favorite,
@@ -1792,13 +1859,33 @@ class TunnelVpnService : VpnService() {
             val pageCount = if (entries.isEmpty()) 1 else (entries.size + pageSize - 1) / pageSize
             val page = pickerPage.coerceIn(0, pageCount - 1)
             pickerPage = page
+
+            // Пинг меряем для видимых строк: пять запросов — быстро, зато рядом с сервером
+            // видно задержку, а не пустое место. Мёртвый узел помечаем ⛔.
+            val pageNames = entries.drop(page * pageSize).take(pageSize).map { it.name }
+            val measured = measureNodeDelays(pageNames, MAX_PICKER_PING_WAIT_MS)
+            entries = entries.map { entry ->
+                val ping = measured[entry.name]
+                when {
+                    ping != null && ping > 0 -> entry.copy(delay = ping)
+                    ping != null -> entry.copy(dead = true)
+                    else -> entry
+                }
+            }
             val pageEntries = entries.drop(page * pageSize).take(pageSize)
 
             val rootView = RemoteViews(packageName, R.layout.notification_server_picker)
             val subtitle = if (entries.isEmpty()) {
                 getString(R.string.server_picker_empty)
             } else {
-                getString(R.string.server_picker_page, page + 1, pageCount, entries.size)
+                getString(
+                    R.string.server_picker_summary,
+                    okCount,
+                    blockedCount,
+                    unknownCount,
+                    page + 1,
+                    pageCount
+                )
             }
             rootView.setTextViewText(R.id.serverPickerTitle, getString(R.string.server_picker_title))
             rootView.setTextViewText(R.id.serverPickerSubtitle, subtitle)
@@ -1820,8 +1907,10 @@ class TunnelVpnService : VpnService() {
                     entry.favorite -> "⭐ "
                     else -> ""
                 }
-                val delayStr = if (entry.delay > 0) " · ${entry.delay} мс" else ""
-                rootView.setTextViewText(rowId, "$marker${entry.label} · ${entry.name}$delayStr")
+                // Мёртвому узлу метка Gemini не нужна: он всё равно не подключится.
+                val badge = if (entry.dead) "⛔ не отвечает" else entry.badge
+                val delayStr = if (!entry.dead && entry.delay > 0) " · ${entry.delay} мс" else ""
+                rootView.setTextViewText(rowId, "$marker${entry.label} · $badge · ${entry.name}$delayStr")
                 rootView.setViewVisibility(rowId, View.VISIBLE)
                 rootView.setOnClickPendingIntent(
                     rowId,
@@ -1848,6 +1937,8 @@ class TunnelVpnService : VpnService() {
             if (hasNext) {
                 rootView.setOnClickPendingIntent(R.id.serverPageNext, pickerPageIntent(page + 1))
             }
+            // Проверка Gemini прямо из списка: тот же полный проход, что и кнопкой в приложении.
+            rootView.setOnClickPendingIntent(R.id.serverPickerCheck, pickerCheckIntent())
 
             val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 Notification.Builder(this@TunnelVpnService, CHANNEL_ID_SERVERS)
@@ -1874,11 +1965,29 @@ class TunnelVpnService : VpnService() {
     private data class PickerEntry(
         val name: String,
         val label: String,
+        /** Метка проверки Gemini: ✅ Gemini / 🚫 Gemini нет / ❔ не проверен. */
+        val badge: String,
         val delay: Int,
         val current: Boolean,
         val favorite: Boolean,
-        val rank: Int
+        val rank: Int,
+        /** Пинг не прошёл: узел не отвечает. */
+        val dead: Boolean = false
     )
+
+    /** «Проверить Gemini» из шторки: полный проход по серверам, как кнопкой в приложении. */
+    private fun pickerCheckIntent(): PendingIntent {
+        val intent = Intent(this, TunnelVpnService::class.java).apply {
+            action = ACTION_VERIFY_GEMINI
+            putExtra(EXTRA_SWEEP_ALL, true)
+        }
+        return PendingIntent.getService(
+            this,
+            PICKER_CHECK_REQUEST,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
 
     private fun pickerPageIntent(page: Int): PendingIntent {
         val intent = Intent(this, TunnelVpnService::class.java).apply {

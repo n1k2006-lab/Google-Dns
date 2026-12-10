@@ -50,6 +50,16 @@ assert "setRemoteAdapter" not in service, "Адаптерный список в 
 assert "setPendingIntentTemplate" not in service, "PendingIntent-шаблон нужен только адаптерам"
 assert "ACTION_PICKER_PAGE" in service, "Нет листания страницами списка в шторке"
 assert "serverPagePrev" in service and "serverPageNext" in service, "Нет кнопок листания страниц"
+# Шторка должна показывать то же, что экран: пинг, метки ✅/🚫/❔/⛔, сводку и проверку Gemini.
+assert "serverPickerCheck" in service and "serverPickerCheck" in open(
+    "app/src/main/res/layout/notification_server_picker.xml"
+).read(), "В списке серверов в шторке нет кнопки «Проверить Gemini»"
+assert "pickerCheckIntent" in service, "Кнопка в шторке не запускает проверку Gemini"
+assert "server_picker_summary" in open("app/src/main/res/values/strings.xml").read(), \
+    "Нет сводки проверки для шторки"
+assert "verificationSummary" in service, "В строке уведомления нет сводки проверок"
+assert "refreshPickerIfVisible" in service, \
+    "Метки в шторке не обновляются сами после проверки"
 
 assert not os.path.exists(
     "app/src/main/java/com/example/googleautotunnel/ServerPickerService.kt"

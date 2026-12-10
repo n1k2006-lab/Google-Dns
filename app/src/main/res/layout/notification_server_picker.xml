@@ -70,6 +70,17 @@
             android:visibility="gone" />
 
         <TextView
+            android:id="@+id/serverPickerCheck"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:gravity="center"
+            android:padding="6dp"
+            android:text="@string/server_picker_check"
+            android:textColor="#8AB4F8"
+            android:textSize="13sp" />
+
+        <TextView
             android:id="@+id/serverPageNext"
             android:layout_width="0dp"
             android:layout_height="wrap_content"

@@ -6,6 +6,8 @@
     <string name="server_picker_subtitle">Нажмите на сервер для подключения</string>
     <string name="server_picker_empty">Список пуст — перезапустите VPN</string>
     <string name="server_picker_page">Стр. %1$d/%2$d · всего %3$d</string>
+    <string name="server_picker_summary">✅ %1$d · 🚫 %2$d · ❔ %3$d · стр. %4$d/%5$d</string>
+    <string name="server_picker_check">Проверить Gemini</string>
     <string name="server_picker_prev">◀ Назад</string>
     <string name="server_picker_next">Ещё ▶</string>
 </resources>
