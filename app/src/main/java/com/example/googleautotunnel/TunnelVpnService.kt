@@ -94,8 +94,6 @@ class TunnelVpnService : VpnService() {
         private const val SERVER_PAGE_REQUEST_BASE = 120
         /** Request-code для «Проверить Gemini» внутри списка серверов в шторке. */
         private const val PICKER_CHECK_REQUEST = 130
-        /** Request-code для той же команды в постоянном уведомлении. */
-        private const val NOTIF_CHECK_REQUEST = 131
         /** Сколько ждём пинги серверов, прежде чем показать строку в шторке. */
         private const val MAX_PICKER_PING_WAIT_MS = 8_000L
         // RemoteViews в уведомлении не умеет AdapterView: строки списка фиксированные.
@@ -1828,18 +1826,10 @@ class TunnelVpnService : VpnService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        // Проверка Gemini прямо из шторки: полный проход по серверам, метки появятся в списке.
-        val checkIntent = Intent(this, TunnelVpnService::class.java).apply {
-            action = ACTION_VERIFY_GEMINI
-            putExtra(EXTRA_SWEEP_ALL, true)
-        }
-        val checkPendingIntent = PendingIntent.getService(
-            this,
-            NOTIF_CHECK_REQUEST,
-            checkIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
+        // В шторке оставляем ровно три кнопки: Android показывает столько actions, сколько
+        // помещается в одну строку, и при пяти кнопках часть из них просто не отображалась.
+        // Проверка Gemini переехала в список серверов (showServerPickerNotification),
+        // а избранное теперь переключается звёздочкой в списке серверов приложения.
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
@@ -1859,10 +1849,6 @@ class TunnelVpnService : VpnService() {
             .addAction(
                 Notification.Action.Builder(null, "Сменить сервер", switchPendingIntent).build()
             )
-            .addAction(
-                Notification.Action.Builder(null, "Проверить Gemini", checkPendingIntent).build()
-            )
-            .addAction(0, if (getFavoriteNode().isNotEmpty()) "★ Избранный" else "☆ В избранное", getFavoritePendingIntent())
             .addAction(
                 Notification.Action.Builder(null, "Остановить", stopPendingIntent).build()
             )
@@ -2107,6 +2093,11 @@ class TunnelVpnService : VpnService() {
             .getString(KEY_FAVORITE_NODE, "") ?: ""
     }
 
+    /**
+     * PendingIntent для «избранного». В шторке эта кнопка убрана (там ровно три действия),
+     * но действие [ACTION_TOGGLE_FAVORITE] и обработчик [toggleFavoriteCurrentNode] остаются:
+     * на них опираются старые сохранённые состояния и вызовы из приложения.
+     */
     private fun getFavoritePendingIntent(): PendingIntent {
         val intent = Intent(this, TunnelVpnService::class.java).apply {
             action = ACTION_TOGGLE_FAVORITE

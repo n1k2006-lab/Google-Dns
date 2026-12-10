@@ -322,7 +322,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val favorite = tunnelPrefs().getString(TunnelVpnService.KEY_FAVORITE_NODE, "") ?: ""
+        // Избранный узел: меняется звёздочкой прямо в списке, поэтому var (а не val).
+        var favorite = tunnelPrefs().getString(TunnelVpnService.KEY_FAVORITE_NODE, "") ?: ""
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -360,6 +361,9 @@ class MainActivity : AppCompatActivity() {
         var pinging = false
         var autoPingStarted = false
         var triggerAutoPing: () -> Unit = {}
+        // Переключение избранного: реализация ниже, после renderList (иначе в Kotlin
+        // не сослаться на объявленную позже локальную функцию).
+        var toggleFavorite: (String, String) -> Unit = { _, _ -> }
         var dialogRef: AlertDialog? = null
         var cacheSnapshot: Map<String, NodeCountryCache.Entry> = emptyMap()
 
@@ -376,6 +380,7 @@ class MainActivity : AppCompatActivity() {
             servers.sortWith(
                 compareBy<Triple<String, String, Int>>(
                     { it.first != currentName },
+                    { it.first != favorite },
                     { NodeStatusView.rank(stateOf(it.first)) },
                     { it.third <= 0 },
                     { it.third.coerceAtLeast(0) }
@@ -465,7 +470,17 @@ class MainActivity : AppCompatActivity() {
                     contentDescription = "Доверять серверу $name"
                     setOnClickListener { trustServer(name, baseLabel) }
                 }
+                // «Звёздочка»: избранный узел всегда идёт вторым (сразу после активного)
+                // и поднимается при старте туннеля.
+                val star = TextView(this).apply {
+                    text = if (isFav) "⭐" else "☆"
+                    textSize = 20f
+                    setPadding(16, 20, 0, 20)
+                    contentDescription = if (isFav) "Убрать из избранного $name" else "В избранное $name"
+                    setOnClickListener { toggleFavorite(name, baseLabel) }
+                }
                 row.addView(tv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                row.addView(star)
                 row.addView(trust)
                 listLayout.addView(row)
             }
@@ -473,7 +488,34 @@ class MainActivity : AppCompatActivity() {
             val avg = if (delayCount > 0) " · средний пинг ${delaySum / delayCount} мс" else ""
             legend.text = "Проверено страницей gemini.google.com: ✅ $okCount · " +
                 "🚫 $blockedCount · ❔ $unknownCount$avg · ⛔ ${deadNodes.size} из ${servers.size}\n" +
-                "Тап — переключиться · ✅ справа — доверять серверу · «Пинги» — замерить заново"
+                "Тап — переключиться · ⭐ — в избранное · ✅ справа — доверять серверу · " +
+                "«Пинги» — замерить заново"
+        }
+
+        /**
+         * ⭐/☆ в строке: избранный узел сохраняется в [TunnelVpnService.KEY_FAVORITE_NODE]
+         * (это же поле читают бэкап и старт туннеля) и сразу поднимается вверх списка.
+         */
+        toggleFavorite = { name, baseLabel ->
+            if (name == favorite) {
+                tunnelPrefs().edit().remove(TunnelVpnService.KEY_FAVORITE_NODE).apply()
+                favorite = ""
+                Toast.makeText(this@MainActivity, "Убрано из избранного", Toast.LENGTH_SHORT)
+                    .show()
+            } else {
+                tunnelPrefs().edit()
+                    .putString(TunnelVpnService.KEY_FAVORITE_NODE, name)
+                    .putString("last_node", name)
+                    .apply()
+                favorite = name
+                Toast.makeText(
+                    this@MainActivity,
+                    "Добавлено в избранное: $baseLabel",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            resortServers()
+            renderList(searchBox.text?.toString() ?: "")
         }
 
         fun loadServers() {
