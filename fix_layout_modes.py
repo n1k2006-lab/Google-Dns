@@ -90,11 +90,29 @@ for view_id in (
     "backupButton",
     "logsButton",
     "pinNodeCheckBox",
+    "geminiOnlyCheckBox",
+    "geminiCheckButton",
 ):
     assert f"@+id/{view_id}" in main_layout, f"В activity_main.xml нет {view_id}"
 assert "ПОДЕЛИТЬСЯ ЛОГАМИ" in main_layout, "Нет кнопки «Поделиться логами»"
 assert "ACTION_PIN_NODE" in service, "Нет закрепления сервера (ACTION_PIN_NODE)"
 assert "fun switchToNextServer(manual: Boolean)" in service, "Ручное переключение не отделено от авто"
+
+# Фильтр «только серверы, где работает Gemini»: проверка реального региона выхода.
+assert "ACTION_VERIFY_GEMINI" in service, "В TunnelVpnService нет ACTION_VERIFY_GEMINI"
+assert "TunnelVpnService.ACTION_VERIFY_GEMINI" in code, "MainActivity не запускает проверку регионов"
+assert 'const val KEY_GEMINI_ONLY' in service, "В TunnelVpnService нет KEY_GEMINI_ONLY"
+assert "TunnelVpnService.KEY_GEMINI_ONLY" in code, "MainActivity не использует KEY_GEMINI_ONLY"
+assert "private fun verifyGeminiAsync(" in service, "Нет автоподбора Gemini-совместимого узла"
+assert "private fun probeExitCountry(" in service, "Нет проверки реальной страны выхода"
+assert os.path.exists("app/src/main/java/com/example/googleautotunnel/GeminiRegions.kt"), \
+    "Нет списка регионов Gemini (GeminiRegions.kt)"
+assert os.path.exists("app/src/main/java/com/example/googleautotunnel/NodeCountryCache.kt"), \
+    "Нет кэша стран узлов (NodeCountryCache.kt)"
+assert os.path.exists("app/src/main/java/com/example/googleautotunnel/GeminiRegionPicker.kt"), \
+    "Нет порядка перебора узлов (GeminiRegionPicker.kt)"
+assert os.path.exists("app/src/test/java/com/example/googleautotunnel/GeminiRegionsTest.kt"), \
+    "Нет тестов регионов Gemini"
 
 # Главный экран больше не ищет view по тексту
 for hack in ("hideLegacyViews", "findSaveButton", "findPackagesEditText", "findVerticalContainer"):

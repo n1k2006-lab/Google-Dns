@@ -19,33 +19,17 @@ object SubscriptionParser {
 
     private const val SCHEME = "vless://"
 
+    /** Максимум узлов в конфиге. */
     private const val MAX_NODES = 50
+
+    /** Узлов без распознанной страны берём не больше этого числа и только как резерв. */
+    private const val MAX_UNKNOWN_NODES = 20
+
+    /** Если узлов из «живых» регионов меньше, добавляем резервные (страна неизвестна). */
+    private const val MIN_REGION_NODES = 8
+
     private val validFingerprints = setOf(
         "chrome", "firefox", "edge", "safari", "ios", "random", "randomized"
-    )
-
-    private val blockedFlags = listOf("🇷🇺", "🇧🇾", "🇨🇳", "🇭🇰", "🇮🇷")
-    private val blockedNames = listOf(
-        "russia", "moscow", "saint petersburg", "petersburg", "spb", "novosibirsk",
-        "belarus", "minsk", "china", "beijing", "shanghai", "guangzhou",
-        "hong kong", "hongkong", "iran",
-        "россия", "москва", "питер", "беларусь", "минск", "китай", "гонконг"
-    )
-    private val blockedCodeRegex = Regex(
-        "(?<![a-zA-Z])(RU|BY|CN|HK|IR)(?![a-zA-Z])"
-    )
-    private val blockedTlds = listOf(".ru", ".by", ".cn", ".hk", ".ir")
-
-    private val countryMatchers = listOf(
-        "PL" to Triple("🇵🇱", listOf("poland", "warsaw", "krakow", "gdansk"), Regex("(?<![a-zA-Z])PL(?![a-zA-Z])", RegexOption.IGNORE_CASE)),
-        "DE" to Triple("🇩🇪", listOf("germany", "frankfurt", "berlin", "munich"), Regex("(?<![a-zA-Z])DE(?![a-zA-Z])", RegexOption.IGNORE_CASE)),
-        "NL" to Triple("🇳🇱", listOf("netherlands", "amsterdam", "holland"), Regex("(?<![a-zA-Z])NL(?![a-zA-Z])", RegexOption.IGNORE_CASE)),
-        "FI" to Triple("🇫🇮", listOf("finland", "helsinki"), Regex("(?<![a-zA-Z])FI(?![a-zA-Z])", RegexOption.IGNORE_CASE)),
-        "LT" to Triple("🇱🇹", listOf("lithuania", "vilnius"), Regex("(?<![a-zA-Z])LT(?![a-zA-Z])", RegexOption.IGNORE_CASE)),
-        "SE" to Triple("🇸🇪", listOf("sweden", "stockholm"), Regex("(?<![a-zA-Z])SE(?![a-zA-Z])", RegexOption.IGNORE_CASE)),
-        "FR" to Triple("🇫🇷", listOf("france", "paris"), Regex("(?<![a-zA-Z])FR(?![a-zA-Z])", RegexOption.IGNORE_CASE)),
-        "GB" to Triple("🇬🇧", listOf("united kingdom", "london", "britain"), Regex("(?<![a-zA-Z])(GB|UK)(?![a-zA-Z])", RegexOption.IGNORE_CASE)),
-        "US" to Triple("🇺🇸", listOf("united states", "usa", "new york", "dallas", "ashburn"), Regex("(?<![a-zA-Z])US(?![a-zA-Z])", RegexOption.IGNORE_CASE))
     )
 
     fun fetchAndBuildConfig(
@@ -62,7 +46,7 @@ object SubscriptionParser {
         }
 
         val collected = LinkedHashSet<Pair<String, String>>()
-        val fallbackLines = LinkedHashSet<String>()
+        val unknownLines = LinkedHashSet<String>()
         var lastError: Exception? = null
 
         for (src in sources) {
@@ -78,13 +62,18 @@ object SubscriptionParser {
                     .filter { it.startsWith("vless://") }
 
                 for (line in allLines) {
-                    if (isBlockedRegion(line)) continue
-                    val code = detectCountryCode(line)
-                    if (code != null) {
-                        collected.add(code to line)
-                    } else if (fallbackLines.size < MAX_NODES) {
-                        fallbackLines.add(line)
+                    // Домен в закрытом TLD отбрасываем сразу: Gemini оттуда не работает.
+                    val host = parseVlessUri(line)?.host ?: continue
+                    if (GeminiRegions.isUnsupportedHost(host)) continue
+
+                    val code = GeminiRegions.detect(extractRemark(line))
+                    if (code == null) {
+                        if (unknownLines.size < MAX_UNKNOWN_NODES) unknownLines.add(line)
+                        continue
                     }
+                    // Регион известен, но Gemini там недоступен — узел не нужен вовсе.
+                    if (GeminiRegions.isUnsupported(code)) continue
+                    collected.add(code to line)
                 }
 
                 if (collected.size >= 30) break
@@ -106,8 +95,10 @@ object SubscriptionParser {
             index++
         }
 
-        if (nodeTags.length() < MAX_NODES) {
-            for (line in fallbackLines) {
+        // Узлы без понятной страны — только если региональных совсем мало:
+        // их выход может оказаться где угодно, поэтому держим их резервом.
+        if (nodeTags.length() < MIN_REGION_NODES) {
+            for (line in unknownLines) {
                 if (index >= MAX_NODES) break
                 val tag = "EU-$index"
                 val node = parseVless(line, tag) ?: continue
@@ -213,33 +204,6 @@ object SubscriptionParser {
         }
 
         return ParseResult(root.toString(), nodeTags.length())
-    }
-
-    private fun isBlockedRegion(uriStr: String): Boolean {
-        val host = (parseVlessUri(uriStr)?.host ?: "").lowercase()
-        if (blockedTlds.any { host.endsWith(it) }) return true
-
-        val remark = extractRemark(uriStr)
-        if (remark.isEmpty()) return false
-        val lower = remark.lowercase()
-
-        if (blockedFlags.any { remark.contains(it) }) return true
-        if (blockedNames.any { lower.contains(it) }) return true
-        return blockedCodeRegex.containsMatchIn(remark)
-    }
-
-    private fun detectCountryCode(uriStr: String): String? {
-        val remark = extractRemark(uriStr)
-        if (remark.isEmpty()) return null
-        val lower = remark.lowercase()
-
-        for ((code, matcher) in countryMatchers) {
-            val (flag, names, regex) = matcher
-            if (remark.contains(flag) || names.any { lower.contains(it) } || regex.containsMatchIn(remark)) {
-                return code
-            }
-        }
-        return null
     }
 
     /** Хвост после '#': декодированный комментарий узла. */

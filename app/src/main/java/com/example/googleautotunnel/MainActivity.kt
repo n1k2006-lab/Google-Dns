@@ -52,6 +52,8 @@ class MainActivity : AppCompatActivity() {
         binding.adBlockCheckBox.isChecked = tunnelPrefs().getBoolean("adblock_dns", false)
         binding.pinNodeCheckBox.isChecked =
             tunnelPrefs().getBoolean(TunnelVpnService.KEY_PIN_NODE, false)
+        binding.geminiOnlyCheckBox.isChecked =
+            tunnelPrefs().getBoolean(TunnelVpnService.KEY_GEMINI_ONLY, true)
 
         setupModeSelector()
         setupStopModeSelector()
@@ -139,6 +141,19 @@ class MainActivity : AppCompatActivity() {
         binding.pickAppsButton.setOnClickListener { showAppPickerDialog() }
         binding.refreshNodesButton.setOnClickListener { refreshNodeBase() }
 
+        binding.geminiOnlyCheckBox.setOnCheckedChangeListener { _, checked ->
+            tunnelPrefs().edit().putBoolean(TunnelVpnService.KEY_GEMINI_ONLY, checked).apply()
+            Toast.makeText(
+                this,
+                if (checked) "Выбираем только серверы, где работает Gemini"
+                else "Проверка региона Gemini выключена",
+                Toast.LENGTH_SHORT
+            ).show()
+            if (checked) requestGeminiCheck()
+        }
+
+        binding.geminiCheckButton.setOnClickListener { requestGeminiCheck() }
+
         binding.adBlockCheckBox.setOnCheckedChangeListener { _, checked ->
             tunnelPrefs().edit().putBoolean("adblock_dns", checked).apply()
             Toast.makeText(
@@ -181,13 +196,37 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshNodeBase() {
         File(filesDir, TunnelVpnService.CACHE_FILE_NAME).delete()
-        tunnelPrefs().edit().remove("last_node").apply()
+        tunnelPrefs().edit()
+            .remove("last_node")
+            // Теги узлов после обновления подписки укажут на другие IP — кэш стран невалиден.
+            .remove(TunnelVpnService.KEY_NODE_COUNTRY_CACHE)
+            .apply()
         Toast.makeText(this, "Кэш серверов очищен. Перезапустите VPN.", Toast.LENGTH_SHORT).show()
         if (TunnelVpnService.isRunning) {
             startService(Intent(this, TunnelVpnService::class.java).apply {
                 action = TunnelVpnService.ACTION_STOP
             })
         }
+    }
+
+    /** Просит сервис проверить, с каких узлов открывается Gemini, и выбрать рабочий. */
+    private fun requestGeminiCheck() {
+        if (!TunnelVpnService.isRunning) {
+            Toast.makeText(
+                this,
+                "Сначала запустите туннель (Тест встроенного VPN)",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        startService(Intent(this, TunnelVpnService::class.java).apply {
+            action = TunnelVpnService.ACTION_VERIFY_GEMINI
+        })
+        Toast.makeText(
+            this,
+            "Проверяю реальные регионы серверов — это займёт до минуты",
+            Toast.LENGTH_LONG
+        ).show()
     }
 
     private fun isAccessibilityEnabled(): Boolean {
@@ -278,6 +317,14 @@ class MainActivity : AppCompatActivity() {
         var loaded = false
         var pinging = false
         var dialogRef: AlertDialog? = null
+        // Статус региона Gemini из кэша сервиса: ✅ / 🚫 / неизвестно.
+        val geminiStatus = mutableMapOf<String, GeminiRegions.Status>()
+
+        fun statusRank(name: String): Int = when (geminiStatus[name]) {
+            GeminiRegions.Status.OK -> 0
+            GeminiRegions.Status.UNSUPPORTED -> 2
+            else -> 1
+        }
 
         fun renderList(query: String) {
             listLayout.removeAllViews()
@@ -315,6 +362,10 @@ class MainActivity : AppCompatActivity() {
             Thread {
                 val result = mutableListOf<Triple<String, String, Int>>()
                 var cur = ""
+                val now = System.currentTimeMillis()
+                val cache = NodeCountryCache.parse(
+                    tunnelPrefs().getString(TunnelVpnService.KEY_NODE_COUNTRY_CACHE, null)
+                )
                 try {
                     val conn = (java.net.URL("$CLASH_API/proxies").openConnection()
                         as java.net.HttpURLConnection).apply {
@@ -344,7 +395,14 @@ class MainActivity : AppCompatActivity() {
                                     if (h.length() == 0) -1
                                     else h.optJSONObject(h.length() - 1)?.optInt("delay", 0) ?: 0
                                 } ?: -1
-                                result.add(Triple(name, nodeLabel(name), delay))
+                                val status = NodeCountryCache.status(cache[name], now)
+                                geminiStatus[name] = status
+                                val suffix = when (status) {
+                                    GeminiRegions.Status.OK -> " · ✅ Gemini"
+                                    GeminiRegions.Status.UNSUPPORTED -> " · 🚫 Gemini нет"
+                                    GeminiRegions.Status.UNKNOWN -> ""
+                                }
+                                result.add(Triple(name, nodeLabel(name) + suffix, delay))
                             }
                         }
                     }
@@ -357,7 +415,14 @@ class MainActivity : AppCompatActivity() {
                         ).show()
                     }
                 }
-                result.sortWith(compareBy({ it.first != cur }, { it.third <= 0 }, { it.third }))
+                result.sortWith(
+                    compareBy<Triple<String, String, Int>>(
+                        { it.first != cur },
+                        { statusRank(it.first) },
+                        { it.third <= 0 },
+                        { it.third.coerceAtLeast(0) }
+                    )
+                )
                 runOnUiThread {
                     servers.clear()
                     servers.addAll(result)
@@ -479,20 +544,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun nodeLabel(nodeTag: String): String {
-        val code = nodeTag.substringBefore("-").uppercase()
-        val flags = mapOf(
-            "PL" to "🇵🇱 Польша",
-            "DE" to "🇩🇪 Германия",
-            "NL" to "🇳🇱 Нидерланды",
-            "FI" to "🇫🇮 Финляндия",
-            "LT" to "🇱🇹 Литва",
-            "SE" to "🇸🇪 Швеция",
-            "FR" to "🇫🇷 Франция",
-            "GB" to "🇬🇧 Великобритания",
-            "US" to "🇺🇸 США",
-            "EU" to "🇪🇺 Европа"
-        )
-        val country = flags[code] ?: "🌍 $code"
+        val code = GeminiRegions.codeOfTag(nodeTag)
+        val country = if (code.isEmpty()) "🌍 $nodeTag" else GeminiRegions.label(code)
         return "$country · $nodeTag"
     }
 
@@ -584,6 +637,7 @@ class MainActivity : AppCompatActivity() {
             put("favorite_node", prefs.getString(TunnelVpnService.KEY_FAVORITE_NODE, "") ?: "")
             put("adblock_dns", prefs.getBoolean("adblock_dns", false))
             put("pin_node", prefs.getBoolean(TunnelVpnService.KEY_PIN_NODE, false))
+            put("gemini_only", prefs.getBoolean(TunnelVpnService.KEY_GEMINI_ONLY, true))
             put("stop_mode", prefs.getString("stop_mode", "screen_off") ?: "screen_off")
         }
 
@@ -623,6 +677,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     val adBlock = obj.optBoolean("adblock_dns", false)
                     val pinNode = obj.optBoolean("pin_node", false)
+                    val geminiOnly = obj.optBoolean("gemini_only", true)
                     prefs.edit()
                         .putString(
                             TunnelVpnService.KEY_FAVORITE_NODE,
@@ -630,10 +685,12 @@ class MainActivity : AppCompatActivity() {
                         )
                         .putBoolean("adblock_dns", adBlock)
                         .putBoolean(TunnelVpnService.KEY_PIN_NODE, pinNode)
+                        .putBoolean(TunnelVpnService.KEY_GEMINI_ONLY, geminiOnly)
                         .putString("stop_mode", obj.optString("stop_mode", "screen_off"))
                         .apply()
                     binding.adBlockCheckBox.isChecked = adBlock
                     binding.pinNodeCheckBox.isChecked = pinNode
+                    binding.geminiOnlyCheckBox.isChecked = geminiOnly
                     when (obj.optString("stop_mode", TunnelVpnService.MODE_SCREEN_OFF)) {
                         TunnelVpnService.MODE_IDLE -> binding.rbStopIdle.isChecked = true
                         TunnelVpnService.MODE_MANUAL -> binding.rbStopManual.isChecked = true

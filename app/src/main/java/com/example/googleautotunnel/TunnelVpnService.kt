@@ -55,9 +55,14 @@ class TunnelVpnService : VpnService() {
         const val EXTRA_SERVER_NAME = "server_name"
         const val KEY_FAVORITE_NODE = "favorite_node"
         const val ACTION_SCREEN_OFF_TIMEOUT = "com.example.googleautotunnel.SCREEN_OFF_TIMEOUT"
+        const val ACTION_VERIFY_GEMINI = "com.example.googleautotunnel.VERIFY_GEMINI"
 
         const val PREFS_NAME = "tunnel_prefs"
         const val KEY_STOP_MODE = "stop_mode"
+        /** Фильтр «только серверы, где работает Gemini» (по умолчанию включён). */
+        const val KEY_GEMINI_ONLY = "gemini_only"
+        /** Кэш «узел → реальная страна выхода» (JSON, см. NodeCountryCache). */
+        const val KEY_NODE_COUNTRY_CACHE = "node_country_cache"
         const val MODE_SCREEN_OFF = "screen_off"
         const val MODE_IDLE = "idle"
         const val MODE_MANUAL = "manual"
@@ -88,6 +93,9 @@ class TunnelVpnService : VpnService() {
         private const val STATS_INTERVAL_MS = 3_000L
         private const val STATS_INTERVAL_SCREEN_OFF_MS = 15_000L
         private const val CLASH_API_BASE = "http://127.0.0.1:9090"
+        /** Сколько узлов максимум перепроверяем при поиске Gemini-совместимого. */
+        private const val MAX_GEMINI_PROBES = 8
+        private const val PROBE_TIMEOUT_MS = 2_500
 
         @Volatile
         var isRunning: Boolean = false
@@ -97,18 +105,6 @@ class TunnelVpnService : VpnService() {
         var isReady: Boolean = false
             private set
     }
-
-    private val countryLabels = mapOf(
-        "PL" to "🇵🇱 Польша",
-        "DE" to "🇩🇪 Германия",
-        "NL" to "🇳🇱 Нидерланды",
-        "FI" to "🇫🇮 Финляндия",
-        "LT" to "🇱🇹 Литва",
-        "SE" to "🇸🇪 Швеция",
-        "FR" to "🇫🇷 Франция",
-        "GB" to "🇬🇧 Великобритания",
-        "US" to "🇺🇸 США"
-    )
 
     private var boxService: BoxService? = null
     private var tunInterface: ParcelFileDescriptor? = null
@@ -231,6 +227,7 @@ class TunnelVpnService : VpnService() {
             ACTION_SWITCH_SERVER ->
                 switchToNextServer(manual = intent.getBooleanExtra(EXTRA_MANUAL, false))
             ACTION_UPDATE_MODE -> applyStopMode()
+            ACTION_VERIFY_GEMINI -> verifyGeminiAsync(force = true)
             ACTION_PIN_NODE -> pinCurrentNode()
             ACTION_TOGGLE_FAVORITE -> toggleFavoriteCurrentNode()
             ACTION_SELECT_SERVER -> {
@@ -364,6 +361,7 @@ class TunnelVpnService : VpnService() {
                     writeCacheAtomically(cacheFile, result.configJson)
                     Prefs.setLastFetchTime(this, now)
                     Prefs.setLastNodeCount(this, result.nodeCount)
+                    clearCountryCache()
                     configJson = result.configJson
                     nodeCount = result.nodeCount
                 }
@@ -383,8 +381,13 @@ class TunnelVpnService : VpnService() {
 
                 isReady = true
                 startForegroundNotification(
-                    if (isPinMode()) "Туннель активен ($nodeCount узлов · EU/US) 🔒"
-                    else "Туннель активен ($nodeCount узлов · EU/US)"
+                    when {
+                        isPinMode() && isGeminiOnlyEnabled() ->
+                            "Туннель активен ($nodeCount узлов · Gemini ✅) 🔒"
+                        isPinMode() -> "Туннель активен ($nodeCount узлов · EU/US) 🔒"
+                        isGeminiOnlyEnabled() -> "Туннель активен ($nodeCount узлов · Gemini ✅)"
+                        else -> "Туннель активен ($nodeCount узлов · EU/US)"
+                    }
                 )
                 mainHandler.post { applyStopMode() }
                 updateCountryNotificationAsync()
@@ -408,54 +411,24 @@ class TunnelVpnService : VpnService() {
 
         Thread {
             try {
-                val proxiesJson = clashGet("/proxies") ?: return@Thread
-                val proxies = JSONObject(proxiesJson).optJSONObject("proxies") ?: return@Thread
-                val proxyGroup = proxies.optJSONObject("proxy") ?: return@Thread
-                val allArr = proxyGroup.optJSONArray("all") ?: return@Thread
+                val proxies = clashProxies() ?: return@Thread
+                val now = System.currentTimeMillis()
+                val cache = loadCountryCache()
+                val candidates = buildCandidates(proxies, cache, now)
+                if (candidates.isEmpty()) return@Thread
 
-                val allNodes = mutableListOf<String>()
-                for (i in 0 until allArr.length()) {
-                    val name = allArr.optString(i, "")
-                    if (name.isNotEmpty() && name != "auto") allNodes.add(name)
-                }
-                if (allNodes.isEmpty()) return@Thread
+                val current = candidates.firstOrNull { it.current }?.name ?: ""
+                if (current.isNotEmpty()) ignoredNodes.add(current)
 
-                val aliveNodes = allNodes
-                    .map { it to getLastDelay(proxies.optJSONObject(it)) }
-                    .filter { it.second > 0 }
-                    .sortedBy { it.second }
-                    .map { it.first }
-
-                var current = proxyGroup.optString("now", "")
-                if (current == "auto") {
-                    current = proxies.optJSONObject("auto")?.optString("now", "") ?: ""
-                }
-                if (current.isNotEmpty()) {
-                    ignoredNodes.add(current)
-                }
-
-                val baseCandidates = if (aliveNodes.isNotEmpty()) aliveNodes else allNodes
-                var candidates = baseCandidates.filter { it !in ignoredNodes }
-                if (candidates.isEmpty()) {
+                var ordered = GeminiRegionPicker.order(candidates).filter { it.name !in ignoredNodes }
+                if (ordered.isEmpty()) {
                     ignoredNodes.clear()
-                    candidates = baseCandidates
+                    ordered = GeminiRegionPicker.order(candidates)
                 }
+                val next = ordered.first()
 
-                val nextNode = candidates.first()
-
-                clashPut("/proxies/proxy", """{"name":"$nextNode"}""")
-                clashDelete("/connections")
-                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                    .edit()
-                    .putString("last_node", nextNode)
-                    .apply()
-
-                val delay = getLastDelay(proxies.optJSONObject(nextNode))
-                val label = formatNodeLabel(nextNode, delay)
-                if (isRunning) {
-                    startForegroundNotification(nodeStatusText(label))
-                    resolveRealCountryAsync(delay)
-                }
+                selectNodeInternal(next.name)
+                if (isRunning) afterNodeChangeAsync(next.delay)
             } catch (e: Exception) {
                 AppLog.w(TAG, "Ошибка переключения сервера", e)
             }
@@ -471,30 +444,20 @@ class TunnelVpnService : VpnService() {
 
         Thread {
             try {
-                val proxiesJson = clashGet("/proxies") ?: run {
+                val proxies = clashProxies() ?: run {
                     AppLog.w(TAG, "selectServer: Clash API недоступен")
                     return@Thread
                 }
-                val proxies = JSONObject(proxiesJson).optJSONObject("proxies") ?: return@Thread
                 val nodeObj = proxies.optJSONObject(nodeName) ?: run {
                     AppLog.w(TAG, "selectServer: узел $nodeName не найден")
                     return@Thread
                 }
 
-                clashPut("/proxies/proxy", """{"name":"$nodeName"}""")
-                clashDelete("/connections")
+                selectNodeInternal(nodeName)
                 ignoredNodes.remove(nodeName)
-                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                    .edit()
-                    .putString("last_node", nodeName)
-                    .apply()
 
                 val delay = getLastDelay(nodeObj)
-                val label = formatNodeLabel(nodeName, delay)
-                if (isRunning) {
-                    startForegroundNotification(nodeStatusText(label))
-                    resolveRealCountryAsync(delay)
-                }
+                if (isRunning) afterNodeChangeAsync(delay)
                 // Список в шторке больше не нужен: сервер выбран.
                 getSystemService(NotificationManager::class.java).cancel(SERVERS_NOTIFICATION_ID)
             } catch (e: Exception) {
@@ -537,7 +500,9 @@ class TunnelVpnService : VpnService() {
                     val label = formatNodeLabel(nodeTag, delay)
                     if (isRunning) {
                         startForegroundNotification(nodeStatusText(label))
-                        resolveRealCountryAsync(delay)
+                        // Проверяем реальную страну: тег подписки может врать.
+                        if (isGeminiOnlyEnabled()) verifyGeminiAsync(force = false)
+                        else afterNodeChangeAsync(delay)
                     }
                     return@Thread
                 }
@@ -572,17 +537,8 @@ class TunnelVpnService : VpnService() {
                 val current = currentProxyNode(proxies)
                 if (current.isEmpty()) return@Thread
 
-                clashPut("/proxies/proxy", """{"name":"$current"}""")
-                clashDelete("/connections")
-                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                    .edit()
-                    .putString("last_node", current)
-                    .apply()
-                if (isRunning) {
-                    startForegroundNotification(
-                        nodeStatusText(formatNodeLabel(current, getLastDelay(proxies.optJSONObject(current))))
-                    )
-                }
+                selectNodeInternal(current)
+                if (isRunning) afterNodeChangeAsync(getLastDelay(proxies.optJSONObject(current)))
                 AppLog.i(TAG, "Сервер закреплён вручную: $current")
             } catch (e: Exception) {
                 AppLog.w(TAG, "Не удалось закрепить текущий сервер", e)
@@ -590,40 +546,276 @@ class TunnelVpnService : VpnService() {
         }.start()
     }
 
-    private fun resolveRealCountryAsync(delay: Int) {
+    /** Включён ли фильтр «выбирать только серверы, где работает Gemini». */
+    private fun isGeminiOnlyEnabled(): Boolean =
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_GEMINI_ONLY, true)
+
+    private fun loadCountryCache(): MutableMap<String, NodeCountryCache.Entry> =
+        NodeCountryCache.parse(
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_NODE_COUNTRY_CACHE, null)
+        )
+
+    private fun saveCountryCache(entries: Map<String, NodeCountryCache.Entry>) {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .edit()
+            .putString(
+                KEY_NODE_COUNTRY_CACHE,
+                NodeCountryCache.serialize(entries, System.currentTimeMillis())
+            )
+            .apply()
+    }
+
+    private fun rememberNodeCountry(node: String, country: String) {
+        val entries = loadCountryCache()
+        NodeCountryCache.put(entries, node, country, System.currentTimeMillis())
+        saveCountryCache(entries)
+    }
+
+    /** После пересборки конфига теги узлов указывают на другие IP — кэш больше не валиден. */
+    private fun clearCountryCache() {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .edit()
+            .remove(KEY_NODE_COUNTRY_CACHE)
+            .apply()
+    }
+
+    private fun clashProxies(): JSONObject? {
+        val json = clashGet("/proxies") ?: return null
+        return try {
+            JSONObject(json).optJSONObject("proxies")
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun currentSelectedNode(): String? {
+        val proxies = clashProxies() ?: return null
+        return currentProxyNode(proxies).ifEmpty { null }
+    }
+
+    /** Узлы из Clash API вместе с известной (кэш) страной выхода. */
+    private fun buildCandidates(
+        proxies: JSONObject,
+        cache: Map<String, NodeCountryCache.Entry>,
+        now: Long
+    ): List<GeminiRegionPicker.Candidate> {
+        val group = proxies.optJSONObject("proxy") ?: return emptyList()
+        val all = group.optJSONArray("all") ?: return emptyList()
+        var current = group.optString("now", "")
+        if (current == "auto") {
+            current = proxies.optJSONObject("auto")?.optString("now", "") ?: ""
+        }
+        val result = mutableListOf<GeminiRegionPicker.Candidate>()
+        for (i in 0 until all.length()) {
+            val name = all.optString(i, "")
+            if (name.isEmpty() || name == "auto") continue
+            result.add(
+                GeminiRegionPicker.Candidate(
+                    name = name,
+                    delay = getLastDelay(proxies.optJSONObject(name)),
+                    status = NodeCountryCache.status(cache[name], now),
+                    current = name == current
+                )
+            )
+        }
+        return result
+    }
+
+    /** Переключает selector и сбрасывает старые соединения. */
+    private fun selectNodeInternal(node: String) {
+        clashPut("/proxies/proxy", JSONObject().put("name", node).toString())
+        clashDelete("/connections")
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString("last_node", node).apply()
+        // Даём sing-box пересоздать соединения, иначе проба уйдёт через прежний узел.
+        try {
+            Thread.sleep(300)
+        } catch (_: InterruptedException) {
+        }
+    }
+
+    /**
+     * Запрос через локальный HTTP-прокси: отвечает тот узел, который выбран в selector.
+     * Возвращает тело ответа или null, если узел не пустил запрос.
+     */
+    private fun fetchThroughLocalProxy(url: String): String? {
+        val proxy = NetProxy(
+            NetProxy.Type.HTTP,
+            InetSocketAddress("127.0.0.1", SubscriptionParser.LOCAL_PROXY_PORT)
+        )
+        return try {
+            val conn = (URL(url).openConnection(proxy) as HttpURLConnection).apply {
+                connectTimeout = PROBE_TIMEOUT_MS
+                readTimeout = PROBE_TIMEOUT_MS
+                requestMethod = "GET"
+                setRequestProperty("User-Agent", "GoogleAutoTunnel")
+            }
+            try {
+                if (conn.responseCode in 200..299) {
+                    conn.inputStream.bufferedReader().use { it.readText() }
+                } else {
+                    null
+                }
+            } finally {
+                conn.disconnect()
+            }
+        } catch (e: Exception) {
+            AppLog.w(TAG, "Запрос через $url не удался: ${e.message}")
+            null
+        }
+    }
+
+    /** Реальная страна выхода текущего узла (ISO-код) или null. */
+    private fun probeExitCountry(): String? {
+        val urls = listOf(GeminiRegions.COUNTRY_API_URL) + GeminiRegions.FALLBACK_PROBE_URLS
+        for (url in urls) {
+            val body = fetchThroughLocalProxy(url) ?: continue
+            val code = GeminiRegions.parseProbeResponse(url, body)
+            if (code != null) return code
+        }
+        return null
+    }
+
+    /**
+     * После смены узла: узнаём реальную страну выхода. Если регион не поддерживает
+     * Gemini и фильтр включён — сами подбираем рабочий узел.
+     */
+    private fun afterNodeChangeAsync(delayHint: Int = 0) {
+        if (!isRunning) return
+        Thread {
+            val node = currentSelectedNode() ?: return@Thread
+            val observed = probeExitCountry()
+            if (observed != null) rememberNodeCountry(node, observed)
+            val status = if (observed != null) {
+                GeminiRegions.status(observed)
+            } else {
+                GeminiRegions.Status.UNKNOWN
+            }
+            val warning = status != GeminiRegions.Status.OK
+            showNodeStatus(node, observed, delayHint, warning && isGeminiOnlyEnabled())
+            if (warning && isGeminiOnlyEnabled()) verifyGeminiAsync(force = true)
+        }.start()
+    }
+
+    private fun showNodeStatus(node: String, country: String?, delay: Int, warning: Boolean) {
+        if (!isRunning) return
+        val label = if (country != null) GeminiRegions.label(country) else formatNodeLabel(node, delay)
+        val pingStr = if (delay > 0) " (${delay} мс)" else ""
+        val text = when {
+            warning -> "🚫 Gemini недоступен · $label$pingStr"
+            country != null -> "✅ Gemini · $label$pingStr"
+            isGeminiOnlyEnabled() -> "❔ регион не проверен · $label$pingStr"
+            else -> "$label$pingStr"
+        }
+        startForegroundNotification(nodeStatusText(text))
+        if (warning) {
+            mainHandler.post {
+                Toast.makeText(
+                    applicationContext,
+                    "Регион ${GeminiRegions.label(country)} не поддерживает Gemini — подбираю другой сервер",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    @Volatile
+    private var geminiScanActive = false
+
+    /**
+     * Проверка регионов: перебирает узлы и оставляет первый, откуда Gemini работает.
+     * [force] = true — проверять даже при выключенном фильтре (ручная команда из UI).
+     */
+    private fun verifyGeminiAsync(force: Boolean) {
+        if (!isRunning) {
+            if (force) {
+                mainHandler.post {
+                    Toast.makeText(applicationContext, "Сначала запустите туннель", Toast.LENGTH_SHORT).show()
+                }
+            }
+            return
+        }
+        if (!force && !isGeminiOnlyEnabled()) return
+        if (geminiScanActive) return
+        geminiScanActive = true
         Thread {
             try {
-                val proxy = NetProxy(NetProxy.Type.HTTP, InetSocketAddress("127.0.0.1", 2080))
-                val conn = (URL("https://api.country.is/").openConnection(proxy) as HttpURLConnection).apply {
-                    connectTimeout = 3500
-                    readTimeout = 3500
-                    requestMethod = "GET"
-                }
-                if (conn.responseCode in 200..299) {
-                    val body = conn.inputStream.bufferedReader().use { it.readText() }
-                    val code = JSONObject(body).optString("country", "").uppercase()
-                    if (code.length == 2 && isRunning) {
-                        val country = countryLabels[code] ?: "${isoToFlag(code)} $code"
-                        val pingStr = if (delay > 0) " (${delay} ms)" else ""
-                        startForegroundNotification(nodeStatusText("$country$pingStr"))
-                    }
-                }
+                runGeminiScan()
             } catch (e: Exception) {
-                AppLog.w(TAG, "Не удалось определить реальную страну: ${e.message}")
+                AppLog.w(TAG, "Не удалось проверить регионы Gemini", e)
+            } finally {
+                geminiScanActive = false
             }
         }.start()
     }
 
-    private fun isoToFlag(code: String): String {
-        if (code.length != 2) return "🌍"
-        val first = Character.codePointAt(code, 0) - 0x41 + 0x1F1E6
-        val second = Character.codePointAt(code, 1) - 0x41 + 0x1F1E6
-        return String(Character.toChars(first)) + String(Character.toChars(second))
+    /**
+     * Идём по узлам от быстрых к медленным, переключаемся на каждый и спрашиваем
+     * реальную страну выхода. Останавливаемся на первом, где Gemini доступен.
+     */
+    private fun runGeminiScan() {
+        val proxies = clashProxies() ?: return
+        val now = System.currentTimeMillis()
+        val cache = loadCountryCache()
+        val candidates = buildCandidates(proxies, cache, now)
+        if (candidates.isEmpty()) return
+
+        startForegroundNotification("Проверяю регион для Gemini...")
+        val ordered = GeminiRegionPicker.order(candidates)
+        var probes = 0
+        var lastRejected: String? = null
+
+        for (candidate in ordered) {
+            if (!isRunning || probes >= MAX_GEMINI_PROBES) break
+            // Заведомо закрытый регион не проверяем: только запомним для отчёта.
+            if (candidate.status == GeminiRegions.Status.UNSUPPORTED) {
+                lastRejected = candidate.name
+                continue
+            }
+            if (candidate.status == GeminiRegions.Status.OK) {
+                if (!candidate.current) selectNodeInternal(candidate.name)
+                finishGeminiPick(candidate.name, cache[candidate.name]?.country, candidate.delay)
+                return
+            }
+
+            selectNodeInternal(candidate.name)
+            val observed = probeExitCountry()
+            probes++
+            if (observed == null) {
+                AppLog.w(TAG, "Узел ${candidate.name}: страну выхода определить не удалось")
+                continue
+            }
+            rememberNodeCountry(candidate.name, observed)
+            if (GeminiRegions.status(observed) == GeminiRegions.Status.OK) {
+                finishGeminiPick(candidate.name, observed, candidate.delay)
+                return
+            }
+            lastRejected = "${candidate.name} (${observed})"
+            AppLog.i(TAG, "Узел ${candidate.name} не подходит для Gemini: $observed")
+        }
+
+        // Подходящего узла нет: оставляем лучший живой, но честно предупреждаем.
+        val fallback = ordered.firstOrNull { it.status != GeminiRegions.Status.UNSUPPORTED }
+            ?: ordered.first()
+        selectNodeInternal(fallback.name)
+        val rejectedNote = lastRejected?.let { " (проверено: $it)" } ?: ""
+        if (isRunning) {
+            startForegroundNotification(
+                nodeStatusText("⚠️ Gemini: подходящий регион не найден$rejectedNote")
+            )
+        }
+        AppLog.w(TAG, "Ни один узел не подошёл для Gemini$rejectedNote")
+    }
+
+    /** Запоминает выбранный узел и показывает страну в шторке. */
+    private fun finishGeminiPick(node: String, country: String?, delay: Int) {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString("last_node", node).apply()
+        showNodeStatus(node, country, delay, warning = false)
+        AppLog.i(TAG, "Выбран узел для Gemini: $node (${country ?: "?"})")
     }
 
     private fun formatNodeLabel(nodeTag: String, delay: Int): String {
-        val code = nodeTag.substringBefore("-").uppercase()
-        val country = countryLabels[code] ?: "🌍 $code"
+        val code = GeminiRegions.codeOfTag(nodeTag)
+        val country = if (code.isEmpty()) "🌍 $nodeTag" else GeminiRegions.label(code)
         val pingStr = if (delay > 0) " (${delay} ms)" else ""
         return "$country$pingStr"
     }
@@ -707,6 +899,7 @@ class TunnelVpnService : VpnService() {
                 writeCacheAtomically(cacheFile, result.configJson)
                 Prefs.setLastFetchTime(this, System.currentTimeMillis())
                 Prefs.setLastNodeCount(this, result.nodeCount)
+                clearCountryCache()
                 AppLog.i(TAG, "Фоновое обновление базы успешно: ${result.nodeCount} узлов")
             } catch (e: Exception) {
                 AppLog.w(TAG, "Фоновое обновление базы не удалось", e)
@@ -1046,28 +1239,37 @@ class TunnelVpnService : VpnService() {
             var current = ""
             var entries = emptyList<PickerEntry>()
             try {
-                val proxiesJson = clashGet("/proxies")
-                val proxies = proxiesJson?.let { JSONObject(it).optJSONObject("proxies") }
+                val proxies = clashProxies()
                 val group = proxies?.optJSONObject("proxy")
                 val all = group?.optJSONArray("all")
-                if (group != null && all != null) {
+                if (proxies != null && group != null && all != null) {
                     current = group.optString("now", "")
                     if (current == "auto") {
-                        current = proxies?.optJSONObject("auto")?.optString("now", "") ?: ""
+                        current = proxies.optJSONObject("auto")?.optString("now", "") ?: ""
                     }
                     val favorite = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                         .getString(KEY_FAVORITE_NODE, "") ?: ""
+                    val now = System.currentTimeMillis()
+                    val cache = loadCountryCache()
                     val list = mutableListOf<PickerEntry>()
                     for (i in 0 until all.length()) {
                         val name = all.optString(i, "")
                         if (name.isEmpty() || name == "auto") continue
+                        val status = NodeCountryCache.status(cache[name], now)
+                        val suffix = when (status) {
+                            GeminiRegions.Status.OK -> " · ✅ Gemini"
+                            GeminiRegions.Status.UNSUPPORTED ->
+                                " · 🚫 ${cache[name]?.country ?: "?"} — Gemini нет"
+                            GeminiRegions.Status.UNKNOWN -> ""
+                        }
                         list.add(
                             PickerEntry(
                                 name = name,
-                                label = formatNodeLabel(name, 0),
-                                delay = getLastDelay(proxies?.optJSONObject(name)),
+                                label = formatNodeLabel(name, 0) + suffix,
+                                delay = getLastDelay(proxies.optJSONObject(name)),
                                 current = name == current,
-                                favorite = name == favorite
+                                favorite = name == favorite,
+                                status = status
                             )
                         )
                     }
@@ -1075,8 +1277,9 @@ class TunnelVpnService : VpnService() {
                         compareBy<PickerEntry>(
                             { !it.current },
                             { !it.favorite },
+                            { it.status == GeminiRegions.Status.UNSUPPORTED },
                             { it.delay <= 0 },
-                            { it.delay }
+                            { it.delay.coerceAtLeast(0) }
                         )
                     )
                 }
@@ -1174,7 +1377,8 @@ class TunnelVpnService : VpnService() {
         val label: String,
         val delay: Int,
         val current: Boolean,
-        val favorite: Boolean
+        val favorite: Boolean,
+        val status: GeminiRegions.Status
     )
 
     private fun pickerPageIntent(page: Int): PendingIntent {

@@ -204,4 +204,40 @@ class SubscriptionParserTest {
             assertTrue(e.message?.contains("VLESS") == true)
         }
     }
+
+    @Test
+    fun dropsRegionsWhereGeminiIsUnavailable() {
+        val hk = uri("type=tcp&security=tls&sni=example.com", remark = "🇭🇰 Hong Kong 01")
+        val af = uri("type=tcp&security=tls&sni=example.com", remark = "Kabul node")
+        val de = uri("type=tcp&security=tls&sni=example.com", remark = "🇩🇪 Frankfurt")
+        val jp = uri("type=tcp&security=tls&sni=example.com", remark = "JP-7 Tokyo")
+
+        val result = SubscriptionParser.fetchAndBuildConfig(
+            listOf(hk, af, de, jp).joinToString("\n")
+        )
+
+        assertEquals(2L, result.nodeCount.toLong())
+        assertTrue(result.configJson.contains("DE-0"))
+        assertTrue(result.configJson.contains("JP-1"))
+        assertFalse(result.configJson.contains("\"HK-"))
+        assertFalse(result.configJson.contains("\"AF-"))
+    }
+
+    @Test
+    fun keepsUnknownTagsOnlyAsReserve() {
+        val known = (0 until 10).map {
+            uri("type=tcp&security=tls&sni=example.com", remark = "DE-$it Berlin")
+        }
+        val unknown = uri("type=tcp&security=tls&sni=example.com", remark = "Fast node 1")
+
+        val withEnoughKnown = SubscriptionParser.fetchAndBuildConfig(
+            (known + unknown).joinToString("\n")
+        )
+        assertEquals(10L, withEnoughKnown.nodeCount.toLong())
+        assertFalse(withEnoughKnown.configJson.contains("EU-"))
+
+        val onlyUnknown = SubscriptionParser.fetchAndBuildConfig(unknown)
+        assertEquals(1L, onlyUnknown.nodeCount.toLong())
+        assertTrue(onlyUnknown.configJson.contains("EU-0"))
+    }
 }

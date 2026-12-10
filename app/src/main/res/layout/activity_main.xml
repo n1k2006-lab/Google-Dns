@@ -144,6 +144,25 @@
             android:layout_marginTop="6dp"
             android:text="🔒 Не переключать сервер автоматически" />
 
+        <CheckBox
+            android:id="@+id/geminiOnlyCheckBox"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="✅ Только серверы, где работает Gemini (проверка региона)" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:textSize="12sp"
+            android:text="Тег страны в подписке часто врёт: приложение проверяет реальный IP выхода через туннель и пропускает только регионы, где Gemini доступен (Россия, Беларусь, Китай, Гонконг, Иран и т.п. отбрасываются)." />
+
+        <Button
+            android:id="@+id/geminiCheckButton"
+            style="@style/MainButton"
+            android:text="ПРОВЕРИТЬ РЕГИОН СЕЙЧАС" />
+
         <Button
             android:id="@+id/pickServerButton"
             style="@style/MainButton"
