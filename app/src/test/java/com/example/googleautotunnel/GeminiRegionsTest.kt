@@ -86,6 +86,10 @@ class GeminiRegionsTest {
             GeminiRegions.parseProbeResponse("https://ipinfo.io/country", "CH\n")
         )
         assertEquals(
+            "FI",
+            GeminiRegions.parseProbeResponse("https://ifconfig.co/country-iso", "FI\n")
+        )
+        assertEquals(
             null,
             GeminiRegions.parseProbeResponse(GeminiRegions.COUNTRY_API_URL, "not json")
         )

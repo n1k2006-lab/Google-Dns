@@ -230,7 +230,7 @@ class MainActivity : AppCompatActivity() {
         })
         Toast.makeText(
             this,
-            "Проверяю реальные регионы серверов — это займёт до минуты",
+            "Проверяю регионы: мёртвые узлы отсеиваются, обычно 10–30 секунд",
             Toast.LENGTH_LONG
         ).show()
     }

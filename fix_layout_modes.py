@@ -113,6 +113,9 @@ assert 'const val KEY_GEMINI_ONLY' in service, "В TunnelVpnService нет KEY_G
 assert "TunnelVpnService.KEY_GEMINI_ONLY" in code, "MainActivity не использует KEY_GEMINI_ONLY"
 assert "private fun verifyGeminiAsync(" in service, "Нет автоподбора Gemini-совместимого узла"
 assert "private fun probeExitCountry(" in service, "Нет проверки реальной страны выхода"
+assert "private fun measureNodeDelays(" in service, "Нет предварительного отсева мёртвых узлов"
+assert "GEMINI_SCAN_BUDGET_MS" in service, "Нет лимита времени на скан регионов"
+assert "reportGeminiFailure" in service, "Нет понятного отчёта, почему регион не найден"
 assert os.path.exists("app/src/main/java/com/example/googleautotunnel/GeminiRegions.kt"), \
     "Нет списка регионов Gemini (GeminiRegions.kt)"
 assert os.path.exists("app/src/main/java/com/example/googleautotunnel/NodeCountryCache.kt"), \

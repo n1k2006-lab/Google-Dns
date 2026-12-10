@@ -27,7 +27,8 @@ object GeminiRegions {
     /** Резервные способы узнать страну, если основной сервис молчит. */
     val FALLBACK_PROBE_URLS = listOf(
         "https://www.cloudflare.com/cdn-cgi/trace",
-        "https://ipinfo.io/country"
+        "https://ipinfo.io/country",
+        "https://ifconfig.co/country-iso"
     )
 
     data class Country(
@@ -220,7 +221,7 @@ object GeminiRegions {
             }
             return null
         }
-        if (url.contains("ipinfo.io")) return normalize(body)
+        if (url.contains("ipinfo.io") || url.contains("ifconfig.co")) return normalize(body)
         return try {
             normalize(JSONObject(body).optString("country", ""))
         } catch (_: Exception) {

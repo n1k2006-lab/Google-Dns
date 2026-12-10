@@ -93,9 +93,19 @@ class TunnelVpnService : VpnService() {
         private const val STATS_INTERVAL_MS = 3_000L
         private const val STATS_INTERVAL_SCREEN_OFF_MS = 15_000L
         private const val CLASH_API_BASE = "http://127.0.0.1:9090"
-        /** Сколько узлов максимум перепроверяем при поиске Gemini-совместимого. */
-        private const val MAX_GEMINI_PROBES = 8
-        private const val PROBE_TIMEOUT_MS = 2_500
+        /** Сколько узлов максимум проверяем по стране за один скан. */
+        private const val MAX_GEMINI_PROBES = 20
+        /** Общий лимит времени на скан: дольше — прекращаем и честно сообщаем. */
+        private const val GEMINI_SCAN_BUDGET_MS = 90_000L
+        /** Автоматические повторные сканы не чаще, чем раз в столько. */
+        private const val GEMINI_AUTO_RESCAN_MS = 2 * 60 * 1000L
+        /** Если у стольких живых узлов подряд не вышло узнать страну — проверка недоступна. */
+        private const val MAX_PROBE_FAILURES = 3
+        private const val PROBE_TIMEOUT_MS = 1_600
+        private const val DELAY_TIMEOUT_MS = 1_500
+        /** Сколько узлов максимум пингуем перед проверкой региона. */
+        private const val MAX_DELAY_CHECKS = 40
+        private const val DELAY_CHECK_PARALLELISM = 5
 
         @Volatile
         var isRunning: Boolean = false
@@ -692,7 +702,9 @@ class TunnelVpnService : VpnService() {
             }
             val warning = status != GeminiRegions.Status.OK
             showNodeStatus(node, observed, delayHint, warning && isGeminiOnlyEnabled())
-            if (warning && isGeminiOnlyEnabled()) verifyGeminiAsync(force = true)
+            // force = false: скан уважает «остывание» и не перебирает список после
+            // каждого автопереключения узла.
+            if (warning && isGeminiOnlyEnabled()) verifyGeminiAsync(force = false)
         }.start()
     }
 
@@ -721,9 +733,13 @@ class TunnelVpnService : VpnService() {
     @Volatile
     private var geminiScanActive = false
 
+    /** Когда автоматический скан запускался в последний раз (для «остывания»). */
+    @Volatile
+    private var lastAutoGeminiScanAt = 0L
+
     /**
-     * Проверка регионов: перебирает узлы и оставляет первый, откуда Gemini работает.
-     * [force] = true — проверять даже при выключенном фильтре (ручная команда из UI).
+     * Проверка регионов: ищет узел, с которого работает Gemini.
+     * [force] = true — ручная команда из UI: без «остывания» и даже при выключенном фильтре.
      */
     private fun verifyGeminiAsync(force: Boolean) {
         if (!isRunning) {
@@ -735,7 +751,18 @@ class TunnelVpnService : VpnService() {
             return
         }
         if (!force && !isGeminiOnlyEnabled()) return
-        if (geminiScanActive) return
+        if (geminiScanActive) {
+            if (force) {
+                mainHandler.post {
+                    Toast.makeText(applicationContext, "Проверка уже идёт", Toast.LENGTH_SHORT).show()
+                }
+            }
+            return
+        }
+        val now = System.currentTimeMillis()
+        // Иначе после каждого автопереключения мы бы заново перебирали весь список.
+        if (!force && now - lastAutoGeminiScanAt < GEMINI_AUTO_RESCAN_MS) return
+        lastAutoGeminiScanAt = now
         geminiScanActive = true
         Thread {
             try {
@@ -749,61 +776,100 @@ class TunnelVpnService : VpnService() {
     }
 
     /**
-     * Идём по узлам от быстрых к медленным, переключаемся на каждый и спрашиваем
-     * реальную страну выхода. Останавливаемся на первом, где Gemini доступен.
+     * Поиск узла, с которого работает Gemini:
+     *  1) уже проверенный узел из кэша — берём сразу, без запросов;
+     *  2) мёртвые узлы отсеиваем параллельными «пингами» через Clash API —
+     *     иначе туннель переключался бы на каждый нерабочий сервер и всё висло;
+     *  3) у живых узлов по очереди спрашиваем реальную страну выхода
+     *     (selector один, поэтому последовательно, но с общим лимитом времени).
      */
     private fun runGeminiScan() {
+        val startedAt = System.currentTimeMillis()
         val proxies = clashProxies() ?: return
-        val now = System.currentTimeMillis()
         val cache = loadCountryCache()
-        val candidates = buildCandidates(proxies, cache, now)
-        if (candidates.isEmpty()) return
+        val candidates = buildCandidates(proxies, cache, System.currentTimeMillis())
+        if (candidates.isEmpty()) {
+            startForegroundNotification(nodeStatusText("⚠️ Gemini: список серверов пуст"))
+            return
+        }
+
+        val ordered = GeminiRegionPicker.order(candidates)
+
+        // Уже проверенный подходящий узел — самый быстрый из известных.
+        ordered.firstOrNull { it.status == GeminiRegions.Status.OK }
+            ?.let { cached ->
+                if (!cached.current) selectNodeInternal(cached.name)
+                finishGeminiPick(cached.name, cache[cached.name]?.country, cached.delay)
+                return
+            }
+
+        val unknown = ordered.filter { it.status == GeminiRegions.Status.UNKNOWN }
+        if (unknown.isEmpty()) {
+            // Все узлы уже помечены закрытыми — перебирать нечего.
+            reportGeminiFailure(0, 0, emptySet(), probeBlocked = false, nothingToCheck = true)
+            return
+        }
 
         startForegroundNotification("Проверяю регион для Gemini...")
-        val ordered = GeminiRegionPicker.order(candidates)
-        var probes = 0
-        var lastRejected: String? = null
+        val delays = measureNodeDelays(unknown.take(MAX_DELAY_CHECKS).map { it.name })
+        val alive = unknown
+            .mapNotNull { candidate ->
+                val measured = delays[candidate.name] ?: -1
+                if (measured > 0) candidate to measured else null
+            }
+            .sortedBy { it.second }
+        // Если API задержек не ответил ни по одному узлу (бывает на старых сборках
+        // libbox), не сдаёмся: проверяем несколько узлов напрямую, как раньше.
+        val toCheck = if (alive.isNotEmpty()) {
+            alive
+        } else {
+            AppLog.w(TAG, "Clash API не измерил задержки — проверяем узлы напрямую")
+            unknown.take(MAX_GEMINI_PROBES).map { it to it.delay }
+        }
+        if (toCheck.isEmpty()) {
+            reportGeminiFailure(0, 0, emptySet(), probeBlocked = false, nothingToCheck = false)
+            return
+        }
 
-        for (candidate in ordered) {
-            if (!isRunning || probes >= MAX_GEMINI_PROBES) break
-            // Заведомо закрытый регион не проверяем: только запомним для отчёта.
-            if (candidate.status == GeminiRegions.Status.UNSUPPORTED) {
-                lastRejected = candidate.name
-                continue
-            }
-            if (candidate.status == GeminiRegions.Status.OK) {
-                if (!candidate.current) selectNodeInternal(candidate.name)
-                finishGeminiPick(candidate.name, cache[candidate.name]?.country, candidate.delay)
-                return
-            }
+        val closedCountries = linkedSetOf<String>()
+        var probeFailures = 0
+        var checked = 0
+        for ((candidate, delay) in toCheck) {
+            if (!isRunning) return
+            if (checked >= MAX_GEMINI_PROBES) break
+            if (System.currentTimeMillis() - startedAt > GEMINI_SCAN_BUDGET_MS) break
 
             selectNodeInternal(candidate.name)
+            checked++
             val observed = probeExitCountry()
-            probes++
             if (observed == null) {
+                probeFailures++
                 AppLog.w(TAG, "Узел ${candidate.name}: страну выхода определить не удалось")
+                // Страну не узнать у нескольких живых узлов подряд — проблема в проверке,
+                // а не в узлах: дальше переключаться бессмысленно.
+                if (probeFailures >= MAX_PROBE_FAILURES) break
                 continue
             }
+            probeFailures = 0
             rememberNodeCountry(candidate.name, observed)
             if (GeminiRegions.status(observed) == GeminiRegions.Status.OK) {
-                finishGeminiPick(candidate.name, observed, candidate.delay)
+                finishGeminiPick(candidate.name, observed, delay)
                 return
             }
-            lastRejected = "${candidate.name} (${observed})"
+            closedCountries.add(observed)
             AppLog.i(TAG, "Узел ${candidate.name} не подходит для Gemini: $observed")
         }
 
-        // Подходящего узла нет: оставляем лучший живой, но честно предупреждаем.
-        val fallback = ordered.firstOrNull { it.status != GeminiRegions.Status.UNSUPPORTED }
-            ?: ordered.first()
-        selectNodeInternal(fallback.name)
-        val rejectedNote = lastRejected?.let { " (проверено: $it)" } ?: ""
-        if (isRunning) {
-            startForegroundNotification(
-                nodeStatusText("⚠️ Gemini: подходящий регион не найден$rejectedNote")
-            )
-        }
-        AppLog.w(TAG, "Ни один узел не подошёл для Gemini$rejectedNote")
+        // Ничего не подошло: оставляем самый быстрый живой узел и объясняем причину.
+        selectNodeInternal(toCheck.first().first.name)
+        reportGeminiFailure(
+            aliveCount = toCheck.size,
+            checked = checked,
+            closedCountries = closedCountries,
+            // Все попытки не дали страны — виновата проверка, а не узлы.
+            probeBlocked = probeFailures >= MAX_PROBE_FAILURES || (checked > 0 && probeFailures == checked),
+            nothingToCheck = false
+        )
     }
 
     /** Запоминает выбранный узел и показывает страну в шторке. */
@@ -811,6 +877,79 @@ class TunnelVpnService : VpnService() {
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString("last_node", node).apply()
         showNodeStatus(node, country, delay, warning = false)
         AppLog.i(TAG, "Выбран узел для Gemini: $node (${country ?: "?"})")
+    }
+
+    /**
+     * Понятный отчёт вместо бесконечного «ищу»: видно, что именно не так —
+     * нет живых узлов, все в закрытых регионах или не работает сама проверка страны.
+     */
+    private fun reportGeminiFailure(
+        aliveCount: Int,
+        checked: Int,
+        closedCountries: Set<String>,
+        probeBlocked: Boolean,
+        nothingToCheck: Boolean
+    ) {
+        val message = when {
+            aliveCount == 0 && nothingToCheck -> {
+                val known = GeminiRegions.UNSUPPORTED.joinToString(", ")
+                "⚠️ Gemini: узлы только из закрытых регионов ($known) — нужна другая подписка"
+            }
+            aliveCount == 0 -> "⚠️ Gemini: нет живых узлов — проверьте подписку"
+            probeBlocked -> "⚠️ Gemini: страну выхода определить не удалось (проверка недоступна)"
+            closedCountries.isNotEmpty() -> {
+                val list = closedCountries.take(4).joinToString(", ")
+                "⚠️ Gemini: проверено $checked из $aliveCount — закрытые регионы: $list"
+            }
+            else -> "⚠️ Gemini: подходящий регион не найден (проверено $checked из $aliveCount)"
+        }
+        if (isRunning) startForegroundNotification(nodeStatusText(message))
+        mainHandler.post {
+            Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+        }
+        AppLog.w(TAG, message)
+    }
+
+    /** Параллельно спрашивает у Clash API задержку узлов; мёртвые вернут -1. */
+    private fun measureNodeDelays(nodes: List<String>): Map<String, Int> {
+        if (nodes.isEmpty()) return emptyMap()
+        val result = java.util.concurrent.ConcurrentHashMap<String, Int>()
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(DELAY_CHECK_PARALLELISM)
+        for (node in nodes) {
+            pool.execute { result[node] = clashDelay(node) }
+        }
+        pool.shutdown()
+        try {
+            pool.awaitTermination(90, java.util.concurrent.TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+        }
+        return result
+    }
+
+    /** Задержка конкретного узла через Clash API; -1, если узел не ответил. */
+    private fun clashDelay(node: String): Int {
+        return try {
+            val encoded = java.net.URLEncoder.encode(node, "UTF-8")
+            val conn = (URL(
+                "$CLASH_API_BASE/proxies/$encoded/delay?timeout=$DELAY_TIMEOUT_MS" +
+                    "&url=http://www.gstatic.com/generate_204"
+            ).openConnection() as HttpURLConnection).apply {
+                connectTimeout = DELAY_TIMEOUT_MS + 1_000
+                readTimeout = DELAY_TIMEOUT_MS + 1_000
+                requestMethod = "GET"
+                clashAuthorization(this)
+            }
+            val code = conn.responseCode
+            val body = if (code in 200..299) {
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } else {
+                null
+            }
+            conn.disconnect()
+            if (body.isNullOrEmpty()) -1 else JSONObject(body).optInt("delay", -1)
+        } catch (e: Exception) {
+            -1
+        }
     }
 
     private fun formatNodeLabel(nodeTag: String, delay: Int): String {
