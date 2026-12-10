@@ -35,6 +35,16 @@ object SubscriptionParser {
         "chrome", "firefox", "edge", "safari", "ios", "random", "randomized"
     )
 
+    /**
+     * Значения `flow`, которые понимает sing-box (VLESS-транспорт vision).
+     * Всё остальное (например, старый `xtls-rprx-direct`) sing-box отвергнет целиком
+     * вместе с конфигом, поэтому неизвестный flow просто не переносим в JSON.
+     */
+    private val validFlows = setOf("xtls-rprx-vision")
+
+    /** Режимы gRPC из ссылок Xray: `gun` (обычный) и `multi` (несколько потоков). */
+    private const val GRPC_MODE_MULTI = "multi"
+
     fun fetchAndBuildConfig(
         primarySource: String,
         fallbacks: List<String> = emptyList(),
@@ -80,6 +90,8 @@ object SubscriptionParser {
                         append('|').append(uri.sni)
                         append('|').append(uri.path)
                         append('|').append(uri.serviceName)
+                        append('|').append(uri.grpcMode)
+                        append('|').append(uri.authority)
                         append('|').append(uri.security)
                         append('|').append(uri.flow)
                     }
@@ -311,6 +323,10 @@ object SubscriptionParser {
         val path: String,
         val wsHost: String,
         val serviceName: String,
+        /** `authority` из ссылки: HTTP/2 `:authority`, т.е. фактический SNI узла. */
+        val authority: String,
+        /** `mode` для gRPC: `gun` или `multi`. */
+        val grpcMode: String,
         val publicKey: String,
         val shortId: String
     )
@@ -353,18 +369,27 @@ object SubscriptionParser {
         if (host.isEmpty()) return null
 
         val params = parseQuery(query)
+        // `authority` (Xray gRPC) — это то же, что SNI для TLS: без него Google/TLS-хост
+        // получает запрос с чужим именем и соединение рвётся.
+        val authority = params["authority"]?.trim() ?: ""
+        val sniParam = params["sni"]?.trim() ?: params["peer"]?.trim() ?: ""
+        val tlsName = sniParam.ifEmpty { authority.ifEmpty { host } }
         return VlessUri(
             uuid = uuid,
             host = host,
             port = if (port > 0) port else 443,
             security = params["security"] ?: "none",
-            sni = params["sni"] ?: host,
-            fingerprint = params["fp"]?.lowercase() ?: "",
-            flow = params["flow"] ?: "",
+            sni = tlsName,
+            // Панели пишут отпечаток и как `fp`, и как `fingerprint`.
+            fingerprint = (params["fp"] ?: params["fingerprint"])?.trim()?.lowercase() ?: "",
+            flow = params["flow"]?.trim()?.lowercase() ?: "",
             type = params["type"] ?: "tcp",
             path = params["path"] ?: "/",
-            wsHost = params["host"] ?: params["sni"] ?: host,
-            serviceName = params["serviceName"] ?: "",
+            wsHost = params["host"]?.trim() ?: tlsName,
+            // serviceName пишут и в camelCase, и в snake_case.
+            serviceName = params["serviceName"] ?: params["service_name"] ?: "",
+            authority = authority,
+            grpcMode = params["mode"]?.trim()?.lowercase() ?: "",
             publicKey = params["pbk"] ?: "",
             shortId = params["sid"] ?: ""
         )
@@ -405,6 +430,7 @@ object SubscriptionParser {
         return try {
             val uri = parseVlessUri(uriStr) ?: return null
             val fp = if (uri.fingerprint in validFingerprints) uri.fingerprint else "chrome"
+            val tlsEnabled = uri.security == "tls" || uri.security == "reality"
 
             val obj = JSONObject().apply {
                 put("type", "vless")
@@ -412,10 +438,14 @@ object SubscriptionParser {
                 put("server", uri.host)
                 put("server_port", uri.port)
                 put("uuid", uri.uuid)
-                if (uri.flow.isNotEmpty()) put("flow", uri.flow)
+                // flow (vision) живёт только на tcp+tls: с ws/grpc или безопасным
+                // «неизвестным» значением sing-box отклонил бы весь конфиг.
+                if (uri.flow.isNotEmpty() && uri.flow in validFlows && tlsEnabled && uri.type == "tcp") {
+                    put("flow", uri.flow)
+                }
             }
 
-            if (uri.security == "tls" || uri.security == "reality") {
+            if (tlsEnabled) {
                 val tls = JSONObject().apply {
                     put("enabled", true)
                     put("server_name", uri.sni)
@@ -442,6 +472,9 @@ object SubscriptionParser {
                 obj.put("transport", JSONObject().apply {
                     put("type", "grpc")
                     put("service_name", uri.serviceName)
+                    // Xray `mode=multi` (multiMode) держит keepalive без активных стримов;
+                    // в sing-box это permit_without_stream. Режим `gun` — поведение по умолчанию.
+                    if (uri.grpcMode == GRPC_MODE_MULTI) put("permit_without_stream", true)
                 })
             }
 

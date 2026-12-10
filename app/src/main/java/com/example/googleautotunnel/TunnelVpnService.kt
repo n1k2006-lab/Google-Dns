@@ -71,9 +71,16 @@ class TunnelVpnService : VpnService() {
         const val KEY_GEMINI_PAGE_CHECK = "gemini_page_check"
         /** Кэш «узел → реальная страна выхода» (JSON, см. NodeCountryCache). */
         const val KEY_NODE_COUNTRY_CACHE = "node_country_cache"
+        /** Включён ли AdGuard DNS (94.140.14.14) вместо обычного 1.1.1.1. */
+        const val KEY_ADBLOCK_DNS = "adblock_dns"
         const val MODE_SCREEN_OFF = "screen_off"
         const val MODE_IDLE = "idle"
         const val MODE_MANUAL = "manual"
+
+        /** Слоты фоновых потоков (см. [BackgroundWorkers]). */
+        private const val WORKER_SCAN = "scanThread"
+        private const val WORKER_SWITCH = "switchThread"
+        private const val WORKER_COUNTRY_SYNC = "countrySyncThread"
 
         private const val CHANNEL_ID = "tunnel_channel"
         private const val CHANNEL_ID_SERVERS = "tunnel_servers"
@@ -159,6 +166,13 @@ class TunnelVpnService : VpnService() {
     private var lastNetworkId: String? = null
     private val ignoredNodes = mutableSetOf<String>()
 
+    /**
+     * Фоновые потоки сервиса: скан регионов (scanThread), переключение сервера
+     * (switchThread) и синхронизация страны в шторке (countrySyncThread).
+     * [stopTunnel] их прерывает, поэтому после выключения VPN ни одна проба не продолжается.
+     */
+    private val workers = BackgroundWorkers()
+
     private var platformInterfaceListener: Any? = null
     private var platformInterfaceCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -175,6 +189,13 @@ class TunnelVpnService : VpnService() {
         return getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
             .getString(KEY_STOP_MODE, MODE_SCREEN_OFF) ?: MODE_SCREEN_OFF
     }
+
+    /**
+     * Работа отменена: VPN остановлен или текущий поток прерван ([stopTunnel] прерывает
+     * scanThread/switchThread/countrySyncThread). Длинные шаги проверяют это до старта,
+     * чтобы после выключения VPN не было ни сетевых проб, ни тостов.
+     */
+    private fun isCancelled(): Boolean = WorkCancellation.isCancelled(isRunning)
 
     private fun getScreenOffPendingIntent(): PendingIntent {
         val intent = Intent(this, TunnelVpnService::class.java).apply {
@@ -463,13 +484,16 @@ class TunnelVpnService : VpnService() {
         }
         startForegroundNotification("Переключение сервера...")
 
-        Thread {
+        // Слот switchThread: повторная смена сервера прерывает прежнюю, а stopTunnel()
+        // прерывает её совсем — иначе поток переключил бы узел уже после выключения VPN.
+        workers.start(WORKER_SWITCH) {
             try {
-                val proxies = clashProxies() ?: return@Thread
+                if (isCancelled()) return@start
+                val proxies = clashProxies() ?: return@start
                 val now = System.currentTimeMillis()
                 val cache = loadCountryCache()
                 val candidates = buildCandidates(proxies, cache, now)
-                if (candidates.isEmpty()) return@Thread
+                if (candidates.isEmpty()) return@start
 
                 val current = candidates.firstOrNull { it.current }?.name ?: ""
                 if (current.isNotEmpty()) ignoredNodes.add(current)
@@ -480,13 +504,14 @@ class TunnelVpnService : VpnService() {
                     ordered = GeminiRegionPicker.order(candidates)
                 }
                 val next = ordered.first()
+                if (isCancelled()) return@start
 
                 selectNodeInternal(next.name)
-                if (isRunning) afterNodeChangeAsync(next.delay)
+                if (!isCancelled()) afterNodeChangeAsync(next.delay)
             } catch (e: Exception) {
                 AppLog.w(TAG, "Ошибка переключения сервера", e)
             }
-        }.start()
+        }
     }
 
     private fun selectServer(nodeName: String) {
@@ -521,7 +546,9 @@ class TunnelVpnService : VpnService() {
     }
 
     private fun updateCountryNotificationAsync() {
-        Thread {
+        // Слот countrySyncThread: stopTunnel() прерывает ожидание, и старый поток
+        // больше не пишет в шторку страну уже несуществующего узла.
+        workers.start(WORKER_COUNTRY_SYNC) {
             try {
                 val savedNode = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                     .getString("last_node", null)
@@ -529,7 +556,7 @@ class TunnelVpnService : VpnService() {
                 for (attempt in 1..6) {
                     // Первую попытку делаем сразу: иначе urltest успевает увести на другой узел.
                     Thread.sleep(if (attempt == 1) 500L else 2000L)
-                    if (!isRunning) return@Thread
+                    if (isCancelled()) return@start
 
                     val proxiesJson = clashGet("/proxies") ?: continue
                     val proxies = JSONObject(proxiesJson).optJSONObject("proxies") ?: continue
@@ -551,17 +578,20 @@ class TunnelVpnService : VpnService() {
                     }
 
                     val delay = getLastDelay(proxies.optJSONObject(nodeTag))
-                    if (isRunning) {
+                    if (!isCancelled()) {
                         // Проверяем именно текущий узел: если Gemini отсюда не открывается,
                         // afterNodeChangeAsync сам запустит поиск другого сервера.
                         afterNodeChangeAsync(delay)
                     }
-                    return@Thread
+                    return@start
                 }
+            } catch (e: InterruptedException) {
+                // Поток прервали при остановке VPN — это штатный выход, не ошибка.
+                AppLog.i(TAG, "Синхронизация страны прервана остановкой VPN")
             } catch (e: Exception) {
                 AppLog.w(TAG, "Не удалось обновить страну в шторке", e)
             }
-        }.start()
+        }
     }
 
     /** Текущий узел из Clash API (selector → urltest); пусто, если ещё "auto". */
@@ -706,6 +736,8 @@ class TunnelVpnService : VpnService() {
 
     /** Переключает selector и сбрасывает старые соединения. */
     private fun selectNodeInternal(node: String) {
+        // VPN уже выключили — переключать нечего, Clash API вот-вот станет недоступен.
+        if (isCancelled()) return
         clashPut("/proxies/proxy", JSONObject().put("name", node).toString())
         clashDelete("/connections")
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString("last_node", node).apply()
@@ -713,6 +745,8 @@ class TunnelVpnService : VpnService() {
         try {
             Thread.sleep(WARMUP_DELAY_MS)
         } catch (_: InterruptedException) {
+            // Остановка VPN: прерывание нужно сохранить, иначе цикл скана пойдёт дальше.
+            Thread.currentThread().interrupt()
         }
     }
 
@@ -818,6 +852,8 @@ class TunnelVpnService : VpnService() {
      * (403/429/5xx, JS-челлендж, пустой Location).
      */
     private fun probeNodeState(node: String, deadlineMs: Long = 0L): NodeState {
+        // Остановка VPN/прерывание потока: сетевые пробы не начинаем вообще.
+        if (isCancelled()) return cancelledNodeState()
         val entries = loadCountryCache()
         val now = System.currentTimeMillis()
         val cached = entries[node]
@@ -847,6 +883,9 @@ class TunnelVpnService : VpnService() {
             }
         }
 
+        // Страницу проверили, но VPN успели выключить — второй запрос (страна) уже не нужен.
+        if (isCancelled()) return cancelledNodeState()
+
         // 2. Страна выхода — только для подписи и как резерв. Если страница уже сказала
         //    «не работает», лишний запрос не тратим.
         val country = when {
@@ -854,6 +893,7 @@ class TunnelVpnService : VpnService() {
             ProbeBudget.canProbe(deadlineMs, System.currentTimeMillis()) -> probeExitCountry(deadlineMs)
             else -> null
         }
+        if (isCancelled()) return cancelledNodeState()
         val geoStatus = if (country != null) {
             GeminiRegions.status(country)
         } else {
@@ -870,6 +910,15 @@ class TunnelVpnService : VpnService() {
             determined = country != null || verdict != GeminiProbe.Verdict.UNKNOWN
         )
     }
+
+    /** Проверку прервали (VPN выключили): ни страны, ни вердикта нет. */
+    private fun cancelledNodeState(): NodeState = NodeState(
+        country = null,
+        status = GeminiRegions.Status.UNKNOWN,
+        pageVerified = false,
+        trusted = false,
+        determined = false
+    )
 
     private fun rememberNodeState(
         node: String,
@@ -952,11 +1001,12 @@ class TunnelVpnService : VpnService() {
      * другой узел: пользователь не должен увидеть эту надпись в самом Gemini.
      */
     private fun afterNodeChangeAsync(delayHint: Int = 0) {
-        if (!isRunning) return
+        if (isCancelled()) return
         Thread {
             val node = currentSelectedNode() ?: return@Thread
             val deadline = System.currentTimeMillis() + SINGLE_PROBE_BUDGET_MS
             val state = probeNodeState(node, deadline)
+            if (isCancelled()) return@Thread
             showNodeStatus(node, state.country, delayHint, state.status, state.pageVerified)
             if (isStrictMode() && !state.trusted && state.status == GeminiRegions.Status.UNSUPPORTED) {
                 verifyGeminiAsync(force = false)
@@ -1028,8 +1078,10 @@ class TunnelVpnService : VpnService() {
             }
             if (requested != null) {
                 selectNodeInternal(requested)
+                if (isCancelled()) return@Thread
             }
             val country = probeExitCountry(System.currentTimeMillis() + SINGLE_PROBE_BUDGET_MS)
+            if (isCancelled()) return@Thread
             synchronized(countryCacheLock) {
                 val entries = loadCountryCache()
                 NodeCountryCache.markTrusted(entries, node, country, System.currentTimeMillis())
@@ -1077,7 +1129,9 @@ class TunnelVpnService : VpnService() {
         if (!force && now - lastAutoGeminiScanAt < GEMINI_AUTO_RESCAN_MS) return
         lastAutoGeminiScanAt = now
         geminiScanActive = true
-        Thread {
+        // Слот scanThread: stopTunnel() прерывает скан, чтобы после выключения VPN
+        // не осталось ни сетевых проб, ни строк «Проверяю Gemini...» в шторке.
+        workers.start(WORKER_SCAN) {
             try {
                 runGeminiScan(sweepAll)
             } catch (e: Exception) {
@@ -1085,7 +1139,7 @@ class TunnelVpnService : VpnService() {
             } finally {
                 geminiScanActive = false
             }
-        }.start()
+        }
     }
 
     /**
@@ -1097,6 +1151,7 @@ class TunnelVpnService : VpnService() {
      *     (selector один, поэтому последовательно, но с общим лимитом времени).
      */
     private fun runGeminiScan(sweepAll: Boolean = false) {
+        if (isCancelled()) return
         val startedAt = System.currentTimeMillis()
         val deadlineMs = startedAt +
             (if (sweepAll) GEMINI_SWEEP_BUDGET_MS else GEMINI_SCAN_BUDGET_MS)
@@ -1183,13 +1238,14 @@ class TunnelVpnService : VpnService() {
         var bestOk: Triple<String, String?, Int>? = null
 
         for ((candidate, delay) in toCheck) {
-            if (!isRunning) return
+            if (isCancelled()) return
             if (checked >= probeLimit) break
             if (!ProbeBudget.canProbe(deadlineMs, System.currentTimeMillis())) break
 
             selectNodeInternal(candidate.name)
             checked++
             val state = probeNodeState(candidate.name, deadlineMs)
+            if (isCancelled()) return
             if (!state.determined) {
                 probeFailures++
                 unknownCount++
@@ -1220,6 +1276,8 @@ class TunnelVpnService : VpnService() {
         }
 
         // Нашли рабочие узлы — оставляем лучший из них (в полном проходе тоже).
+        // Перед этим: VPN могли выключить, пока шла последняя проба — тосты не нужны.
+        if (isCancelled()) return
         val best = bestOk
         if (best != null) {
             if (currentSelectedNode() != best.first) selectNodeInternal(best.first)
@@ -1246,7 +1304,8 @@ class TunnelVpnService : VpnService() {
 
     /** Прогресс полного прохода в шторке: видно, сколько серверов уже проверено. */
     private fun notifySweepProgress(checked: Int, total: Int, ok: Int, blocked: Int, unknown: Int) {
-        if (!isRunning) return
+        // Остановленный VPN не должен получать строки «Проверяю Gemini: 3/40».
+        if (isCancelled()) return
         startForegroundNotification(
             "Проверяю Gemini: $checked/$total · ✅ $ok · 🚫 $blocked · ❔ $unknown"
         )
@@ -1307,18 +1366,33 @@ class TunnelVpnService : VpnService() {
         refreshPickerIfVisible()
     }
 
-    /** Параллельно спрашивает у Clash API задержку узлов; мёртвые вернут -1. */
+    /**
+     * Пинг узлов через Clash API. Ждём порциями, а не одним `awaitTermination`: остановка VPN
+     * должна прекращать ожидание сразу, а не через MAX_PICKER_PING_WAIT_MS.
+     */
     private fun measureNodeDelays(nodes: List<String>, maxWaitMs: Long = 90_000L): Map<String, Int> {
         if (nodes.isEmpty()) return emptyMap()
+        if (isCancelled()) return emptyMap()
         val result = java.util.concurrent.ConcurrentHashMap<String, Int>()
         val pool = java.util.concurrent.Executors.newFixedThreadPool(DELAY_CHECK_PARALLELISM)
         for (node in nodes) {
-            pool.execute { result[node] = clashDelay(node) }
+            pool.execute {
+                // Скан уже отменён — не начинаем сетевую пробу даже в пуле.
+                if (!isCancelled()) result[node] = clashDelay(node)
+            }
         }
         pool.shutdown()
+        val waitUntil = System.currentTimeMillis() + maxWaitMs.coerceAtLeast(1L)
         try {
-            pool.awaitTermination(maxWaitMs.coerceAtLeast(1L), java.util.concurrent.TimeUnit.MILLISECONDS)
+            while (!pool.awaitTermination(250L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                if (isCancelled() || System.currentTimeMillis() >= waitUntil) {
+                    pool.shutdownNow()
+                    break
+                }
+            }
         } catch (_: InterruptedException) {
+            pool.shutdownNow()
+            Thread.currentThread().interrupt()
         }
         return result
     }
@@ -1620,6 +1694,14 @@ class TunnelVpnService : VpnService() {
         }
         tunInterface = null
 
+        // DNS VPN-интерфейса должен совпадать с DNS в конфиге sing-box (patchDnsForAdBlock):
+        // при включённом AdGuard часть запросов иначе уходила бы в обычный резолвер.
+        val dnsAddress = if (isAdBlockDnsEnabled()) {
+            SubscriptionParser.ADGUARD_DNS_ADDRESS
+        } else {
+            SubscriptionParser.DEFAULT_DNS_ADDRESS
+        }
+
         val builder = Builder()
             .setSession("GoogleAutoTunnel")
             .setMtu(1280)
@@ -1627,7 +1709,7 @@ class TunnelVpnService : VpnService() {
             .addAddress("fdfe:dcba:9876::1", 126)
             .addRoute("0.0.0.0", 0)
             .addRoute("::", 0)
-            .addDnsServer(SubscriptionParser.DEFAULT_DNS_ADDRESS)
+            .addDnsServer(dnsAddress)
 
         var allowedCount = 0
         for (pkg in resolveAllowedPackages()) {
@@ -1654,6 +1736,10 @@ class TunnelVpnService : VpnService() {
     }
 
     private fun stopTunnel() {
+        // Прерываем фоновые потоки до всех проверок: скан (scanThread), переключение сервера
+        // (switchThread) и синхронизацию страны (countrySyncThread). Иначе после выключения VPN
+        // они продолжали сетевые пробы, переключали узлы и показывали тосты «Проверяю регион».
+        workers.cancelAll()
         if (!isRunning && boxService == null && tunInterface == null) {
             stopSelf()
             return
@@ -2077,7 +2163,7 @@ class TunnelVpnService : VpnService() {
     }
 
     private fun isAdBlockDnsEnabled(): Boolean =
-        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean("adblock_dns", false)
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_ADBLOCK_DNS, false)
 
     /**
      * Подменяет DNS-сервер в готовом конфиге, не изменяя файл кэша:

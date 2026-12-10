@@ -307,4 +307,141 @@ class SubscriptionParserTest {
             SubscriptionParser.sameSourceList(saved, "https://a.example/sub1\nhttps://c.example/sub3")
         )
     }
+
+    // --- Дополнительные параметры транспорта/TLS (grpc mode/authority, flow, fingerprint) ---
+
+    @Test
+    fun parsesGrpcMultiModeAndAuthority() {
+        val raw = uri(
+            "type=grpc&security=tls&serviceName=svc&mode=multi&authority=cdn.example.com",
+            remark = "NL-3 Amsterdam"
+        )
+        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+
+        val transport = proxy.getJSONObject("transport")
+        assertEquals("grpc", transport.getString("type"))
+        assertEquals("svc", transport.getString("service_name"))
+        // Xray multiMode → sing-box permit_without_stream.
+        assertTrue(transport.getBoolean("permit_without_stream"))
+        // authority — фактический SNI узла: если sni не задан, TLS-имя берётся из него.
+        assertEquals("cdn.example.com", proxy.getJSONObject("tls").getString("server_name"))
+    }
+
+    @Test
+    fun gunModeKeepsDefaultKeepaliveAndExplicitSni() {
+        val raw = uri(
+            "type=grpc&security=tls&sni=example.com&mode=gun&service_name=snake_case_svc",
+            remark = "DE-4 Frankfurt",
+            port = 8443
+        )
+        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+
+        val transport = proxy.getJSONObject("transport")
+        assertEquals("snake_case_svc", transport.getString("service_name"))
+        assertFalse("gun-режиму keepalive без стримов не нужен", transport.has("permit_without_stream"))
+        assertEquals("example.com", proxy.getJSONObject("tls").getString("server_name"))
+    }
+
+    @Test
+    fun keepsVisionFlowOnlyForTcpTls() {
+        val vision = uri(
+            "type=tcp&security=tls&sni=example.com&flow=xtls-rprx-vision",
+            remark = "DE-5 Berlin"
+        )
+        val visionProxy = node(2, SubscriptionParser.fetchAndBuildConfig(vision).configJson)
+        assertEquals("xtls-rprx-vision", visionProxy.getString("flow"))
+
+        // Старый flow sing-box не понимает: узел должен остаться, но без flow.
+        val legacy = uri(
+            "type=tcp&security=tls&sni=example.com&flow=xtls-rprx-direct",
+            remark = "DE-6 Berlin",
+            port = 8443
+        )
+        val legacyProxy = node(2, SubscriptionParser.fetchAndBuildConfig(legacy).configJson)
+        assertFalse("неизвестный flow ломает конфиг целиком", legacyProxy.has("flow"))
+
+        // С ws vision несовместим — иначе sing-box отверг бы весь конфиг.
+        val ws = uri(
+            "type=ws&security=tls&sni=example.com&flow=xtls-rprx-vision&path=%2Fws",
+            remark = "DE-7 Berlin",
+            port = 9443
+        )
+        val wsProxy = node(2, SubscriptionParser.fetchAndBuildConfig(ws).configJson)
+        assertEquals("ws", wsProxy.getJSONObject("transport").getString("type"))
+        assertFalse(wsProxy.has("flow"))
+    }
+
+    @Test
+    fun fingerprintsAreValidatedAndAcceptBothNames() {
+        val firefox = uri(
+            "type=tcp&security=tls&sni=example.com&fingerprint=Firefox",
+            remark = "DE-8 Berlin"
+        )
+        val fp = node(2, SubscriptionParser.fetchAndBuildConfig(firefox).configJson)
+            .getJSONObject("tls").getJSONObject("utls").getString("fingerprint")
+        assertEquals("firefox", fp)
+
+        // Неизвестный отпечаток не должен попадать в конфиг: chrome — безопасный дефолт.
+        val weird = uri(
+            "type=tcp&security=tls&sni=example.com&fp=super-browser",
+            remark = "DE-9 Berlin",
+            port = 9443
+        )
+        val fallback = node(2, SubscriptionParser.fetchAndBuildConfig(weird).configJson)
+            .getJSONObject("tls").getJSONObject("utls").getString("fingerprint")
+        assertEquals("chrome", fallback)
+    }
+
+    @Test
+    fun wsUsesAuthorityAsHostAndSniFallback() {
+        val raw = uri(
+            "type=ws&security=tls&path=%2Fws&authority=cdn.example.com",
+            remark = "PL-4 Warsaw",
+            port = 2053
+        )
+        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+
+        val transport = proxy.getJSONObject("transport")
+        assertEquals("cdn.example.com", transport.getJSONObject("headers").getString("Host"))
+        assertEquals("cdn.example.com", proxy.getJSONObject("tls").getString("server_name"))
+    }
+
+    @Test
+    fun keepsNodesThatDifferOnlyByGrpcMode() {
+        val gun = uri(
+            "type=grpc&security=tls&sni=example.com&serviceName=svc&mode=gun",
+            remark = "DE-1 Berlin"
+        )
+        val multi = uri(
+            "type=grpc&security=tls&sni=example.com&serviceName=svc&mode=multi",
+            remark = "DE-2 Berlin"
+        )
+
+        val result = SubscriptionParser.fetchAndBuildConfig(
+            listOf(gun, multi).joinToString("\n")
+        )
+
+        // Разный режим gRPC — это разные узлы, хотя сервер тот же.
+        assertEquals(2L, result.nodeCount.toLong())
+    }
+
+    @Test
+    fun parsesIpv6HostWithGrpcTransport() {
+        val raw =
+            "vless://$uuid@[fd00::2]:8443?type=grpc&security=tls&sni=example.com&serviceName=grpc6#PL-5"
+        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+
+        assertEquals("fd00::2", proxy.getString("server"))
+        assertEquals(8443L, proxy.getInt("server_port").toLong())
+        assertEquals("grpc6", proxy.getJSONObject("transport").getString("service_name"))
+    }
+
+    @Test
+    fun defaultsToTlsPortWithoutPortInUri() {
+        val raw = "vless://$uuid@example.com?type=tcp&security=tls&sni=example.com#DE-3 Berlin"
+        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+
+        assertEquals(443L, proxy.getInt("server_port").toLong())
+        assertEquals("example.com", proxy.getString("server"))
+    }
 }

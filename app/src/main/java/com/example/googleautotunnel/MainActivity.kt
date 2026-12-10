@@ -49,7 +49,8 @@ class MainActivity : AppCompatActivity() {
 
         binding.packagesInput.setText(Prefs.getTargetPackages(this).joinToString("\n"))
         binding.proxyInput.setText(Prefs.getProxyUri(this))
-        binding.adBlockCheckBox.isChecked = tunnelPrefs().getBoolean("adblock_dns", false)
+        binding.adBlockCheckBox.isChecked =
+            tunnelPrefs().getBoolean(TunnelVpnService.KEY_ADBLOCK_DNS, false)
         binding.pinNodeCheckBox.isChecked =
             tunnelPrefs().getBoolean(TunnelVpnService.KEY_PIN_NODE, false)
         // Галочек проверки региона больше нет: страница Gemini проверяется всегда,
@@ -82,16 +83,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupStopModeSelector() {
-        val current = tunnelPrefs().getString(
-            TunnelVpnService.KEY_STOP_MODE,
-            TunnelVpnService.MODE_SCREEN_OFF
-        ) ?: TunnelVpnService.MODE_SCREEN_OFF
-
-        when (current) {
-            TunnelVpnService.MODE_IDLE -> binding.rbStopIdle.isChecked = true
-            TunnelVpnService.MODE_MANUAL -> binding.rbStopManual.isChecked = true
-            else -> binding.rbStopScreenOff.isChecked = true
-        }
+        syncStopModeButtons()
 
         binding.stopModeGroup.setOnCheckedChangeListener { _, checkedId ->
             val mode = when (checkedId) {
@@ -106,6 +98,30 @@ class MainActivity : AppCompatActivity() {
                 })
             }
         }
+    }
+
+    /** Показывает в переключателе тот режим автоотключения, который сохранён в prefs. */
+    private fun syncStopModeButtons() {
+        val mode = tunnelPrefs().getString(
+            TunnelVpnService.KEY_STOP_MODE,
+            TunnelVpnService.MODE_SCREEN_OFF
+        ) ?: TunnelVpnService.MODE_SCREEN_OFF
+
+        when (mode) {
+            TunnelVpnService.MODE_IDLE -> binding.rbStopIdle.isChecked = true
+            TunnelVpnService.MODE_MANUAL -> binding.rbStopManual.isChecked = true
+            else -> binding.rbStopScreenOff.isChecked = true
+        }
+    }
+
+    /**
+     * Значение `stop_mode` из бэкапа: неизвестная строка не должна оставлять пользователя
+     * без режима — трактуем её как «останавливать при выключении экрана».
+     */
+    private fun normalizeStopMode(raw: String): String = when (raw) {
+        TunnelVpnService.MODE_IDLE -> TunnelVpnService.MODE_IDLE
+        TunnelVpnService.MODE_MANUAL -> TunnelVpnService.MODE_MANUAL
+        else -> TunnelVpnService.MODE_SCREEN_OFF
     }
 
     private fun setupListeners() {
@@ -146,7 +162,7 @@ class MainActivity : AppCompatActivity() {
         binding.trustNodeButton.setOnClickListener { trustCurrentNode() }
 
         binding.adBlockCheckBox.setOnCheckedChangeListener { _, checked ->
-            tunnelPrefs().edit().putBoolean("adblock_dns", checked).apply()
+            tunnelPrefs().edit().putBoolean(TunnelVpnService.KEY_ADBLOCK_DNS, checked).apply()
             Toast.makeText(
                 this,
                 if (checked) "AdGuard DNS включён (перезапустите VPN)"
@@ -744,9 +760,19 @@ class MainActivity : AppCompatActivity() {
             put("proxy_uri", Prefs.getProxyUri(this@MainActivity))
             put("mode", Prefs.getMode(this@MainActivity))
             put("favorite_node", prefs.getString(TunnelVpnService.KEY_FAVORITE_NODE, "") ?: "")
-            put("adblock_dns", prefs.getBoolean("adblock_dns", false))
+            put("adblock_dns", prefs.getBoolean(TunnelVpnService.KEY_ADBLOCK_DNS, false))
             put("pin_node", prefs.getBoolean(TunnelVpnService.KEY_PIN_NODE, false))
-            put("stop_mode", prefs.getString("stop_mode", "screen_off") ?: "screen_off")
+            // Ключ и значения берём из констант сервиса: строковые литералы уже расходились
+            // с TunnelVpnService и ломали импорт режима автоотключения.
+            put(
+                "stop_mode",
+                normalizeStopMode(
+                    prefs.getString(
+                        TunnelVpnService.KEY_STOP_MODE,
+                        TunnelVpnService.MODE_SCREEN_OFF
+                    ) ?: TunnelVpnService.MODE_SCREEN_OFF
+                )
+            )
         }
 
         val input = EditText(this).apply {
@@ -785,24 +811,35 @@ class MainActivity : AppCompatActivity() {
                     }
                     val adBlock = obj.optBoolean("adblock_dns", false)
                     val pinNode = obj.optBoolean("pin_node", false)
+                    // stop_mode: ключ и значения — из TunnelVpnService (см. KEY_STOP_MODE/MODE_*),
+                    // неизвестное значение сводим к «при выключении экрана».
+                    val stopMode = normalizeStopMode(
+                        obj.optString("stop_mode", TunnelVpnService.MODE_SCREEN_OFF)
+                    )
                     prefs.edit()
                         .putString(
                             TunnelVpnService.KEY_FAVORITE_NODE,
                             obj.optString("favorite_node", "")
                         )
-                        .putBoolean("adblock_dns", adBlock)
+                        .putBoolean(TunnelVpnService.KEY_ADBLOCK_DNS, adBlock)
                         .putBoolean(TunnelVpnService.KEY_PIN_NODE, pinNode)
-                        .putString("stop_mode", obj.optString("stop_mode", "screen_off"))
+                        .putString(TunnelVpnService.KEY_STOP_MODE, stopMode)
                         .apply()
                     binding.adBlockCheckBox.isChecked = adBlock
                     binding.pinNodeCheckBox.isChecked = pinNode
-                    when (obj.optString("stop_mode", TunnelVpnService.MODE_SCREEN_OFF)) {
-                        TunnelVpnService.MODE_IDLE -> binding.rbStopIdle.isChecked = true
-                        TunnelVpnService.MODE_MANUAL -> binding.rbStopManual.isChecked = true
-                        else -> binding.rbStopScreenOff.isChecked = true
+                    // Перерисовываем переключатель из prefs: setChecked сам по себе не сработает,
+                    // если та же кнопка уже выбрана, и экран остался бы со старым режимом.
+                    syncStopModeButtons()
+                    if (TunnelVpnService.isRunning) {
+                        startService(Intent(this, TunnelVpnService::class.java).apply {
+                            action = TunnelVpnService.ACTION_UPDATE_MODE
+                        })
                     }
                     File(filesDir, TunnelVpnService.CACHE_FILE_NAME).delete()
                     updateStatus()
+                    // Диалог закрывается уже после этого колбэка — обновляем статус ещё раз,
+                    // когда экран снова активен: иначе виден «старый» режим VPN.
+                    binding.root.post { updateStatus() }
                     Toast.makeText(this, "Настройки восстановлены", Toast.LENGTH_SHORT).show()
                 } catch (e: Exception) {
                     Toast.makeText(this, "Ошибка JSON: ${e.message}", Toast.LENGTH_LONG).show()
