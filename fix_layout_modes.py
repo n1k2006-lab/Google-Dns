@@ -95,6 +95,14 @@ for view_id in (
 ):
     assert f"@+id/{view_id}" in main_layout, f"В activity_main.xml нет {view_id}"
 assert "ПОДЕЛИТЬСЯ ЛОГАМИ" in main_layout, "Нет кнопки «Поделиться логами»"
+assert "по одной ссылке в строке" in main_layout, "Подсказка поля подписки не объясняет несколько ссылок"
+assert "textMultiLine" in main_layout, "Поле подписки должно быть многострочным"
+assert "splitSourceUrls" in open(
+    "app/src/main/java/com/example/googleautotunnel/SubscriptionParser.kt"
+).read(), "Нет разбора нескольких подписок (splitSourceUrls)"
+assert "getSubscriptionUrls" in open(
+    "app/src/main/java/com/example/googleautotunnel/Prefs.kt"
+).read(), "Prefs не отдаёт список подписок"
 assert "ACTION_PIN_NODE" in service, "Нет закрепления сервера (ACTION_PIN_NODE)"
 assert "fun switchToNextServer(manual: Boolean)" in service, "Ручное переключение не отделено от авто"
 

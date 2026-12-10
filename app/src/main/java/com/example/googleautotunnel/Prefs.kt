@@ -61,10 +61,18 @@ object Prefs {
         return if (saved.isNullOrBlank()) DEFAULT_SUB_URL else saved
     }
 
+    /** Все подписки из настроек: по одной ссылке в строке (пустые строки игнорируются). */
+    fun getSubscriptionUrls(context: Context): List<String> {
+        val lines = SubscriptionParser.splitSourceUrls(getProxyUri(context))
+        return if (lines.isEmpty()) listOf(DEFAULT_SUB_URL) else lines
+    }
+
     fun setProxyUri(context: Context, uri: String) {
+        // Храним нормализованный список: по одной ссылке в строке, без пустых строк.
+        val normalized = SubscriptionParser.splitSourceUrls(uri).joinToString("\n")
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putString(KEY_PROXY_URI, uri.trim())
+            .putString(KEY_PROXY_URI, normalized)
             .putBoolean(KEY_FORCE_REFRESH, true)
             .apply()
     }

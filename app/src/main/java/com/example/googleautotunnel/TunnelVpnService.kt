@@ -352,7 +352,7 @@ class TunnelVpnService : VpnService() {
                     }
                 } else {
                     val result = SubscriptionParser.fetchAndBuildConfig(
-                        Prefs.getProxyUri(this),
+                        Prefs.getSubscriptionUrls(this).joinToString("\n"),
                         Prefs.FALLBACK_SUB_URLS,
                         clashSecret = Prefs.getClashSecret(this),
                         httpProxyPassword = Prefs.getClashSecret(this),
@@ -890,7 +890,7 @@ class TunnelVpnService : VpnService() {
         Thread {
             try {
                 val result = SubscriptionParser.fetchAndBuildConfig(
-                    Prefs.getProxyUri(this),
+                    Prefs.getSubscriptionUrls(this).joinToString("\n"),
                     Prefs.FALLBACK_SUB_URLS,
                     clashSecret = Prefs.getClashSecret(this),
                     httpProxyPassword = Prefs.getClashSecret(this),

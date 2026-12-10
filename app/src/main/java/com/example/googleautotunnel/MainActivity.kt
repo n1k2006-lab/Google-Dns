@@ -189,8 +189,14 @@ class MainActivity : AppCompatActivity() {
             if (binding.rbV2rayNg.isChecked) Prefs.MODE_V2RAYNG else Prefs.MODE_BUILTIN
         )
         Prefs.setTargetPackages(this, binding.packagesInput.text.toString())
+        val subscriptions = SubscriptionParser.splitSourceUrls(binding.proxyInput.text.toString())
         Prefs.setProxyUri(this, binding.proxyInput.text.toString())
-        Toast.makeText(this, "Настройки сохранены", Toast.LENGTH_SHORT).show()
+        Toast.makeText(
+            this,
+            if (subscriptions.size > 1) "Настройки сохранены: подписок — ${subscriptions.size}"
+            else "Настройки сохранены",
+            Toast.LENGTH_SHORT
+        ).show()
         updateStatus()
     }
 

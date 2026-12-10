@@ -75,8 +75,9 @@
             android:id="@+id/proxyInput"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:hint="https://.../sub.txt или vless://uuid@host:443?...#Название"
-            android:inputType="textUri"
+            android:hint="Подписки: по одной ссылке в строке&#10;https://.../sub1.txt&#10;https://.../sub2.txt&#10;(можно несколько — узлы объединятся)"
+            android:inputType="textMultiLine|textNoSuggestions"
+            android:minLines="2"
             android:textSize="14sp" />
 
         <Button

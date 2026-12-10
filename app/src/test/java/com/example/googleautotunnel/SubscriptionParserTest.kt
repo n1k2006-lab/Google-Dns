@@ -185,8 +185,8 @@ class SubscriptionParserTest {
     @Test
     fun decodesBase64Subscription() {
         val plain = listOf(
-            uri("type=tcp&security=tls&sni=example.com", remark = "PL-1"),
-            uri("type=tcp&security=tls&sni=example.com", remark = "DE-1")
+            uri("type=tcp&security=tls&sni=example.com", remark = "PL-1", port = 23001),
+            uri("type=tcp&security=tls&sni=example.com", remark = "DE-1", port = 23002)
         ).joinToString("\n")
         val encoded = Base64.getEncoder().encodeToString(plain.toByteArray(Charsets.UTF_8))
 
@@ -207,10 +207,11 @@ class SubscriptionParserTest {
 
     @Test
     fun dropsRegionsWhereGeminiIsUnavailable() {
-        val hk = uri("type=tcp&security=tls&sni=example.com", remark = "🇭🇰 Hong Kong 01")
-        val af = uri("type=tcp&security=tls&sni=example.com", remark = "Kabul node")
-        val de = uri("type=tcp&security=tls&sni=example.com", remark = "🇩🇪 Frankfurt")
-        val jp = uri("type=tcp&security=tls&sni=example.com", remark = "JP-7 Tokyo")
+        // Порты разные: узлы различаются, проверяем именно фильтр регионов.
+        val hk = uri("type=tcp&security=tls&sni=example.com", remark = "🇭🇰 Hong Kong 01", port = 20001)
+        val af = uri("type=tcp&security=tls&sni=example.com", remark = "Kabul node", port = 20002)
+        val de = uri("type=tcp&security=tls&sni=example.com", remark = "🇩🇪 Frankfurt", port = 20003)
+        val jp = uri("type=tcp&security=tls&sni=example.com", remark = "JP-7 Tokyo", port = 20004)
 
         val result = SubscriptionParser.fetchAndBuildConfig(
             listOf(hk, af, de, jp).joinToString("\n")
@@ -225,10 +226,11 @@ class SubscriptionParserTest {
 
     @Test
     fun keepsUnknownTagsOnlyAsReserve() {
+        // Разные порты — разные серверы; тег «DE-N Berlin» даёт один и тот же код DE.
         val known = (0 until 10).map {
-            uri("type=tcp&security=tls&sni=example.com", remark = "DE-$it Berlin")
+            uri("type=tcp&security=tls&sni=example.com", remark = "DE-$it Berlin", port = 21000 + it)
         }
-        val unknown = uri("type=tcp&security=tls&sni=example.com", remark = "Fast node 1")
+        val unknown = uri("type=tcp&security=tls&sni=example.com", remark = "Fast node 1", port = 22000)
 
         val withEnoughKnown = SubscriptionParser.fetchAndBuildConfig(
             (known + unknown).joinToString("\n")
@@ -239,5 +241,42 @@ class SubscriptionParserTest {
         val onlyUnknown = SubscriptionParser.fetchAndBuildConfig(unknown)
         assertEquals(1L, onlyUnknown.nodeCount.toLong())
         assertTrue(onlyUnknown.configJson.contains("EU-0"))
+    }
+
+    @Test
+    fun splitsSeveralSubscriptionLinks() {
+        val raw = "https://a.example/sub1\n\n  https://b.example/sub2  \n# комментарий\nvless://key"
+
+        assertEquals(
+            listOf("https://a.example/sub1", "https://b.example/sub2", "vless://key"),
+            SubscriptionParser.splitSourceUrls(raw)
+        )
+    }
+
+    @Test
+    fun deduplicatesSameServerFromDifferentSubscriptions() {
+        val first = uri("type=tcp&security=tls&sni=example.com", remark = "DE-1")
+        val second = uri("type=tcp&security=tls&sni=example.com", remark = "🇩🇪 Frankfurt mirror")
+        val otherPort = uri("type=tcp&security=tls&sni=example.com", remark = "🇩🇪 Frankfurt 8443", port = 8443)
+
+        val result = SubscriptionParser.fetchAndBuildConfig(
+            listOf(first, second, otherPort).joinToString("\n")
+        )
+
+        // Тот же uuid@host:port дважды — один узел; другой порт — отдельный узел.
+        assertEquals(2L, result.nodeCount.toLong())
+    }
+
+    @Test
+    fun keepsDuplicateWithWorkingTagWhenFirstCopyIsBlocked() {
+        // Один и тот же сервер: в одной подписке помечен Гонконгом (отбрасывается),
+        // в другой — Германией. Узел должен остаться.
+        val hk = uri("type=tcp&security=tls&sni=example.com", remark = "🇭🇰 Hong Kong")
+        val de = uri("type=tcp&security=tls&sni=example.com", remark = "🇩🇪 Frankfurt")
+
+        val result = SubscriptionParser.fetchAndBuildConfig(listOf(hk, de).joinToString("\n"))
+
+        assertEquals(1L, result.nodeCount.toLong())
+        assertTrue(result.configJson.contains("DE-0"))
     }
 }

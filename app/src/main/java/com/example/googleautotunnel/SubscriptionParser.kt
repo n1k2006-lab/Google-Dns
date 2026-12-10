@@ -19,8 +19,11 @@ object SubscriptionParser {
 
     private const val SCHEME = "vless://"
 
-    /** Максимум узлов в конфиге. */
-    private const val MAX_NODES = 50
+    /** Максимум узлов в конфиге (несколько подписок дают больше выбора). */
+    private const val MAX_NODES = 80
+
+    /** Хватит собирать узлы, когда их столько: остальное — лишний балласт. */
+    private const val MAX_COLLECTED = 60
 
     /** Узлов без распознанной страны берём не больше этого числа и только как резерв. */
     private const val MAX_UNKNOWN_NODES = 20
@@ -39,14 +42,12 @@ object SubscriptionParser {
         httpProxyPassword: String = "",
         adBlockDns: Boolean = false
     ): ParseResult {
-        val sources = if (primarySource.startsWith("http://") || primarySource.startsWith("https://")) {
-            listOf(primarySource) + fallbacks
-        } else {
-            listOf(primarySource)
-        }
+        val sources = resolveSources(primarySource, fallbacks)
 
         val collected = LinkedHashSet<Pair<String, String>>()
         val unknownLines = LinkedHashSet<String>()
+        // Один и тот же сервер часто приходит из нескольких подписок с разными тегами.
+        val seenServers = HashSet<String>()
         var lastError: Exception? = null
 
         for (src in sources) {
@@ -62,21 +63,36 @@ object SubscriptionParser {
                     .filter { it.startsWith("vless://") }
 
                 for (line in allLines) {
+                    val uri = parseVlessUri(line) ?: continue
                     // Домен в закрытом TLD отбрасываем сразу: Gemini оттуда не работает.
-                    val host = parseVlessUri(line)?.host ?: continue
-                    if (GeminiRegions.isUnsupportedHost(host)) continue
+                    if (GeminiRegions.isUnsupportedHost(uri.host)) continue
 
                     val code = GeminiRegions.detect(extractRemark(line))
+                    // Регион известен, но Gemini там недоступен — узел не нужен вовсе.
+                    if (code != null && GeminiRegions.isUnsupported(code)) continue
+
+                    // Дедупликация по полному «отпечатку» транспорта: один и тот же сервер,
+                    // пришедший из разных подписок с разными тегами, остаётся один раз,
+                    // а разные WS/gRPC-пути и SNI на том же порту считаются разными узлами.
+                    val serverKey = buildString {
+                        append(uri.uuid).append('|').append(uri.host).append(':').append(uri.port)
+                        append('|').append(uri.type)
+                        append('|').append(uri.sni)
+                        append('|').append(uri.path)
+                        append('|').append(uri.serviceName)
+                        append('|').append(uri.security)
+                        append('|').append(uri.flow)
+                    }
+                    if (!seenServers.add(serverKey)) continue
+
                     if (code == null) {
                         if (unknownLines.size < MAX_UNKNOWN_NODES) unknownLines.add(line)
-                        continue
+                    } else {
+                        collected.add(code to line)
                     }
-                    // Регион известен, но Gemini там недоступен — узел не нужен вовсе.
-                    if (GeminiRegions.isUnsupported(code)) continue
-                    collected.add(code to line)
                 }
 
-                if (collected.size >= 30) break
+                if (collected.size >= MAX_COLLECTED) break
             } catch (e: Exception) {
                 lastError = e
             }
@@ -205,6 +221,37 @@ object SubscriptionParser {
 
         return ParseResult(root.toString(), nodeTags.length())
     }
+
+    /**
+     * Поле «Подписка» может содержать несколько ссылок — по одной в строке.
+     * Пустые строки и строки-комментарии (#) отбрасываются.
+     */
+    fun splitSourceUrls(raw: String): List<String> {
+        return raw.lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+    }
+
+    /**
+     * Источники для загрузки:
+     *  - несколько http(s)-ссылок (по строке) — это несколько подписок, узлы сливаются;
+     *  - одна http(s)-ссылка — она плюс резервные адреса;
+     *  - иначе (сырой текст с vless://) — один источник без резервов.
+     */
+    private fun resolveSources(primarySource: String, fallbacks: List<String>): List<String> {
+        val lines = splitSourceUrls(primarySource)
+        if (lines.size > 1 && lines.all { isHttpUrl(it) }) {
+            return lines + fallbacks
+        }
+        return if (isHttpUrl(primarySource.trim())) {
+            listOf(primarySource.trim()) + fallbacks
+        } else {
+            listOf(primarySource)
+        }
+    }
+
+    private fun isHttpUrl(value: String): Boolean =
+        value.startsWith("http://") || value.startsWith("https://")
 
     /** Хвост после '#': декодированный комментарий узла. */
     private fun extractRemark(uriStr: String): String {
