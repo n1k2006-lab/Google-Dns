@@ -90,9 +90,6 @@ for view_id in (
     "backupButton",
     "logsButton",
     "pinNodeCheckBox",
-    "geminiOnlyCheckBox",
-    "geminiStrictCheckBox",
-    "geminiPageCheckCheckBox",
     "geminiCheckButton",
     "trustNodeButton",
 ):
@@ -109,19 +106,41 @@ assert "getSubscriptionUrls" in open(
 assert "ACTION_PIN_NODE" in service, "Нет закрепления сервера (ACTION_PIN_NODE)"
 assert "fun switchToNextServer(manual: Boolean)" in service, "Ручное переключение не отделено от авто"
 
-# Фильтр «только серверы, где работает Gemini»: проверка реального региона выхода.
+# Проверка Gemini: галочек региона больше нет — вердикт даёт сама страница gemini.google.com.
 assert "ACTION_VERIFY_GEMINI" in service, "В TunnelVpnService нет ACTION_VERIFY_GEMINI"
-assert "TunnelVpnService.ACTION_VERIFY_GEMINI" in code, "MainActivity не запускает проверку регионов"
-assert 'const val KEY_GEMINI_ONLY' in service, "В TunnelVpnService нет KEY_GEMINI_ONLY"
-assert "TunnelVpnService.KEY_GEMINI_ONLY" in code, "MainActivity не использует KEY_GEMINI_ONLY"
-assert 'const val KEY_GEMINI_STRICT' in service, "Нет мягкого/строгого режима (KEY_GEMINI_STRICT)"
-assert "TunnelVpnService.KEY_GEMINI_STRICT" in code, "MainActivity не использует KEY_GEMINI_STRICT"
-assert 'const val KEY_GEMINI_PAGE_CHECK' in service, "Нет проверки через gemini.google.com"
+assert "TunnelVpnService.ACTION_VERIFY_GEMINI" in code, "MainActivity не запускает проверку Gemini"
+assert 'const val EXTRA_SWEEP_ALL' in service, "Нет полного прохода по серверам (EXTRA_SWEEP_ALL)"
+assert "TunnelVpnService.EXTRA_SWEEP_ALL" in code, "MainActivity не просит полный проход"
+assert "private fun runGeminiScan(sweepAll: Boolean" in service, \
+    "Скан должен уметь проверять все серверы, а не только до первого рабочего"
+assert "notifySweepProgress" in service, "Нет прогресса проверки всех серверов в шторке"
+assert "ПРОВЕРИТЬ GEMINI" in main_layout, "Кнопка должна называться «ПРОВЕРИТЬ GEMINI»"
+assert "ПРОВЕРИТЬ РЕГИОН" not in main_layout, "Кнопки «ПРОВЕРИТЬ РЕГИОН» больше нет"
+for removed_id in ("geminiOnlyCheckBox", "geminiStrictCheckBox", "geminiPageCheckCheckBox"):
+    assert f"@+id/{removed_id}" not in main_layout, f"Галочки региона убраны: {removed_id}"
+    assert removed_id not in code, f"MainActivity всё ещё использует {removed_id}"
+# Поведение жёстко включено: галочки больше не могут отключить проверки.
+assert "private fun isGeminiOnlyEnabled(): Boolean = true" in service, \
+    "Проверка Gemini должна быть включена всегда"
+assert "private fun isStrictMode(): Boolean = true" in service, \
+    "Авто-переключение сервера должно быть включено всегда"
+assert "private fun isGeminiPageCheckEnabled(): Boolean = true" in service, \
+    "Страница gemini.google.com проверяется всегда"
+for forbidden in ("getBoolean(KEY_GEMINI_ONLY", "getBoolean(KEY_GEMINI_STRICT", "getBoolean(KEY_GEMINI_PAGE_CHECK"):
+    assert forbidden not in service, f"{forbidden}: проверки Gemini больше не выключаются настройкой"
+# Константы остаются: их читают JSON-бэкапы старых версий.
+for const in ("KEY_GEMINI_ONLY", "KEY_GEMINI_STRICT", "KEY_GEMINI_PAGE_CHECK"):
+    assert f"const val {const}" in service, f"В TunnelVpnService нет {const}"
 assert 'const val ACTION_TRUST_NODE' in service, "Нет действия «Gemini здесь работает»"
 assert "TunnelVpnService.ACTION_TRUST_NODE" in code, "MainActivity не отправляет ACTION_TRUST_NODE"
-assert "private fun probeNodeState(" in service, "Нет комбинированной проверки узла (гео + страница)"
+assert "private fun probeNodeState(" in service, "Нет комбинированной проверки узла (страница + гео)"
 assert "private fun fetchGeminiVerdict(" in service, "Нет запроса к gemini.google.com"
 assert "GeminiProbe.verdict(" in service, "Не используется правило разбора ответа Gemini"
+assert "GeminiProbe.decide(" in service, "Вердикт должен браться из страницы Gemini, гео-IP — резерв"
+assert "startGeminiHealthWatch" in service, "Нет фоновой перепроверки страницы Gemini (health-watch)"
+assert "⛔ не отвечает" in code, "В списке серверов нет метки для узла без пинга"
+assert "triggerAutoPing" in code, "Пинг должен считаться сразу при открытии списка серверов"
+assert "NodeStatusView.badge(" in code, "В списке серверов нет меток статуса"
 assert os.path.exists("app/src/main/java/com/example/googleautotunnel/GeminiProbe.kt"), \
     "Нет GeminiProbe.kt (правило 200/302 + маркеры заглушки)"
 assert os.path.exists("app/src/test/java/com/example/googleautotunnel/GeminiProbeTest.kt"), \
@@ -168,6 +187,8 @@ cache_code = open(
 ).read()
 assert "retainTrustedOnly" in cache_code, \
     "Нет retainTrustedOnly: доверенные узлы сотрутся при обновлении подписки"
+assert "PAGE_VERIFIED_TTL_MS" in cache_code, \
+    "Вердикт страницы Gemini должен жить 30 дней, иначе каждый запуск — новый скан"
 assert "pruneCountryCacheKeepTrusted" in service, \
     "Обновление подписки должно сохранять доверенные узлы"
 assert "clearCountryCache" not in service, "Полная очистка кэша стран больше не используется"

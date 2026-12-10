@@ -92,4 +92,19 @@ object GeminiProbe {
 
         return Verdict.UNKNOWN
     }
+
+    /**
+     * Итоговый вердикт узла: решает ответ самой страницы Gemini, гео-база — только резерв.
+     *
+     * Гео-IP ошибается в обе стороны (пишет «RU» у рабочего узла и «DE» у заблокированного),
+     * поэтому статус из справочника стран берём лишь когда страница не дала внятного ответа
+     * (403/429/5xx, JS-челлендж, пустой Location).
+     *
+     * Класс не зависит от Android API — покрыт JVM-тестами.
+     */
+    fun decide(page: Verdict, geo: GeminiRegions.Status): GeminiRegions.Status = when (page) {
+        Verdict.OK -> GeminiRegions.Status.OK
+        Verdict.BLOCKED -> GeminiRegions.Status.UNSUPPORTED
+        Verdict.UNKNOWN -> geo
+    }
 }

@@ -9,3 +9,7 @@
 .cxx
 app/build/
 *.apk
+# libbox.aar (~50 МБ) собирается локально и в CI — в git его не кладём
+/app/libs/*.aar
+# Побочный файл gomobile bind (libbox-sources.jar)
+/app/libs/*-sources.jar

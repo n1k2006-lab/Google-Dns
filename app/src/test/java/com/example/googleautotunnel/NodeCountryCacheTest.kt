@@ -157,4 +157,28 @@ class NodeCountryCacheTest {
 
         assertEquals(listOf("RU-9"), entries.keys.toList())
     }
+
+    /**
+     * «Страница Gemini открылась» — ответ самого Google, его не надо перепроверять
+     * при каждом запуске VPN: иначе скан шёл по 30 секунд каждый раз.
+     */
+    @Test
+    fun pageVerifiedEntryLivesThirtyDays() {
+        val entries = mutableMapOf<String, NodeCountryCache.Entry>()
+        NodeCountryCache.put(entries, "RU-1", "RU", now, pageOk = true)
+
+        val in20Days = now + 20L * 24L * 60L * 60L * 1000L
+        assertTrue(NodeCountryCache.isFresh(entries["RU-1"], in20Days))
+        assertEquals(GeminiRegions.Status.OK, NodeCountryCache.status(entries["RU-1"], in20Days))
+        // И запись переживает сериализацию — метка в списке серверов останется.
+        val parsed = NodeCountryCache.parse(NodeCountryCache.serialize(entries, in20Days))
+        assertEquals(GeminiRegions.Status.OK, NodeCountryCache.status(parsed["RU-1"], in20Days))
+
+        // А заглушка «регион недоступен» так долго не живёт: её перепроверяем по обычному TTL.
+        val blocked = mutableMapOf<String, NodeCountryCache.Entry>()
+        NodeCountryCache.put(blocked, "DE-1", "DE", now, pageBlocked = true)
+        assertFalse(
+            NodeCountryCache.isFresh(blocked["DE-1"], now + NodeCountryCache.TTL_MS + 1)
+        )
+    }
 }

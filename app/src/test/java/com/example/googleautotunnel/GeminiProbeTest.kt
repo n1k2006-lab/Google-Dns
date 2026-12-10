@@ -92,4 +92,35 @@ class GeminiProbeTest {
             GeminiProbe.verdict(302, "https://example.com/", "")
         )
     }
+
+    /**
+     * Галочек региона в интерфейсе больше нет, поэтому итоговый статус считает эта функция:
+     * решает ответ страницы Gemini, гео-база только подстраховывает.
+     */
+    @Test
+    fun pageVerdictWinsOverGeoDatabase() {
+        // Гео-база сказала «регион закрыт» (частая ошибка), а страница открылась.
+        assertEquals(
+            GeminiRegions.Status.OK,
+            GeminiProbe.decide(GeminiProbe.Verdict.OK, GeminiRegions.Status.UNSUPPORTED)
+        )
+        // Гео-база сказала «Германия», а Google показал заглушку — верим Google.
+        assertEquals(
+            GeminiRegions.Status.UNSUPPORTED,
+            GeminiProbe.decide(GeminiProbe.Verdict.BLOCKED, GeminiRegions.Status.OK)
+        )
+        // Страница не дала ответа (403 / JS-челлендж) — решает гео-база.
+        assertEquals(
+            GeminiRegions.Status.OK,
+            GeminiProbe.decide(GeminiProbe.Verdict.UNKNOWN, GeminiRegions.Status.OK)
+        )
+        assertEquals(
+            GeminiRegions.Status.UNSUPPORTED,
+            GeminiProbe.decide(GeminiProbe.Verdict.UNKNOWN, GeminiRegions.Status.UNSUPPORTED)
+        )
+        assertEquals(
+            GeminiRegions.Status.UNKNOWN,
+            GeminiProbe.decide(GeminiProbe.Verdict.UNKNOWN, GeminiRegions.Status.UNKNOWN)
+        )
+    }
 }

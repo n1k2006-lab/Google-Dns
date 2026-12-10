@@ -52,12 +52,8 @@ class MainActivity : AppCompatActivity() {
         binding.adBlockCheckBox.isChecked = tunnelPrefs().getBoolean("adblock_dns", false)
         binding.pinNodeCheckBox.isChecked =
             tunnelPrefs().getBoolean(TunnelVpnService.KEY_PIN_NODE, false)
-        binding.geminiOnlyCheckBox.isChecked =
-            tunnelPrefs().getBoolean(TunnelVpnService.KEY_GEMINI_ONLY, true)
-        binding.geminiStrictCheckBox.isChecked =
-            tunnelPrefs().getBoolean(TunnelVpnService.KEY_GEMINI_STRICT, false)
-        binding.geminiPageCheckCheckBox.isChecked =
-            tunnelPrefs().getBoolean(TunnelVpnService.KEY_GEMINI_PAGE_CHECK, true)
+        // Галочек проверки региона больше нет: страница Gemini проверяется всегда,
+        // вердикт и метки серверов приложение держит само (см. TunnelVpnService).
 
         setupModeSelector()
         setupStopModeSelector()
@@ -145,39 +141,7 @@ class MainActivity : AppCompatActivity() {
         binding.pickAppsButton.setOnClickListener { showAppPickerDialog() }
         binding.refreshNodesButton.setOnClickListener { refreshNodeBase() }
 
-        binding.geminiOnlyCheckBox.setOnCheckedChangeListener { _, checked ->
-            tunnelPrefs().edit().putBoolean(TunnelVpnService.KEY_GEMINI_ONLY, checked).apply()
-            Toast.makeText(
-                this,
-                if (checked) "Выбираем только серверы, где работает Gemini"
-                else "Проверка региона Gemini выключена",
-                Toast.LENGTH_SHORT
-            ).show()
-            if (checked) requestGeminiCheck()
-        }
-
         binding.geminiCheckButton.setOnClickListener { requestGeminiCheck() }
-
-        binding.geminiStrictCheckBox.setOnCheckedChangeListener { _, checked ->
-            tunnelPrefs().edit().putBoolean(TunnelVpnService.KEY_GEMINI_STRICT, checked).apply()
-            Toast.makeText(
-                this,
-                if (checked) "Строгий режим: нерабочий регион — сервер переключим сами"
-                else "Мягкий режим: сервер не переключаем, только предупреждаем",
-                Toast.LENGTH_LONG
-            ).show()
-            if (checked) requestGeminiCheck()
-        }
-
-        binding.geminiPageCheckCheckBox.setOnCheckedChangeListener { _, checked ->
-            tunnelPrefs().edit().putBoolean(TunnelVpnService.KEY_GEMINI_PAGE_CHECK, checked).apply()
-            Toast.makeText(
-                this,
-                if (checked) "Проверка через gemini.google.com включена"
-                else "Проверка через gemini.google.com выключена (только регион IP)",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
 
         binding.trustNodeButton.setOnClickListener { trustCurrentNode() }
 
@@ -242,7 +206,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** Просит сервис проверить, с каких узлов открывается Gemini, и выбрать рабочий. */
+    /**
+     * «ПРОВЕРИТЬ GEMINI»: полный проход по серверам через gemini.google.com.
+     * Для каждого живого узла открывается настоящая страница Gemini, результат
+     * (✅ работает / 🚫 нет / ❔ не ответил) остаётся в кэше и виден в списке серверов.
+     */
     private fun requestGeminiCheck() {
         if (!TunnelVpnService.isRunning) {
             Toast.makeText(
@@ -254,10 +222,11 @@ class MainActivity : AppCompatActivity() {
         }
         startService(Intent(this, TunnelVpnService::class.java).apply {
             action = TunnelVpnService.ACTION_VERIFY_GEMINI
+            putExtra(TunnelVpnService.EXTRA_SWEEP_ALL, true)
         })
         Toast.makeText(
             this,
-            "Проверяю регионы: мёртвые узлы отсеиваются, обычно 10–30 секунд",
+            "Проверяю Gemini на всех серверах: метки ✅/🚫 и пинг появятся в «Выбрать сервер»",
             Toast.LENGTH_LONG
         ).show()
     }
@@ -361,8 +330,6 @@ class MainActivity : AppCompatActivity() {
         )
 
         val legend = TextView(this).apply {
-            text = "✅ Gemini / по гео-IP / по тегу · 🚫 Gemini нет / по гео-IP / по тегу\n" +
-                "❔ не проверен · тап — переключиться, ✅ справа — доверять серверу (30 дней)"
             textSize = 12f
             setPadding(8, 8, 8, 8)
         }
@@ -370,9 +337,13 @@ class MainActivity : AppCompatActivity() {
 
         // (name, baseLabel, delayMs) — метку статуса рисуем при каждом обновлении.
         val servers = mutableListOf<Triple<String, String, Int>>()
+        // Узлы, не ответившие на пинг: показываем «⛔ не отвечает», а не пустое место.
+        val deadNodes = mutableSetOf<String>()
         var currentName = ""
         var loaded = false
         var pinging = false
+        var autoPingStarted = false
+        var triggerAutoPing: () -> Unit = {}
         var dialogRef: AlertDialog? = null
         var cacheSnapshot: Map<String, NodeCountryCache.Entry> = emptyMap()
 
@@ -420,9 +391,25 @@ class MainActivity : AppCompatActivity() {
         fun renderList(query: String) {
             listLayout.removeAllViews()
             val q = query.trim().lowercase()
+            var okCount = 0
+            var blockedCount = 0
+            var unknownCount = 0
+            var delaySum = 0
+            var delayCount = 0
             for ((name, baseLabel, delay) in servers) {
                 val state = stateOf(name)
-                val badge = NodeStatusView.badge(state)
+                when (state.status) {
+                    GeminiRegions.Status.OK -> okCount++
+                    GeminiRegions.Status.UNSUPPORTED -> blockedCount++
+                    GeminiRegions.Status.UNKNOWN -> unknownCount++
+                }
+                if (delay > 0) {
+                    delaySum += delay
+                    delayCount++
+                }
+                val dead = name in deadNodes
+                // Мёртвому узлу метка Gemini не нужна: он всё равно не подключится.
+                val badge = if (dead) "⛔ не отвечает" else NodeStatusView.badge(state)
                 val fullLabel = "$baseLabel · $badge"
                 if (q.isNotEmpty() &&
                     !fullLabel.lowercase().contains(q) &&
@@ -466,6 +453,11 @@ class MainActivity : AppCompatActivity() {
                 row.addView(trust)
                 listLayout.addView(row)
             }
+            // Сводка: сколько серверов реально работает с Gemini и какой средний пинг.
+            val avg = if (delayCount > 0) " · средний пинг ${delaySum / delayCount} мс" else ""
+            legend.text = "Проверено страницей gemini.google.com: ✅ $okCount · " +
+                "🚫 $blockedCount · ❔ $unknownCount$avg · ⛔ ${deadNodes.size} из ${servers.size}\n" +
+                "Тап — переключиться · ✅ справа — доверять серверу · «Пинги» — замерить заново"
         }
 
         fun loadServers() {
@@ -524,6 +516,9 @@ class MainActivity : AppCompatActivity() {
                     renderList(searchBox.text?.toString() ?: "")
                     if (result.isEmpty()) {
                         Toast.makeText(this@MainActivity, "Список серверов пуст", Toast.LENGTH_SHORT).show()
+                    } else {
+                        // Пинг показываем сразу, без нажатия «Пинги»: по нему видно, живой ли сервер.
+                        triggerAutoPing()
                     }
                 }
             }.start()
@@ -562,6 +557,10 @@ class MainActivity : AppCompatActivity() {
                     }
                     servers.clear()
                     servers.addAll(updated)
+                    // Запоминаем мёртвые узлы: в списке у них будет значок «⛔ не отвечает».
+                    for ((name, fresh) in delays) {
+                        if (fresh <= 0) deadNodes.add(name) else deadNodes.remove(name)
+                    }
                     resortServers()
                     renderList(searchBox.text?.toString() ?: "")
                     dialogRef?.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = true
@@ -573,6 +572,14 @@ class MainActivity : AppCompatActivity() {
                     ).show()
                 }
             }.start()
+        }
+
+        // Пинг автоматически после загрузки списка (один раз за открытие окна).
+        triggerAutoPing = {
+            if (!autoPingStarted) {
+                autoPingStarted = true
+                pingAllServers()
+            }
         }
 
         searchBox.addTextChangedListener(object : TextWatcher {
@@ -739,9 +746,6 @@ class MainActivity : AppCompatActivity() {
             put("favorite_node", prefs.getString(TunnelVpnService.KEY_FAVORITE_NODE, "") ?: "")
             put("adblock_dns", prefs.getBoolean("adblock_dns", false))
             put("pin_node", prefs.getBoolean(TunnelVpnService.KEY_PIN_NODE, false))
-            put("gemini_only", prefs.getBoolean(TunnelVpnService.KEY_GEMINI_ONLY, true))
-            put("gemini_strict", prefs.getBoolean(TunnelVpnService.KEY_GEMINI_STRICT, false))
-            put("gemini_page_check", prefs.getBoolean(TunnelVpnService.KEY_GEMINI_PAGE_CHECK, true))
             put("stop_mode", prefs.getString("stop_mode", "screen_off") ?: "screen_off")
         }
 
@@ -781,9 +785,6 @@ class MainActivity : AppCompatActivity() {
                     }
                     val adBlock = obj.optBoolean("adblock_dns", false)
                     val pinNode = obj.optBoolean("pin_node", false)
-                    val geminiOnly = obj.optBoolean("gemini_only", true)
-                    val geminiStrict = obj.optBoolean("gemini_strict", false)
-                    val geminiPageCheck = obj.optBoolean("gemini_page_check", true)
                     prefs.edit()
                         .putString(
                             TunnelVpnService.KEY_FAVORITE_NODE,
@@ -791,16 +792,10 @@ class MainActivity : AppCompatActivity() {
                         )
                         .putBoolean("adblock_dns", adBlock)
                         .putBoolean(TunnelVpnService.KEY_PIN_NODE, pinNode)
-                        .putBoolean(TunnelVpnService.KEY_GEMINI_ONLY, geminiOnly)
-                        .putBoolean(TunnelVpnService.KEY_GEMINI_STRICT, geminiStrict)
-                        .putBoolean(TunnelVpnService.KEY_GEMINI_PAGE_CHECK, geminiPageCheck)
                         .putString("stop_mode", obj.optString("stop_mode", "screen_off"))
                         .apply()
                     binding.adBlockCheckBox.isChecked = adBlock
                     binding.pinNodeCheckBox.isChecked = pinNode
-                    binding.geminiOnlyCheckBox.isChecked = geminiOnly
-                    binding.geminiStrictCheckBox.isChecked = geminiStrict
-                    binding.geminiPageCheckCheckBox.isChecked = geminiPageCheck
                     when (obj.optString("stop_mode", TunnelVpnService.MODE_SCREEN_OFF)) {
                         TunnelVpnService.MODE_IDLE -> binding.rbStopIdle.isChecked = true
                         TunnelVpnService.MODE_MANUAL -> binding.rbStopManual.isChecked = true
@@ -897,14 +892,13 @@ class MainActivity : AppCompatActivity() {
             ) ?: TunnelVpnService.MODE_SCREEN_OFF
         )
         append('\n')
-        append("Gemini: проверка ").append(
-            if (tunnelPrefs().getBoolean(TunnelVpnService.KEY_GEMINI_ONLY, true)) "ON" else "OFF"
-        )
-        append(", строгий режим ").append(
-            if (tunnelPrefs().getBoolean(TunnelVpnService.KEY_GEMINI_STRICT, false)) "ON" else "OFF"
-        )
-        append(", страница ").append(
-            if (tunnelPrefs().getBoolean(TunnelVpnService.KEY_GEMINI_PAGE_CHECK, true)) "ON" else "OFF"
+        append("Gemini: проверка страницей gemini.google.com — всегда включена")
+        append('\n')
+        append(
+            "Серверов в кэше проверок: " +
+                NodeCountryCache.parse(
+                    tunnelPrefs().getString(TunnelVpnService.KEY_NODE_COUNTRY_CACHE, null)
+                ).size
         )
         append("\n\n")
     }

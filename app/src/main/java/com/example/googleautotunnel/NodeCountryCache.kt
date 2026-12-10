@@ -19,6 +19,14 @@ object NodeCountryCache {
     /** Через сколько часов обычную проверку нужно повторять. */
     const val TTL_MS = 12L * 60L * 60L * 1000L
 
+    /**
+     * Сколько живёт запись «страница Gemini открылась через этот узел».
+     * Дольше гео-IP-проверки: это ответ самого Google, и перепроверять его каждый
+     * запуск VPN бессмысленно — именно из-за этого скан шёл по 30 секунд.
+     * Деградацию узла ловит фоновая перепроверка страницы (health-watch).
+     */
+    const val PAGE_VERIFIED_TTL_MS = 30L * 24L * 60L * 60L * 1000L
+
     /** Сколько живёт ручное «доверие» узлу (кнопка «Gemini здесь работает»). */
     const val TRUSTED_TTL_MS = 30L * 24L * 60L * 60L * 1000L
 
@@ -145,9 +153,14 @@ object NodeCountryCache {
     fun isTrusted(entry: Entry?, now: Long): Boolean =
         entry != null && entry.trusted && isTrustedFresh(entry, now)
 
+    /**
+     * Свежая ли запись. Вердикт страницы («Gemini открылся») живёт [PAGE_VERIFIED_TTL_MS],
+     * обычная гео-проверка страны — [TTL_MS]: она врёт чаще и быстрее устаревает.
+     */
     fun isFresh(entry: Entry?, now: Long): Boolean {
         if (entry == null || entry.checkedAt <= 0L) return false
-        return now - entry.checkedAt <= TTL_MS
+        val ttl = if (entry.pageOk && !entry.pageBlocked) PAGE_VERIFIED_TTL_MS else TTL_MS
+        return now - entry.checkedAt <= ttl
     }
 
     fun isTrustedFresh(entry: Entry?, now: Long): Boolean {
