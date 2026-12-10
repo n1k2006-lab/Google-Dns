@@ -70,10 +70,15 @@ object Prefs {
     fun setProxyUri(context: Context, uri: String) {
         // Храним нормализованный список: по одной ссылке в строке, без пустых строк.
         val normalized = SubscriptionParser.splitSourceUrls(uri).joinToString("\n")
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .edit()
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val previous = prefs.getString(KEY_PROXY_URI, null).orEmpty()
+        // Перечитываем подписки только когда они реально изменились: иначе обычное
+        // «Сохранить настройки» (и выбор приложений галочками) сбрасывало кэш конфига,
+        // а вместе с ним — результаты проверок регионов.
+        val changed = !SubscriptionParser.sameSourceList(previous, normalized)
+        prefs.edit()
             .putString(KEY_PROXY_URI, normalized)
-            .putBoolean(KEY_FORCE_REFRESH, true)
+            .putBoolean(KEY_FORCE_REFRESH, changed)
             .apply()
     }
 

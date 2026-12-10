@@ -94,4 +94,67 @@ class NodeCountryCacheTest {
         // Запись сохранилась (может прийти из проверки страницы), но страна не распознана.
         assertEquals(GeminiRegions.Status.UNKNOWN, NodeCountryCache.status(entries["DE-0"], now))
     }
+
+    @Test
+    fun putKeepsTrustedAndDropsItOnlyAfterExpiry() {
+        val entries = mutableMapOf<String, NodeCountryCache.Entry>()
+        NodeCountryCache.markTrusted(entries, "DE-0", "DE", now)
+
+        // Обычная гео-проба после «доверия» не должна его снимать.
+        NodeCountryCache.put(entries, "DE-0", "DE", now + 1_000)
+        assertTrue(NodeCountryCache.isTrusted(entries["DE-0"], now + 1_000))
+        assertEquals(GeminiRegions.Status.OK, NodeCountryCache.status(entries["DE-0"], now + 1_000))
+
+        // А после истечения 30 дней доверие больше не удерживается.
+        val expired = mutableMapOf<String, NodeCountryCache.Entry>()
+        NodeCountryCache.markTrusted(expired, "DE-0", "DE", now)
+        val late = now + NodeCountryCache.TRUSTED_TTL_MS + 1
+        NodeCountryCache.put(expired, "DE-0", "RU", late)
+        assertFalse(expired["DE-0"]?.trusted == true)
+    }
+
+    @Test
+    fun explicitPageVerdictReplacesPreviousOne() {
+        val entries = mutableMapOf<String, NodeCountryCache.Entry>()
+        NodeCountryCache.put(entries, "DE-0", "DE", now, pageOk = true)
+        NodeCountryCache.put(entries, "DE-0", "DE", now, pageBlocked = true)
+        assertTrue(entries["DE-0"]?.pageBlocked == true)
+        assertFalse(entries["DE-0"]?.pageOk == true)
+
+        NodeCountryCache.put(entries, "DE-0", "DE", now, pageOk = true)
+        assertTrue(entries["DE-0"]?.pageOk == true)
+        assertFalse(entries["DE-0"]?.pageBlocked == true)
+    }
+
+    @Test
+    fun geoProbeAloneDoesNotCreatePageBlock() {
+        val entries = mutableMapOf<String, NodeCountryCache.Entry>()
+        // Гео-IP сказал «RU», страницу не проверяли: признака заглушки быть не должно.
+        NodeCountryCache.put(entries, "RU-0", "RU", now)
+        assertFalse(entries["RU-0"]?.pageBlocked == true)
+        assertEquals(GeminiRegions.Status.UNSUPPORTED, NodeCountryCache.status(entries["RU-0"], now))
+    }
+
+    @Test
+    fun trustedEntrySurvivesSerializeBeyondPlainTtl() {
+        val entries = mutableMapOf<String, NodeCountryCache.Entry>()
+        NodeCountryCache.markTrusted(entries, "RU-9", "RU", now)
+        val in20Days = now + 20L * 24L * 60L * 60L * 1000L
+
+        val parsed = NodeCountryCache.parse(NodeCountryCache.serialize(entries, in20Days))
+
+        assertTrue(NodeCountryCache.isTrusted(parsed["RU-9"], in20Days))
+        assertEquals(GeminiRegions.Status.OK, NodeCountryCache.status(parsed["RU-9"], in20Days))
+    }
+
+    @Test
+    fun retainTrustedOnlyDropsPlainEntries() {
+        val entries = mutableMapOf<String, NodeCountryCache.Entry>()
+        NodeCountryCache.put(entries, "DE-0", "DE", now)
+        NodeCountryCache.markTrusted(entries, "RU-9", "RU", now)
+
+        NodeCountryCache.retainTrustedOnly(entries, now)
+
+        assertEquals(listOf("RU-9"), entries.keys.toList())
+    }
 }

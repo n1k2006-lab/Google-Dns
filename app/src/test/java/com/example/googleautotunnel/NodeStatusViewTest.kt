@@ -55,4 +55,30 @@ class NodeStatusViewTest {
         assertEquals(true, state.verified)
         assertEquals("🚫 Gemini нет", NodeStatusView.badge(state))
     }
+
+    @Test
+    fun geoVerdictIsNotShownAsPageVerified() {
+        // Гео-IP сказал «RU», но страницу не открывали — это не «подтверждённый» 🚫.
+        val blocked = NodeStatusView.of("DE-0", NodeCountryCache.Entry("RU", now), now)
+        assertEquals(GeminiRegions.Status.UNSUPPORTED, blocked.status)
+        assertEquals(true, blocked.verified)
+        assertEquals(false, blocked.byPage)
+        assertEquals("🚫 по гео-IP", NodeStatusView.badge(blocked))
+
+        val ok = NodeStatusView.of("RU-0", NodeCountryCache.Entry("DE", now), now)
+        assertEquals(GeminiRegions.Status.OK, ok.status)
+        assertEquals("✅ по гео-IP", NodeStatusView.badge(ok))
+    }
+
+    @Test
+    fun trustedNodeCountsAsPageVerified() {
+        val entries = mutableMapOf<String, NodeCountryCache.Entry>()
+        NodeCountryCache.markTrusted(entries, "RU-9", "RU", now)
+
+        val state = NodeStatusView.of("RU-9", entries["RU-9"], now)
+
+        assertEquals(GeminiRegions.Status.OK, state.status)
+        assertEquals(true, state.byPage)
+        assertEquals("✅ Gemini", NodeStatusView.badge(state))
+    }
 }

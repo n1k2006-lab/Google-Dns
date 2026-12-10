@@ -14,13 +14,17 @@ object NodeStatusView {
     data class State(
         val status: GeminiRegions.Status,
         val verified: Boolean,
-        val country: String?
+        val country: String?,
+        /** Вердикт получен от самой страницы Gemini или от кнопки «доверять», а не от гео-IP. */
+        val byPage: Boolean = false
     )
 
     fun of(tag: String, entry: NodeCountryCache.Entry?, now: Long): State {
         val cached = NodeCountryCache.status(entry, now)
         if (cached != GeminiRegions.Status.UNKNOWN) {
-            return State(cached, verified = true, country = entry?.country)
+            val byPage = entry?.pageOk == true || entry?.pageBlocked == true ||
+                NodeCountryCache.isTrusted(entry, now)
+            return State(cached, verified = true, country = entry?.country, byPage = byPage)
         }
         val code = GeminiRegions.codeOfTag(tag)
         // "EU-0" — узел без распознанной страны, тег ничего не обещает.
@@ -31,9 +35,11 @@ object NodeStatusView {
     }
 
     fun badge(state: State): String = when {
-        state.status == GeminiRegions.Status.OK && state.verified -> "✅ Gemini"
+        state.status == GeminiRegions.Status.OK && state.byPage -> "✅ Gemini"
+        state.status == GeminiRegions.Status.OK && state.verified -> "✅ по гео-IP"
         state.status == GeminiRegions.Status.OK -> "✅ по тегу"
-        state.status == GeminiRegions.Status.UNSUPPORTED && state.verified -> "🚫 Gemini нет"
+        state.status == GeminiRegions.Status.UNSUPPORTED && state.byPage -> "🚫 Gemini нет"
+        state.status == GeminiRegions.Status.UNSUPPORTED && state.verified -> "🚫 по гео-IP"
         state.status == GeminiRegions.Status.UNSUPPORTED -> "🚫 по тегу"
         else -> "❔ не проверен"
     }

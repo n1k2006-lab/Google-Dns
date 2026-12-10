@@ -233,6 +233,13 @@ object SubscriptionParser {
     }
 
     /**
+     * Подписки совпадают? Сравнение идёт по нормализованным спискам, поэтому лишние
+     * пробелы/пустые строки/комментарии не считаются изменением.
+     * Нужно, чтобы «Сохранить настройки» не сбрасывало кэш и проверки регионов зря.
+     */
+    fun sameSourceList(a: String, b: String): Boolean = splitSourceUrls(a) == splitSourceUrls(b)
+
+    /**
      * Источники для загрузки:
      *  - несколько http(s)-ссылок (по строке) — это несколько подписок, узлы сливаются;
      *  - одна http(s)-ссылка — она плюс резервные адреса;
@@ -285,7 +292,7 @@ object SubscriptionParser {
             else -> cleaned
         }
         return try {
-            String(Base64.getMimeDecoder().decode(padded))
+            String(Base64.getMimeDecoder().decode(padded), Charsets.UTF_8)
         } catch (e: Exception) {
             text
         }

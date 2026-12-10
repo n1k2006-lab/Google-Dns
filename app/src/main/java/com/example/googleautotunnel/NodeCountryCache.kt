@@ -67,7 +67,9 @@ object NodeCountryCache {
     fun serialize(entries: Map<String, Entry>, now: Long): String {
         val root = JSONObject()
         for ((node, entry) in entries) {
-            if (!isFresh(entry, now)) continue
+            // Доверенные узлы живут по TRUSTED_TTL_MS: иначе запись пропадала бы из
+            // хранилища уже через TTL_MS, хотя пользователю обещали 30 дней.
+            if (!isFresh(entry, now) && !isTrusted(entry, now)) continue
             val obj = JSONObject().put("t", entry.checkedAt)
             entry.country?.let { obj.put("cc", it.uppercase()) }
             if (entry.pageOk) obj.put("page_ok", true)
@@ -78,6 +80,14 @@ object NodeCountryCache {
         return root.toString()
     }
 
+    /**
+     * Записывает результат проверки узла.
+     *
+     * Доверие пользователя и прошлый вердикт страницы **сохраняются**: иначе обычный
+     * гео-запрос молча снимал бы «✅ Gemini здесь работает» и подменял подтверждённый
+     * результат страницы данными гео-базы. Явный новый вердикт страницы
+     * ([pageOk] или [pageBlocked]) перекрывает противоположный старый флаг.
+     */
     fun put(
         entries: MutableMap<String, Entry>,
         node: String,
@@ -86,12 +96,14 @@ object NodeCountryCache {
         pageOk: Boolean = false,
         pageBlocked: Boolean = false
     ) {
+        val previous = entries[node]
         val code = country?.trim()?.uppercase()?.takeIf { it.length == 2 }
         entries[node] = Entry(
             country = code,
             checkedAt = now,
-            pageOk = pageOk,
-            pageBlocked = pageBlocked
+            pageOk = if (pageBlocked) false else pageOk || previous?.pageOk == true,
+            pageBlocked = if (pageOk) false else pageBlocked || previous?.pageBlocked == true,
+            trusted = isTrusted(previous, now)
         )
         trim(entries)
     }
@@ -99,8 +111,26 @@ object NodeCountryCache {
     /** Пользователь нажал «✅ Gemini здесь работает»: узел больше не переключаем. */
     fun markTrusted(entries: MutableMap<String, Entry>, node: String, country: String?, now: Long) {
         val code = country?.trim()?.uppercase()?.takeIf { it.length == 2 }
-        entries[node] = Entry(country = code, checkedAt = now, trusted = true)
+        entries[node] = Entry(
+            country = code,
+            checkedAt = now,
+            pageOk = entries[node]?.pageOk == true,
+            trusted = true
+        )
         trim(entries)
+    }
+
+    /**
+     * Подписка перечитана: теги узлов могут указывать на другие IP, поэтому обычные
+     * записи удаляем. Доверенные узлы оставляем — пользователь подтвердил их вручную,
+     * и обещание «30 дней» не должно слетать от обновления списка серверов.
+     */
+    fun retainTrustedOnly(entries: MutableMap<String, Entry>, now: Long) {
+        val iterator = entries.iterator()
+        while (iterator.hasNext()) {
+            // Важно: isTrustedFresh проверяет только возраст записи, флаг trusted — isTrusted.
+            if (!isTrusted(iterator.next().value, now)) iterator.remove()
+        }
     }
 
     fun status(entry: Entry?, now: Long): GeminiRegions.Status {

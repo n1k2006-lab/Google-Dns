@@ -290,4 +290,21 @@ class SubscriptionParserTest {
         assertEquals(1L, result.nodeCount.toLong())
         assertTrue(result.configJson.contains("DE-0"))
     }
+
+    @Test
+    fun sameSourceListIgnoresFormatting() {
+        val saved = "https://a.example/sub1\nhttps://b.example/sub2"
+        assertTrue(SubscriptionParser.sameSourceList(saved, saved))
+        // Пробелы, пустые строки и комментарии — не изменение подписки.
+        assertTrue(
+            SubscriptionParser.sameSourceList(
+                saved,
+                "  https://a.example/sub1  \n\n# комментарий\nhttps://b.example/sub2\n"
+            )
+        )
+        assertFalse(SubscriptionParser.sameSourceList(saved, "https://a.example/sub1"))
+        assertFalse(
+            SubscriptionParser.sameSourceList(saved, "https://a.example/sub1\nhttps://c.example/sub3")
+        )
+    }
 }

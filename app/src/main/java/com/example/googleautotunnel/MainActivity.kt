@@ -361,8 +361,8 @@ class MainActivity : AppCompatActivity() {
         )
 
         val legend = TextView(this).apply {
-            text = "✅ проверено · ✅ по тегу · 🚫 закрыт · ❔ не проверен\n" +
-                "Тап по строке — переключиться, ✅ справа — доверять серверу (30 дней)"
+            text = "✅ Gemini / по гео-IP / по тегу · 🚫 Gemini нет / по гео-IP / по тегу\n" +
+                "❔ не проверен · тап — переключиться, ✅ справа — доверять серверу (30 дней)"
             textSize = 12f
             setPadding(8, 8, 8, 8)
         }
@@ -619,7 +619,7 @@ class MainActivity : AppCompatActivity() {
     /** Задержка узла через Clash API; -1, если узел не ответил. */
     private fun pingNode(name: String): Int {
         return try {
-            val encoded = java.net.URLEncoder.encode(name, "UTF-8")
+            val encoded = ClashApiPath.encodeSegment(name)
             val conn = (java.net.URL(
                 "$CLASH_API/proxies/$encoded/delay?timeout=2000" +
                     "&url=http://www.gstatic.com/generate_204"
