@@ -13,13 +13,20 @@ class GeminiRegionsTest {
 
     @Test
     fun marksRegionsWhereGeminiIsUnavailable() {
-        for (code in listOf("RU", "BY", "CN", "HK", "MO", "IR", "KP", "SY", "CU", "AF", "ru", "hk")) {
+        for (code in listOf("RU", "BY", "CN", "IR", "KP", "SY", "CU", "AF", "ru")) {
             assertEquals(
                 "Регион $code должен считаться закрытым",
                 GeminiRegions.Status.UNSUPPORTED,
                 GeminiRegions.status(code)
             )
         }
+    }
+
+    @Test
+    fun marksHongKongAndMacauAsSupported() {
+        // Google добавил Гонконг и Макао в список Gemini (март 2026).
+        assertEquals(GeminiRegions.Status.OK, GeminiRegions.status("HK"))
+        assertEquals(GeminiRegions.Status.OK, GeminiRegions.status("MO"))
     }
 
     @Test

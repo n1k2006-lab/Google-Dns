@@ -91,7 +91,10 @@ for view_id in (
     "logsButton",
     "pinNodeCheckBox",
     "geminiOnlyCheckBox",
+    "geminiStrictCheckBox",
+    "geminiPageCheckCheckBox",
     "geminiCheckButton",
+    "trustNodeButton",
 ):
     assert f"@+id/{view_id}" in main_layout, f"В activity_main.xml нет {view_id}"
 assert "ПОДЕЛИТЬСЯ ЛОГАМИ" in main_layout, "Нет кнопки «Поделиться логами»"
@@ -111,6 +114,18 @@ assert "ACTION_VERIFY_GEMINI" in service, "В TunnelVpnService нет ACTION_VER
 assert "TunnelVpnService.ACTION_VERIFY_GEMINI" in code, "MainActivity не запускает проверку регионов"
 assert 'const val KEY_GEMINI_ONLY' in service, "В TunnelVpnService нет KEY_GEMINI_ONLY"
 assert "TunnelVpnService.KEY_GEMINI_ONLY" in code, "MainActivity не использует KEY_GEMINI_ONLY"
+assert 'const val KEY_GEMINI_STRICT' in service, "Нет мягкого/строгого режима (KEY_GEMINI_STRICT)"
+assert "TunnelVpnService.KEY_GEMINI_STRICT" in code, "MainActivity не использует KEY_GEMINI_STRICT"
+assert 'const val KEY_GEMINI_PAGE_CHECK' in service, "Нет проверки через gemini.google.com"
+assert 'const val ACTION_TRUST_NODE' in service, "Нет действия «Gemini здесь работает»"
+assert "TunnelVpnService.ACTION_TRUST_NODE" in code, "MainActivity не отправляет ACTION_TRUST_NODE"
+assert "private fun probeNodeState(" in service, "Нет комбинированной проверки узла (гео + страница)"
+assert "private fun fetchGeminiVerdict(" in service, "Нет запроса к gemini.google.com"
+assert "GeminiProbe.verdict(" in service, "Не используется правило разбора ответа Gemini"
+assert os.path.exists("app/src/main/java/com/example/googleautotunnel/GeminiProbe.kt"), \
+    "Нет GeminiProbe.kt (правило 200/302 + маркеры заглушки)"
+assert os.path.exists("app/src/test/java/com/example/googleautotunnel/GeminiProbeTest.kt"), \
+    "Нет тестов GeminiProbe"
 assert "private fun verifyGeminiAsync(" in service, "Нет автоподбора Gemini-совместимого узла"
 assert "private fun probeExitCountry(" in service, "Нет проверки реальной страны выхода"
 assert "private fun measureNodeDelays(" in service, "Нет предварительного отсева мёртвых узлов"

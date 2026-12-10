@@ -3,24 +3,42 @@ package com.example.googleautotunnel
 import org.json.JSONObject
 
 /**
- * Кэш «узел → реальная страна выхода».
+ * Кэш состояния узла: реальная страна выхода, результат прямой проверки Gemini
+ * и ручное «доверие» (кнопка «✅ Gemini здесь работает»).
  *
- * Проверка страны — это лишний запрос через туннель и переключение узла,
- * поэтому результат живёт [TTL_MS]: при повторном запуске VPN узлы с известной
- * хорошей страной берутся сразу, без повторных проб.
+ * Проверка стоит запросов и переключений узла, поэтому результат живёт [TTL_MS]:
+ * при повторном запуске VPN узлы с известным хорошим состоянием берутся сразу.
+ * Доверенный узел живёт [TRUSTED_TTL_MS] и перебивает любые проверки.
  *
- * Формат хранения (SharedPreferences, строка): {"DE-0":{"cc":"DE","t":1700000000000}}.
+ * Формат (SharedPreferences, строка):
+ * {"DE-0":{"cc":"DE","t":1700000000000},"HK-1":{"cc":"HK","t":...,"page_ok":true},"US-2":{"t":...,"trusted":true}}
  * Класс не зависит от Android API — покрывается JVM-тестами.
  */
 object NodeCountryCache {
 
-    /** Через сколько часов страну узла нужно проверять заново. */
+    /** Через сколько часов обычную проверку нужно повторять. */
     const val TTL_MS = 12L * 60L * 60L * 1000L
+
+    /** Сколько живёт ручное «доверие» узлу (кнопка «Gemini здесь работает»). */
+    const val TRUSTED_TTL_MS = 30L * 24L * 60L * 60L * 1000L
 
     /** Больше этого числа записей кэш не растёт: старые вытесняются. */
     private const val MAX_ENTRIES = 400
 
-    data class Entry(val country: String, val checkedAt: Long)
+    /**
+     * @param country ISO-код реального выхода (может быть null, если не определили)
+     * @param checkedAt время проверки
+     * @param pageOk страница gemini.google.com открылась (проверено напрямую)
+     * @param pageBlocked страница Gemini показала заглушку «регион недоступен»
+     * @param trusted пользователь подтвердил, что Gemini здесь работает
+     */
+    data class Entry(
+        val country: String?,
+        val checkedAt: Long,
+        val pageOk: Boolean = false,
+        val pageBlocked: Boolean = false,
+        val trusted: Boolean = false
+    )
 
     fun parse(raw: String?): MutableMap<String, Entry> {
         val result = mutableMapOf<String, Entry>()
@@ -29,11 +47,16 @@ object NodeCountryCache {
             val root = JSONObject(raw)
             for (node in root.keys()) {
                 val obj = root.optJSONObject(node) ?: continue
-                val country = obj.optString("cc", "").uppercase()
+                val country = obj.optString("cc", "").uppercase().takeIf { it.length == 2 }
                 val checkedAt = obj.optLong("t", 0L)
-                if (country.length == 2 && checkedAt > 0L) {
-                    result[node] = Entry(country, checkedAt)
-                }
+                if (checkedAt <= 0L) continue
+                result[node] = Entry(
+                    country = country,
+                    checkedAt = checkedAt,
+                    pageOk = obj.optBoolean("page_ok", false),
+                    pageBlocked = obj.optBoolean("page_blocked", false),
+                    trusted = obj.optBoolean("trusted", false)
+                )
             }
         } catch (_: Exception) {
         }
@@ -45,33 +68,66 @@ object NodeCountryCache {
         val root = JSONObject()
         for ((node, entry) in entries) {
             if (!isFresh(entry, now)) continue
-            root.put(
-                node,
-                JSONObject()
-                    .put("cc", entry.country.uppercase())
-                    .put("t", entry.checkedAt)
-            )
+            val obj = JSONObject().put("t", entry.checkedAt)
+            entry.country?.let { obj.put("cc", it.uppercase()) }
+            if (entry.pageOk) obj.put("page_ok", true)
+            if (entry.pageBlocked) obj.put("page_blocked", true)
+            if (entry.trusted) obj.put("trusted", true)
+            root.put(node, obj)
         }
         return root.toString()
     }
 
-    fun put(entries: MutableMap<String, Entry>, node: String, country: String, now: Long) {
-        val code = country.trim().uppercase()
-        if (code.length != 2) return
-        entries[node] = Entry(code, now)
-        if (entries.size > MAX_ENTRIES) {
-            val oldest = entries.entries.minByOrNull { it.value.checkedAt }?.key ?: return
-            entries.remove(oldest)
-        }
+    fun put(
+        entries: MutableMap<String, Entry>,
+        node: String,
+        country: String?,
+        now: Long,
+        pageOk: Boolean = false,
+        pageBlocked: Boolean = false
+    ) {
+        val code = country?.trim()?.uppercase()?.takeIf { it.length == 2 }
+        entries[node] = Entry(
+            country = code,
+            checkedAt = now,
+            pageOk = pageOk,
+            pageBlocked = pageBlocked
+        )
+        trim(entries)
     }
+
+    /** Пользователь нажал «✅ Gemini здесь работает»: узел больше не переключаем. */
+    fun markTrusted(entries: MutableMap<String, Entry>, node: String, country: String?, now: Long) {
+        val code = country?.trim()?.uppercase()?.takeIf { it.length == 2 }
+        entries[node] = Entry(country = code, checkedAt = now, trusted = true)
+        trim(entries)
+    }
+
+    fun status(entry: Entry?, now: Long): GeminiRegions.Status {
+        if (entry == null) return GeminiRegions.Status.UNKNOWN
+        if (entry.trusted && isTrustedFresh(entry, now)) return GeminiRegions.Status.OK
+        if (!isFresh(entry, now)) return GeminiRegions.Status.UNKNOWN
+        if (entry.pageBlocked) return GeminiRegions.Status.UNSUPPORTED
+        if (entry.pageOk) return GeminiRegions.Status.OK
+        return GeminiRegions.status(entry.country)
+    }
+
+    fun isTrusted(entry: Entry?, now: Long): Boolean =
+        entry != null && entry.trusted && isTrustedFresh(entry, now)
 
     fun isFresh(entry: Entry?, now: Long): Boolean {
         if (entry == null || entry.checkedAt <= 0L) return false
         return now - entry.checkedAt <= TTL_MS
     }
 
-    fun status(entry: Entry?, now: Long): GeminiRegions.Status {
-        if (!isFresh(entry, now)) return GeminiRegions.Status.UNKNOWN
-        return GeminiRegions.status(entry?.country)
+    fun isTrustedFresh(entry: Entry?, now: Long): Boolean {
+        if (entry == null || entry.checkedAt <= 0L) return false
+        return now - entry.checkedAt <= TRUSTED_TTL_MS
+    }
+
+    private fun trim(entries: MutableMap<String, Entry>) {
+        if (entries.size <= MAX_ENTRIES) return
+        val oldest = entries.entries.minByOrNull { it.value.checkedAt }?.key ?: return
+        entries.remove(oldest)
     }
 }

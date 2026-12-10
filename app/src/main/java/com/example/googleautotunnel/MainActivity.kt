@@ -54,6 +54,10 @@ class MainActivity : AppCompatActivity() {
             tunnelPrefs().getBoolean(TunnelVpnService.KEY_PIN_NODE, false)
         binding.geminiOnlyCheckBox.isChecked =
             tunnelPrefs().getBoolean(TunnelVpnService.KEY_GEMINI_ONLY, true)
+        binding.geminiStrictCheckBox.isChecked =
+            tunnelPrefs().getBoolean(TunnelVpnService.KEY_GEMINI_STRICT, false)
+        binding.geminiPageCheckCheckBox.isChecked =
+            tunnelPrefs().getBoolean(TunnelVpnService.KEY_GEMINI_PAGE_CHECK, true)
 
         setupModeSelector()
         setupStopModeSelector()
@@ -154,6 +158,29 @@ class MainActivity : AppCompatActivity() {
 
         binding.geminiCheckButton.setOnClickListener { requestGeminiCheck() }
 
+        binding.geminiStrictCheckBox.setOnCheckedChangeListener { _, checked ->
+            tunnelPrefs().edit().putBoolean(TunnelVpnService.KEY_GEMINI_STRICT, checked).apply()
+            Toast.makeText(
+                this,
+                if (checked) "Строгий режим: нерабочий регион — сервер переключим сами"
+                else "Мягкий режим: сервер не переключаем, только предупреждаем",
+                Toast.LENGTH_LONG
+            ).show()
+            if (checked) requestGeminiCheck()
+        }
+
+        binding.geminiPageCheckCheckBox.setOnCheckedChangeListener { _, checked ->
+            tunnelPrefs().edit().putBoolean(TunnelVpnService.KEY_GEMINI_PAGE_CHECK, checked).apply()
+            Toast.makeText(
+                this,
+                if (checked) "Проверка через gemini.google.com включена"
+                else "Проверка через gemini.google.com выключена (только регион IP)",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        binding.trustNodeButton.setOnClickListener { trustCurrentNode() }
+
         binding.adBlockCheckBox.setOnCheckedChangeListener { _, checked ->
             tunnelPrefs().edit().putBoolean("adblock_dns", checked).apply()
             Toast.makeText(
@@ -231,6 +258,22 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(
             this,
             "Проверяю регионы: мёртвые узлы отсеиваются, обычно 10–30 секунд",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
+    /** «✅ Gemini здесь работает»: узел запоминается доверенным на 30 дней. */
+    private fun trustCurrentNode() {
+        if (!TunnelVpnService.isRunning) {
+            Toast.makeText(this, "Сначала запустите туннель", Toast.LENGTH_LONG).show()
+            return
+        }
+        startService(Intent(this, TunnelVpnService::class.java).apply {
+            action = TunnelVpnService.ACTION_TRUST_NODE
+        })
+        Toast.makeText(
+            this,
+            "Помечаю сервер как доверенный: автопереключение его не тронет",
             Toast.LENGTH_LONG
         ).show()
     }
@@ -644,6 +687,8 @@ class MainActivity : AppCompatActivity() {
             put("adblock_dns", prefs.getBoolean("adblock_dns", false))
             put("pin_node", prefs.getBoolean(TunnelVpnService.KEY_PIN_NODE, false))
             put("gemini_only", prefs.getBoolean(TunnelVpnService.KEY_GEMINI_ONLY, true))
+            put("gemini_strict", prefs.getBoolean(TunnelVpnService.KEY_GEMINI_STRICT, false))
+            put("gemini_page_check", prefs.getBoolean(TunnelVpnService.KEY_GEMINI_PAGE_CHECK, true))
             put("stop_mode", prefs.getString("stop_mode", "screen_off") ?: "screen_off")
         }
 
@@ -684,6 +729,8 @@ class MainActivity : AppCompatActivity() {
                     val adBlock = obj.optBoolean("adblock_dns", false)
                     val pinNode = obj.optBoolean("pin_node", false)
                     val geminiOnly = obj.optBoolean("gemini_only", true)
+                    val geminiStrict = obj.optBoolean("gemini_strict", false)
+                    val geminiPageCheck = obj.optBoolean("gemini_page_check", true)
                     prefs.edit()
                         .putString(
                             TunnelVpnService.KEY_FAVORITE_NODE,
@@ -692,11 +739,15 @@ class MainActivity : AppCompatActivity() {
                         .putBoolean("adblock_dns", adBlock)
                         .putBoolean(TunnelVpnService.KEY_PIN_NODE, pinNode)
                         .putBoolean(TunnelVpnService.KEY_GEMINI_ONLY, geminiOnly)
+                        .putBoolean(TunnelVpnService.KEY_GEMINI_STRICT, geminiStrict)
+                        .putBoolean(TunnelVpnService.KEY_GEMINI_PAGE_CHECK, geminiPageCheck)
                         .putString("stop_mode", obj.optString("stop_mode", "screen_off"))
                         .apply()
                     binding.adBlockCheckBox.isChecked = adBlock
                     binding.pinNodeCheckBox.isChecked = pinNode
                     binding.geminiOnlyCheckBox.isChecked = geminiOnly
+                    binding.geminiStrictCheckBox.isChecked = geminiStrict
+                    binding.geminiPageCheckCheckBox.isChecked = geminiPageCheck
                     when (obj.optString("stop_mode", TunnelVpnService.MODE_SCREEN_OFF)) {
                         TunnelVpnService.MODE_IDLE -> binding.rbStopIdle.isChecked = true
                         TunnelVpnService.MODE_MANUAL -> binding.rbStopManual.isChecked = true

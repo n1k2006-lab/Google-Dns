@@ -208,20 +208,31 @@ class SubscriptionParserTest {
     @Test
     fun dropsRegionsWhereGeminiIsUnavailable() {
         // Порты разные: узлы различаются, проверяем именно фильтр регионов.
-        val hk = uri("type=tcp&security=tls&sni=example.com", remark = "🇭🇰 Hong Kong 01", port = 20001)
+        val ru = uri("type=tcp&security=tls&sni=example.com", remark = "🇷🇺 Moscow", port = 20001)
         val af = uri("type=tcp&security=tls&sni=example.com", remark = "Kabul node", port = 20002)
         val de = uri("type=tcp&security=tls&sni=example.com", remark = "🇩🇪 Frankfurt", port = 20003)
         val jp = uri("type=tcp&security=tls&sni=example.com", remark = "JP-7 Tokyo", port = 20004)
 
         val result = SubscriptionParser.fetchAndBuildConfig(
-            listOf(hk, af, de, jp).joinToString("\n")
+            listOf(ru, af, de, jp).joinToString("\n")
         )
 
         assertEquals(2L, result.nodeCount.toLong())
         assertTrue(result.configJson.contains("DE-0"))
         assertTrue(result.configJson.contains("JP-1"))
-        assertFalse(result.configJson.contains("\"HK-"))
+        assertFalse(result.configJson.contains("\"RU-"))
         assertFalse(result.configJson.contains("\"AF-"))
+    }
+
+    @Test
+    fun keepsHongKongNodes() {
+        // Гонконг Google добавил в список Gemini (март 2026) — узел должен остаться.
+        val hk = uri("type=tcp&security=tls&sni=example.com", remark = "🇭🇰 Hong Kong 01")
+
+        val result = SubscriptionParser.fetchAndBuildConfig(hk)
+
+        assertEquals(1L, result.nodeCount.toLong())
+        assertTrue(result.configJson.contains("HK-0"))
     }
 
     @Test
@@ -269,12 +280,12 @@ class SubscriptionParserTest {
 
     @Test
     fun keepsDuplicateWithWorkingTagWhenFirstCopyIsBlocked() {
-        // Один и тот же сервер: в одной подписке помечен Гонконгом (отбрасывается),
+        // Один и тот же сервер: в одной подписке помечен Россией (отбрасывается),
         // в другой — Германией. Узел должен остаться.
-        val hk = uri("type=tcp&security=tls&sni=example.com", remark = "🇭🇰 Hong Kong")
+        val ru = uri("type=tcp&security=tls&sni=example.com", remark = "🇷🇺 Moscow")
         val de = uri("type=tcp&security=tls&sni=example.com", remark = "🇩🇪 Frankfurt")
 
-        val result = SubscriptionParser.fetchAndBuildConfig(listOf(hk, de).joinToString("\n"))
+        val result = SubscriptionParser.fetchAndBuildConfig(listOf(ru, de).joinToString("\n"))
 
         assertEquals(1L, result.nodeCount.toLong())
         assertTrue(result.configJson.contains("DE-0"))

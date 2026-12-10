@@ -12,7 +12,8 @@ import org.json.JSONObject
  *
  * Список составлен по справочнику Google «Where you can use the Gemini web app /
  * Gemini mobile app availability»: доступно в 230+ странах, а вне списка — Россия,
- * Беларусь, Китай, Гонконг, Макао, Иран, КНДР, Сирия, Куба, Афганистан.
+ * Беларусь, Китай (личные аккаунты), Иран, КНДР, Сирия, Куба, Афганистан.
+ * Гонконг и Макао Google добавил в список в марте 2026.
  * Список легко править: достаточно поменять флаг gemini в таблице ниже.
  *
  * Класс не зависит от Android API, поэтому его проверяют JVM-тесты.
@@ -44,8 +45,9 @@ object GeminiRegions {
         Country("RU", "🇷🇺", "Россия", listOf("russia", "moscow", "spb", "petersburg", "novosibirsk", "россия", "москва", "питер", "новосибирск"), gemini = false),
         Country("BY", "🇧🇾", "Беларусь", listOf("belarus", "minsk", "беларусь", "минск"), gemini = false),
         Country("CN", "🇨🇳", "Китай", listOf("china", "chinese", "beijing", "shanghai", "guangzhou", "shenzhen", "китай", "пекин", "шанхай"), gemini = false),
-        Country("HK", "🇭🇰", "Гонконг", listOf("hong kong", "hongkong", "гонконг"), gemini = false),
-        Country("MO", "🇲🇴", "Макао", listOf("macau", "macao", "макао"), gemini = false),
+        // Гонконг и Макао Google добавил в список Gemini (март 2026) — не блокируем.
+        Country("HK", "🇭🇰", "Гонконг", listOf("hong kong", "hongkong", "гонконг")),
+        Country("MO", "🇲🇴", "Макао", listOf("macau", "macao", "макао")),
         Country("IR", "🇮🇷", "Иран", listOf("iran", "tehran", "иран", "тегеран"), gemini = false),
         Country("KP", "🇰🇵", "КНДР", listOf("north korea", "dprk", "северная корея", "кндр"), gemini = false),
         Country("SY", "🇸🇾", "Сирия", listOf("syria", "damascus", "сирия", "дамаск"), gemini = false),
