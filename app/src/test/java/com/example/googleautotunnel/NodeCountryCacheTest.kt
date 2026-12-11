@@ -158,6 +158,48 @@ class NodeCountryCacheTest {
         assertEquals(listOf("RU-9"), entries.keys.toList())
     }
 
+    @Test
+    fun retainKnownTagsKeepsChecksOfNodesStillInSubscription() {
+        val entries = mutableMapOf<String, NodeCountryCache.Entry>()
+        NodeCountryCache.put(entries, "DE-a1b2c3d4", "DE", now)
+        NodeCountryCache.put(entries, "NL-0f3c9d21", "NL", now)
+        NodeCountryCache.put(entries, "US-5b8c11aa", "US", now)
+
+        // Подписка обновилась: эти два сервера в ней остались, третий исчез.
+        NodeCountryCache.retainKnownTags(entries, listOf("DE-a1b2c3d4", "NL-0f3c9d21"), now)
+
+        assertEquals(setOf("DE-a1b2c3d4", "NL-0f3c9d21"), entries.keys)
+        assertEquals(GeminiRegions.Status.OK, NodeCountryCache.status(entries["DE-a1b2c3d4"], now))
+        assertEquals(GeminiRegions.Status.OK, NodeCountryCache.status(entries["NL-0f3c9d21"], now))
+    }
+
+    @Test
+    fun retainKnownTagsDropsExpiredButKeepsTrusted() {
+        val entries = mutableMapOf<String, NodeCountryCache.Entry>()
+        // Просроченная гео-проверка: её всё равно перепроверим.
+        NodeCountryCache.put(entries, "DE-a1b2c3d4", "DE", now - NodeCountryCache.TTL_MS - 1)
+        // Свежая проверка узла, который остался в подписке.
+        NodeCountryCache.put(entries, "NL-0f3c9d21", "NL", now)
+        // Доверенный узел, которого в новой подписке нет: обещание «30 дней» держим.
+        NodeCountryCache.markTrusted(entries, "US-5b8c11aa", "US", now)
+
+        NodeCountryCache.retainKnownTags(entries, listOf("DE-a1b2c3d4", "NL-0f3c9d21"), now)
+
+        assertEquals(setOf("NL-0f3c9d21", "US-5b8c11aa"), entries.keys)
+        assertTrue(NodeCountryCache.isTrusted(entries["US-5b8c11aa"], now))
+    }
+
+    @Test
+    fun retainKnownTagsWithEmptyListLeavesOnlyTrusted() {
+        val entries = mutableMapOf<String, NodeCountryCache.Entry>()
+        NodeCountryCache.put(entries, "DE-a1b2c3d4", "DE", now)
+        NodeCountryCache.markTrusted(entries, "US-5b8c11aa", "US", now)
+
+        NodeCountryCache.retainKnownTags(entries, emptyList(), now)
+
+        assertEquals(setOf("US-5b8c11aa"), entries.keys)
+    }
+
     /**
      * «Страница Gemini открылась» — ответ самого Google, его не надо перепроверять
      * при каждом запуске VPN: иначе скан шёл по 30 секунд каждый раз.

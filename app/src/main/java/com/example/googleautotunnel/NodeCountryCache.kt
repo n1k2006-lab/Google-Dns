@@ -11,7 +11,9 @@ import org.json.JSONObject
  * Доверенный узел живёт [TRUSTED_TTL_MS] и перебивает любые проверки.
  *
  * Формат (SharedPreferences, строка):
- * {"DE-0":{"cc":"DE","t":1700000000000},"HK-1":{"cc":"HK","t":...,"page_ok":true},"US-2":{"t":...,"trusted":true}}
+ * {"DE-a1b2c3d4":{"cc":"DE","t":1700000000000},"HK-91ff0c2a":{"cc":"HK","t":...,"page_ok":true},"US-2c71ee90":{"t":...,"trusted":true}}
+ * Ключ — стабильный тег узла (`<CODE>-<hash8>`, см. [NodeId]), поэтому записи переживают
+ * обновление подписки: номер узла в списке больше не «съезжает».
  * Класс не зависит от Android API — покрывается JVM-тестами.
  */
 object NodeCountryCache {
@@ -129,15 +131,36 @@ object NodeCountryCache {
     }
 
     /**
-     * Подписка перечитана: теги узлов могут указывать на другие IP, поэтому обычные
-     * записи удаляем. Доверенные узлы оставляем — пользователь подтвердил их вручную,
-     * и обещание «30 дней» не должно слетать от обновления списка серверов.
+     * Подписка перечитана, но список её узлов неизвестен (например, старый кэш конфига):
+     * доверенные записи оставляем, обычные удаляем — проверить их актуальность нечем.
+     * Когда теги нового списка есть, используется точный [retainKnownTags].
      */
     fun retainTrustedOnly(entries: MutableMap<String, Entry>, now: Long) {
         val iterator = entries.iterator()
         while (iterator.hasNext()) {
             // Важно: isTrustedFresh проверяет только возраст записи, флаг trusted — isTrusted.
             if (!isTrusted(iterator.next().value, now)) iterator.remove()
+        }
+    }
+
+    /**
+     * Подписка перечитана, и список её узлов известен.
+     *
+     * Теги стабильны (`<CODE>-<hash8>`), поэтому запись узла, который остался в подписке,
+     * по-прежнему описывает тот же сервер — её сохраняем. Удаляем только просроченные
+     * записи и записи исчезнувших узлов. Доверенные узлы живут свой 30-дневный срок.
+     */
+    fun retainKnownTags(
+        entries: MutableMap<String, Entry>,
+        nodeTags: Collection<String>,
+        now: Long
+    ) {
+        val known = nodeTags.toSet()
+        val iterator = entries.iterator()
+        while (iterator.hasNext()) {
+            val (node, entry) = iterator.next()
+            if (isTrusted(entry, now)) continue
+            if (node !in known || !isFresh(entry, now)) iterator.remove()
         }
     }
 

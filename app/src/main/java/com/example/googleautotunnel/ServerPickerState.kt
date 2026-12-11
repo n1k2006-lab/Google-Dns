@@ -23,7 +23,8 @@ class ServerPickerState {
     private var dead: Set<String> = emptySet()
     private var cache: Map<String, NodeCountryCache.Entry> = emptyMap()
     private var current: String = ""
-    private var favorite: String = ""
+    private var favorites: Set<String> = emptySet()
+    private var blacklisted: Set<String> = emptySet()
     private var loaded: Boolean = false
     private var pinging: Boolean = false
 
@@ -35,11 +36,19 @@ class ServerPickerState {
         synchronized(lock) { current = name }
     }
 
-    fun setFavorite(name: String) {
-        synchronized(lock) { favorite = name }
+    /** Избранные узлы: набор, а не один узел — звёздочек может быть сколько угодно. */
+    fun setFavorites(names: Set<String>) {
+        synchronized(lock) { favorites = LinkedHashSet(names) }
     }
 
-    fun favorite(): String = synchronized(lock) { favorite }
+    fun favorites(): Set<String> = synchronized(lock) { LinkedHashSet(favorites) }
+
+    /** Постоянный чёрный список: такие узлы уходят в низ списка и не выбираются сами. */
+    fun setBlacklisted(names: Set<String>) {
+        synchronized(lock) { blacklisted = LinkedHashSet(names) }
+    }
+
+    fun blacklisted(): Set<String> = synchronized(lock) { LinkedHashSet(blacklisted) }
 
     fun setCache(entries: Map<String, NodeCountryCache.Entry>) {
         synchronized(lock) { cache = entries.toMap() }
@@ -101,7 +110,17 @@ class ServerPickerState {
             NodeStatusView.badge(state)
         }
     ): List<ServerPickerModel.Row> = synchronized(lock) {
-        ServerPickerModel.rows(servers, current, favorite, dead, cache, query, now, badge)
+        ServerPickerModel.rows(
+            servers = servers,
+            current = current,
+            favorites = favorites,
+            blacklisted = blacklisted,
+            dead = dead,
+            cache = cache,
+            query = query,
+            now = now,
+            badge = badge
+        )
     }
 
     fun summary(now: Long): ServerPickerModel.Summary = synchronized(lock) {

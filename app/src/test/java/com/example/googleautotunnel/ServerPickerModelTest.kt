@@ -1,15 +1,15 @@
 package com.example.googleautotunnel
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
  * Список серверов: порядок строк, фильтр поиска и сводка.
  *
- * Раньше это считалось прямо в `showServerPickerDialog()` между аллокациями View,
- * поэтому проверить «активный узел всегда первый» или «мёртвый узел не получает метку
- * Gemini» было нельзя. Здесь чистая модель.
+ * Избранных теперь может быть несколько, а узел из чёрного списка обязан уйти
+ * в самый низ с меткой «🙈 скрыт» — это видно только здесь, без эмулятора.
  */
 class ServerPickerModelTest {
 
@@ -18,23 +18,35 @@ class ServerPickerModelTest {
     private fun server(name: String, delay: Int) =
         ServerPickerModel.Server(name = name, label = "🌍 $name", delayMs = delay)
 
-    @Test
-    fun currentGoesFirstAndFavoriteSecond() {
-        val servers = listOf(server("DE-0", 120), server("US-1", 90), server("NL-2", 40))
+    private fun render(
+        servers: List<ServerPickerModel.Server>,
+        current: String = "",
+        favorites: Set<String> = emptySet(),
+        blacklisted: Set<String> = emptySet(),
+        dead: Set<String> = emptySet(),
+        cache: Map<String, NodeCountryCache.Entry> = emptyMap(),
+        query: String = "",
+        badge: (NodeStatusView.State, Boolean) -> String = { state, _ ->
+            NodeStatusView.badge(state)
+        }
+    ) = ServerPickerModel.rows(servers, current, favorites, blacklisted, dead, cache, query, now, badge)
 
-        val rows = ServerPickerModel.rows(
+    @Test
+    fun currentGoesFirstThenAllFavorites() {
+        val servers = listOf(server("DE-a1b2c3d4", 120), server("US-5b8c11aa", 90), server("NL-0f3c9d21", 40))
+
+        val rows = render(
             servers = servers,
-            current = "DE-0",
-            favorite = "US-1",
-            dead = emptySet(),
-            cache = emptyMap(),
-            query = "",
-            now = now
+            current = "NL-0f3c9d21",
+            favorites = linkedSetOf("US-5b8c11aa", "DE-a1b2c3d4")
         )
 
-        assertEquals(listOf("DE-0", "US-1", "NL-2"), rows.map { it.name })
+        assertEquals(
+            listOf("NL-0f3c9d21", "US-5b8c11aa", "DE-a1b2c3d4"),
+            rows.map { it.name }
+        )
         assertTrue(rows[0].isCurrent)
-        assertTrue(rows[1].isFavorite)
+        assertTrue("оба избранных помечены звёздочкой", rows[1].isFavorite && rows[2].isFavorite)
     }
 
     @Test
@@ -42,54 +54,62 @@ class ServerPickerModelTest {
         val cache = mapOf("DE-1" to NodeCountryCache.Entry("DE", now, pageOk = true))
         val servers = listOf(server("EU-2", 10), server("DE-1", 500), server("US-0", 200))
 
-        val rows = ServerPickerModel.rows(
-            servers = servers,
-            current = "",
-            favorite = "",
-            dead = emptySet(),
-            cache = cache,
-            query = "",
-            now = now
-        )
+        val rows = render(servers = servers, cache = cache)
 
         assertEquals("проверенный ✅ идёт первым, затем живые по пингу, затем ❔", listOf("DE-1", "US-0", "EU-2"), rows.map { it.name })
     }
 
     @Test
+    fun blacklistedNodesGoToTheBottomWithHiddenBadge() {
+        val servers = listOf(server("DE-a1b2c3d4", 30), server("US-5b8c11aa", 10), server("NL-0f3c9d21", 20))
+
+        val rows = render(
+            servers = servers,
+            current = "NL-0f3c9d21",
+            favorites = setOf("US-5b8c11aa"),
+            // Скрыт даже активный узел: правило «чёрный список — всегда внизу» сильнее.
+            blacklisted = setOf("NL-0f3c9d21")
+        )
+
+        assertEquals(listOf("US-5b8c11aa", "DE-a1b2c3d4", "NL-0f3c9d21"), rows.map { it.name })
+        val hidden = rows.last()
+        assertTrue(hidden.isBlacklisted)
+        assertTrue(hidden.isCurrent)
+        assertEquals(ServerPickerModel.HIDDEN_BADGE, hidden.badge)
+        assertEquals("🙈 скрыт", hidden.badge)
+    }
+
+    @Test
     fun deadNodeGetsCallerBadge() {
-        val rows = ServerPickerModel.rows(
+        val rows = render(
             servers = listOf(server("DE-0", -1)),
-            current = "",
-            favorite = "",
             dead = setOf("DE-0"),
-            cache = emptyMap(),
-            query = "",
-            now = now,
             badge = { state, dead -> if (dead) "⛔ не отвечает" else NodeStatusView.badge(state) }
         )
 
         assertEquals(1, rows.size)
         assertTrue(rows[0].dead)
         assertEquals("⛔ не отвечает", rows[0].badge)
+        assertFalse(rows[0].isBlacklisted)
     }
 
     @Test
     fun searchFiltersByLabelTagAndBadge() {
         val servers = listOf(server("DE-0", 50), server("RU-1", 80))
 
-        fun names(query: String) = ServerPickerModel.rows(
-            servers = servers,
-            current = "",
-            favorite = "",
-            dead = emptySet(),
-            cache = emptyMap(),
-            query = query,
-            now = now
-        ).map { it.name }
+        assertEquals(listOf("DE-0"), render(servers = servers, query = "de-0").map { it.name })
+        // RU закрыт по тегу, поэтому метка «🚫 по тегу» находится поиском.
+        assertEquals(listOf("RU-1"), render(servers = servers, query = "🚫").map { it.name })
+        assertTrue(render(servers = servers, query = "zzz").isEmpty())
+    }
 
-        assertEquals(listOf("DE-0"), names("de-0"))
-        assertEquals(listOf("RU-1"), names("🚫"))   // RU закрыт по тегу
-        assertTrue(names("zzz").isEmpty())
+    @Test
+    fun searchFindsHiddenNodesByBadge() {
+        val servers = listOf(server("DE-a1b2c3d4", 50), server("US-5b8c11aa", 20))
+
+        val found = render(servers = servers, blacklisted = setOf("DE-a1b2c3d4"), query = "🙈")
+
+        assertEquals(listOf("DE-a1b2c3d4"), found.map { it.name })
     }
 
     @Test
@@ -119,3 +139,4 @@ class ServerPickerModelTest {
         assertEquals(0, summary.averageDelayMs)
     }
 }
+

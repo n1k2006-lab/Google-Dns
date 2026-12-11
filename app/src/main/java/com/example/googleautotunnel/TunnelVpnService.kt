@@ -56,7 +56,14 @@ class TunnelVpnService : VpnService() {
         const val ACTION_TOGGLE_FAVORITE = "com.example.googleautotunnel.TOGGLE_FAVORITE"
         const val ACTION_SELECT_SERVER = "com.example.googleautotunnel.SELECT_SERVER"
         const val EXTRA_SERVER_NAME = "server_name"
+        /** Старый одиночный избранный узел: читается для миграции в [KEY_FAVORITE_NODES]. */
         const val KEY_FAVORITE_NODE = "favorite_node"
+        /** Набор избранных узлов (JSON-массив в `tunnel_prefs`, см. [NodeSelection]). */
+        const val KEY_FAVORITE_NODES = "favorite_nodes"
+        /** Постоянный чёрный список узлов: не участвуют в автопереключении. */
+        const val KEY_BLACKLISTED_NODES = "blacklisted_nodes"
+        /** Переключить узел ([EXTRA_SERVER_NAME]) в чёрном списке. */
+        const val ACTION_TOGGLE_BLACKLIST = "com.example.googleautotunnel.TOGGLE_BLACKLIST"
         const val ACTION_SCREEN_OFF_TIMEOUT = "com.example.googleautotunnel.SCREEN_OFF_TIMEOUT"
         const val ACTION_VERIFY_GEMINI = "com.example.googleautotunnel.VERIFY_GEMINI"
         /** Полный проход «ПРОВЕРИТЬ GEMINI»: проверить каждый сервер и оставить метки в списке. */
@@ -326,6 +333,7 @@ class TunnelVpnService : VpnService() {
             ACTION_TRUST_NODE -> trustNodeAsync(intent.getStringExtra(EXTRA_SERVER_NAME))
             ACTION_PIN_NODE -> pinCurrentNode()
             ACTION_TOGGLE_FAVORITE -> toggleFavoriteCurrentNode()
+            ACTION_TOGGLE_BLACKLIST -> toggleBlacklistAsync(intent.getStringExtra(EXTRA_SERVER_NAME))
             ACTION_SELECT_SERVER -> {
                 val name = intent.getStringExtra(EXTRA_SERVER_NAME)
                 if (!name.isNullOrEmpty()) selectServer(name)
@@ -470,7 +478,7 @@ class TunnelVpnService : VpnService() {
                     writeCacheAtomically(cacheFile, result.configJson)
                     Prefs.setLastFetchTime(this, now)
                     Prefs.setLastNodeCount(this, result.nodeCount)
-                    pruneCountryCacheKeepTrusted()
+                    pruneCountryCacheKeepTrusted(result.nodeTags)
                     configJson = result.configJson
                     nodeCount = result.nodeCount
                 }
@@ -560,8 +568,16 @@ class TunnelVpnService : VpnService() {
                 val proxies = clashProxies() ?: return@start
                 val now = System.currentTimeMillis()
                 val cache = loadCountryCache()
-                val candidates = buildCandidates(proxies, cache, now)
-                if (candidates.isEmpty()) return@start
+                val blacklisted = getBlacklistedNodes()
+                val all = buildCandidates(proxies, cache, now)
+                // Узлы из чёрного списка не выбираем автоматически: пользователь их скрыл.
+                val candidates = all.filter { it.name !in blacklisted }
+                if (candidates.isEmpty()) {
+                    if (all.isNotEmpty()) {
+                        toast("Все серверы в чёрном списке — снимите 🙈 в «Выбрать сервер»")
+                    }
+                    return@start
+                }
 
                 val current = candidates.firstOrNull { it.current }?.name ?: ""
                 if (current.isNotEmpty()) ignoredNodes.add(current)
@@ -620,8 +636,10 @@ class TunnelVpnService : VpnService() {
         // больше не пишет в шторку страну уже несуществующего узла.
         workers.start(WORKER_COUNTRY_SYNC) {
             try {
-                val savedNode = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                    .getString(NodeSelection.KEY_LAST_NODE, null)
+                val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                val savedNode = prefs.getString(NodeSelection.KEY_LAST_NODE, null)
+                // Скрытый узел не должен «закрепляться» при старте: выбираем рабочий.
+                val blacklisted = getBlacklistedNodes()
 
                 for (attempt in 1..6) {
                     // Первую попытку делаем сразу: иначе urltest успевает увести на другой узел.
@@ -631,13 +649,16 @@ class TunnelVpnService : VpnService() {
                     val proxiesJson = clashGet("/proxies") ?: continue
                     val proxies = JSONObject(proxiesJson).optJSONObject("proxies") ?: continue
 
-                    val saved = savedNode?.takeIf { it.isNotEmpty() && proxies.has(it) }
+                    val saved = savedNode?.takeIf {
+                        it.isNotEmpty() && proxies.has(it) && it !in blacklisted
+                    }
                     val nodeTag = saved ?: currentProxyNode(proxies)
                     if (nodeTag.isEmpty()) continue
 
                     // Закрепляем узел: иначе selector остаётся на "auto" (urltest)
-                    // и sing-box сам перескакивает на другой сервер.
-                    if (saved != null || isPinMode()) {
+                    // и sing-box сам перескакивает на другой сервер. Скрытый узел
+                    // закреплять нельзя — пользователь его исключил.
+                    if ((saved != null || isPinMode()) && nodeTag !in blacklisted) {
                         clashPut("/proxies/proxy", """{"name":"$nodeTag"}""")
                         clashDelete("/connections")
                         getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
@@ -751,13 +772,24 @@ class TunnelVpnService : VpnService() {
     }
 
     /**
-     * После пересборки конфига теги узлов указывают на другие IP — обычный кэш невалиден.
-     * Доверенные узлы сохраняем: «30 дней» не должны слетать от обновления подписки.
+     * После пересборки конфига кэш стран приводим к новому списку узлов.
+     *
+     * Теги стабильны (`<CODE>-<hash8>`, см. [NodeId]), поэтому запись узла, который
+     * остался в подписке, описывает тот же сервер — её сохраняем. Удаляем только
+     * просроченные записи и записи исчезнувших узлов; доверенные живут 30 дней.
+     *
+     * [nodeTags] = null — список узлов неизвестен (старый кэш конфига): тогда
+     * оставляем лишь доверенные записи.
      */
-    private fun pruneCountryCacheKeepTrusted() {
+    private fun pruneCountryCacheKeepTrusted(nodeTags: Collection<String>? = null) {
         synchronized(countryCacheLock) {
             val entries = loadCountryCache()
-            NodeCountryCache.retainTrustedOnly(entries, System.currentTimeMillis())
+            val now = System.currentTimeMillis()
+            if (nodeTags.isNullOrEmpty()) {
+                NodeCountryCache.retainTrustedOnly(entries, now)
+            } else {
+                NodeCountryCache.retainKnownTags(entries, nodeTags, now)
+            }
             saveCountryCache(entries)
         }
     }
@@ -1250,20 +1282,28 @@ class TunnelVpnService : VpnService() {
         val proxies = clashProxies() ?: return
         val cache = loadCountryCache()
         val now = System.currentTimeMillis()
+        val blacklisted = getBlacklistedNodes()
 
         // Доверенный узел: пользователь уже подтвердил, что Gemini здесь работает.
         // В полном проходе не выходим сразу — надо проверить и остальные серверы.
+        // Скрытый узел не считаем «хорошим выбором», даже если он доверенный.
         val currentNode = currentSelectedNode()
-        if (!sweepAll && currentNode != null &&
+        if (!sweepAll && currentNode != null && currentNode !in blacklisted &&
             NodeCountryCache.isTrusted(cache[currentNode], now)
         ) {
             showNodeStatus(currentNode, cache[currentNode]?.country, 0, GeminiRegions.Status.OK, pageVerified = true)
             return
         }
 
-        val candidates = buildCandidates(proxies, cache, now)
+        // Узлы из чёрного списка не проверяем и не выбираем: пользователь их скрыл.
+        val candidates = buildCandidates(proxies, cache, now).filter { it.name !in blacklisted }
         if (candidates.isEmpty()) {
-            startForegroundNotification(nodeStatusText("⚠️ Gemini: список серверов пуст"))
+            startForegroundNotification(
+                nodeStatusText(
+                    if (blacklisted.isEmpty()) "⚠️ Gemini: список серверов пуст"
+                    else "⚠️ Gemini: все серверы в чёрном списке (🙈)"
+                )
+            )
             return
         }
 
@@ -1615,7 +1655,8 @@ class TunnelVpnService : VpnService() {
                 writeCacheAtomically(cacheFile, result.configJson)
                 Prefs.setLastFetchTime(this, System.currentTimeMillis())
                 Prefs.setLastNodeCount(this, result.nodeCount)
-                pruneCountryCacheKeepTrusted()
+                // Стабильные теги: проверки оставшихся в подписке узлов не теряем.
+                pruneCountryCacheKeepTrusted(result.nodeTags)
                 AppLog.i(TAG, "Фоновое обновление базы успешно: ${result.nodeCount} узлов")
             } catch (e: Exception) {
                 AppLog.w(TAG, "Фоновое обновление базы не удалось", e)
@@ -1794,23 +1835,93 @@ class TunnelVpnService : VpnService() {
     }
 
     /**
-     * `last_node` и `favorite_node` должны указывать на один узел.
+     * `last_node` и набор избранных должны указывать на один узел.
      *
-     * Приложение меняет избранное звёздочкой, сервис — `last_node` при каждом
+     * Приложение меняет набор избранного звёздочкой, сервис — `last_node` при каждом
      * переключении. Если ключи разъедутся, шторка покажет один сервер, а список
-     * в приложении — другой. Согласуем при старте: избранный узел важнее последнего.
+     * в приложении — другой. Согласуем при старте: первое избранное важнее последнего.
+     * Здесь же переносим старый одиночный `favorite_node` в набор.
      */
     private fun syncNodePrefsOnStart() {
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val lastNode = prefs.getString(NodeSelection.KEY_LAST_NODE, null)
-        val favorite = getFavoriteNode()
-        val preferred = NodeSelection.preferredOnStart(lastNode, favorite)
+        val favorites = favoriteNodes(prefs)
+        val preferred = NodeSelection.preferredOnStart(lastNode, favorites)
         if (preferred.isEmpty() || preferred == lastNode) return
         prefs.edit().putString(NodeSelection.KEY_LAST_NODE, preferred).apply()
         AppLog.i(
             TAG,
-            "Узел на старте: $preferred (last_node=${lastNode ?: "—"}, favorite=${favorite.ifEmpty { "—" }})"
+            "Узел на старте: $preferred (last_node=${lastNode ?: "—"}, " +
+                "избранных=${favorites.size})"
         )
+    }
+
+    /**
+     * Избранные узлы из prefs с обратной миграцией старого одиночного ключа.
+     * Миграция пишется сразу: иначе каждое чтение заново собирало бы набор.
+     */
+    private fun favoriteNodes(prefs: android.content.SharedPreferences): Set<String> {
+        val saved = prefs.getString(KEY_FAVORITE_NODES, null)
+        val legacy = prefs.getString(KEY_FAVORITE_NODE, null)
+        val favorites = NodeSelection.merge(saved, legacy)
+        if (!legacy.isNullOrBlank() || saved != NodeSelection.serializeSet(favorites)) {
+            prefs.edit()
+                .putString(KEY_FAVORITE_NODES, NodeSelection.serializeSet(favorites))
+                .remove(KEY_FAVORITE_NODE)
+                .apply()
+        }
+        return favorites
+    }
+
+    /** Постоянный чёрный список узлов: они не участвуют в автопереключении. */
+    private fun getBlacklistedNodes(): Set<String> = NodeSelection.parseSet(
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_BLACKLISTED_NODES, null)
+    )
+
+    /**
+     * Узел ([EXTRA_SERVER_NAME], иначе текущий) переключается в чёрном списке.
+     *
+     * Скрытый узел исключается из автопереключения и скана Gemini, уходит в низ списка
+     * с меткой «🙈 скрыт» и снимается из избранного. Если скрыли текущий узел — сразу
+     * переключаемся на другой, чтобы туннель не остался на «запрещённом» сервере.
+     */
+    private fun toggleBlacklistAsync(nodeName: String?) {
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val current = getBlacklistedNodes()
+        Thread {
+            try {
+                val node = nodeName?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: currentSelectedNode()
+                if (node == null || node.isEmpty()) {
+                    toast("Не удалось определить узел для чёрного списка")
+                    return@Thread
+                }
+                val blacklisted = NodeSelection.toggle(current, node)
+                val hidden = node in blacklisted
+                val editor = prefs.edit()
+                    .putString(KEY_BLACKLISTED_NODES, NodeSelection.serializeSet(blacklisted))
+                if (hidden) {
+                    // Скрытый узел исключается из избранного: два списка не спорят.
+                    val favorites = favoriteNodes(prefs) - node
+                    editor.putString(KEY_FAVORITE_NODES, NodeSelection.serializeSet(favorites))
+                        .remove(KEY_FAVORITE_NODE)
+                }
+                editor.apply()
+                AppLog.i(
+                    TAG,
+                    if (hidden) "Узел скрыт (чёрный список): $node"
+                    else "Узел снова доступен: $node"
+                )
+                toast(if (hidden) "🙈 Скрыт: $node" else "Узел снова доступен: $node")
+                refreshPickerIfVisible()
+                if (hidden && isRunning && currentSelectedNode() == node) {
+                    // Ручное действие пользователя — переключаемся даже в режиме закрепления.
+                    switchToNextServer(manual = true)
+                }
+            } catch (e: Exception) {
+                AppLog.w(TAG, "Не удалось изменить чёрный список", e)
+            }
+        }.start()
     }
 
     /** Пакеты из настроек, которые реально установлены на устройстве. */
@@ -2057,8 +2168,11 @@ class TunnelVpnService : VpnService() {
                     if (current == "auto") {
                         current = proxies.optJSONObject("auto")?.optString("now", "") ?: ""
                     }
-                    val favorite = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                        .getString(KEY_FAVORITE_NODE, "") ?: ""
+                    val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    val favorites = favoriteNodes(prefs)
+                    val blacklisted = NodeSelection.parseSet(
+                        prefs.getString(KEY_BLACKLISTED_NODES, null)
+                    )
                     val now = System.currentTimeMillis()
                     val cache = loadCountryCache()
                     val list = mutableListOf<PickerEntry>()
@@ -2078,13 +2192,16 @@ class TunnelVpnService : VpnService() {
                                 badge = NodeStatusView.badge(state),
                                 delay = getLastDelay(proxies.optJSONObject(name)),
                                 current = name == current,
-                                favorite = name == favorite,
+                                favorite = name in favorites,
+                                blacklisted = name in blacklisted,
                                 rank = NodeStatusView.rank(state)
                             )
                         )
                     }
                     entries = list.sortedWith(
                         compareBy<PickerEntry>(
+                            // Скрытые узлы — в самом низу: они не должны мешать выбору.
+                            { it.blacklisted },
                             { !it.current },
                             { !it.favorite },
                             { it.rank },
@@ -2146,13 +2263,19 @@ class TunnelVpnService : VpnService() {
                     continue
                 }
                 val marker = when {
+                    entry.blacklisted -> "🙈 "
                     entry.current && entry.favorite -> "▶ ⭐ "
                     entry.current -> "▶ "
                     entry.favorite -> "⭐ "
                     else -> ""
                 }
                 // Мёртвому узлу метка Gemini не нужна: он всё равно не подключится.
-                val badge = if (entry.dead) "⛔ не отвечает" else entry.badge
+                // Но скрытый узел помечаем всегда: видно, почему он внизу списка.
+                val badge = when {
+                    entry.blacklisted -> ServerPickerModel.HIDDEN_BADGE
+                    entry.dead -> "⛔ не отвечает"
+                    else -> entry.badge
+                }
                 val delayStr = if (!entry.dead && entry.delay > 0) " · ${entry.delay} мс" else ""
                 rootView.setTextViewText(rowId, "$marker${entry.label} · $badge · ${entry.name}$delayStr")
                 rootView.setViewVisibility(rowId, View.VISIBLE)
@@ -2214,6 +2337,8 @@ class TunnelVpnService : VpnService() {
         val delay: Int,
         val current: Boolean,
         val favorite: Boolean,
+        /** Узел в чёрном списке: показывается внизу с меткой «🙈 скрыт». */
+        val blacklisted: Boolean,
         val rank: Int,
         /** Пинг не прошёл: узел не отвечает. */
         val dead: Boolean = false
@@ -2260,11 +2385,6 @@ class TunnelVpnService : VpnService() {
 
     private var lastNotifText: String = "Подключение..."
 
-    private fun getFavoriteNode(): String {
-        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-            .getString(KEY_FAVORITE_NODE, "") ?: ""
-    }
-
     /**
      * PendingIntent для «избранного». В шторке эта кнопка убрана (там ровно три действия),
      * но действие [ACTION_TOGGLE_FAVORITE] и обработчик [toggleFavoriteCurrentNode] остаются:
@@ -2282,6 +2402,10 @@ class TunnelVpnService : VpnService() {
         )
     }
 
+    /**
+     * Переключает текущий узел в наборе избранных. Избранных может быть несколько:
+     * звезда в списке серверов ставится каждой строке, а при старте выбирается первая.
+     */
     private fun toggleFavoriteCurrentNode() {
         Thread {
             try {
@@ -2296,19 +2420,28 @@ class TunnelVpnService : VpnService() {
                 }
 
                 val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                val oldFav = prefs.getString(KEY_FAVORITE_NODE, "") ?: ""
-                if (oldFav == current) {
-                    prefs.edit().remove(KEY_FAVORITE_NODE).apply()
-                    val clean = lastNotifText.removePrefix("★ ")
-                    startForegroundNotification(clean)
-                } else {
-                    prefs.edit()
-                        .putString(KEY_FAVORITE_NODE, current)
-                        .putString(NodeSelection.KEY_LAST_NODE, current)
-                        .apply()
-                    val starred = if (lastNotifText.startsWith("★ ")) lastNotifText else "★ $lastNotifText"
-                    startForegroundNotification(starred)
+                val favorites = favoriteNodes(prefs)
+                val updated = NodeSelection.toggle(favorites, current)
+                val starred = current in updated
+                val editor = prefs.edit()
+                    .putString(KEY_FAVORITE_NODES, NodeSelection.serializeSet(updated))
+                    .remove(KEY_FAVORITE_NODE)
+                if (starred) {
+                    // Скрытый узел не может быть избранным: звезда снимает 🙈.
+                    val blacklisted = getBlacklistedNodes() - current
+                    editor.putString(KEY_BLACKLISTED_NODES, NodeSelection.serializeSet(blacklisted))
+                    editor.putString(NodeSelection.KEY_LAST_NODE, current)
                 }
+                editor.apply()
+
+                if (starred) {
+                    val text = if (lastNotifText.startsWith("★ ")) lastNotifText else "★ $lastNotifText"
+                    startForegroundNotification(text)
+                } else {
+                    startForegroundNotification(lastNotifText.removePrefix("★ "))
+                }
+                toast(if (starred) "⭐ В избранном: $current" else "Убрано из избранного: $current")
+                refreshPickerIfVisible()
             } catch (e: Exception) {
                 AppLog.w(TAG, "Не удалось переключить избранный узел", e)
             }

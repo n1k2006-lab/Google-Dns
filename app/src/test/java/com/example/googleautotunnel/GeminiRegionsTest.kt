@@ -66,10 +66,16 @@ class GeminiRegionsTest {
 
     @Test
     fun parsesCountryFromNodeTag() {
+        // Старые позиционные теги (для совместимости с сохранёнными данными).
         assertEquals("DE", GeminiRegions.codeOfTag("DE-3"))
         assertEquals("US", GeminiRegions.codeOfTag("US-11"))
         assertEquals("EU", GeminiRegions.codeOfTag("EU-0"))
+        // Новые стабильные теги: <CODE>-<hash8> из NodeId.
+        assertEquals("DE", GeminiRegions.codeOfTag("DE-a1b2c3d4"))
+        assertEquals("NL", GeminiRegions.codeOfTag("NL-0f3c9d21"))
+        assertEquals("EU", GeminiRegions.codeOfTag("EU-5b8c11aa"))
         assertEquals("", GeminiRegions.codeOfTag("node"))
+        assertEquals("", GeminiRegions.codeOfTag("a1b2c3d4"))
     }
 
     @Test

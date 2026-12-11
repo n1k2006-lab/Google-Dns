@@ -76,14 +76,44 @@ class ServerPickerStateTest {
     }
 
     @Test
-    fun favoriteAndCurrentAreReadBack() {
+    fun favoritesAndCurrentAreReadBack() {
         val state = ServerPickerState()
-        state.setFavorite("US-1")
+        state.setFavorites(linkedSetOf("US-1", "NL-2"))
         state.setCurrent("DE-0")
 
-        assertEquals("US-1", state.favorite())
+        assertEquals(listOf("US-1", "NL-2"), state.favorites().toList())
         val rows = state.rows("", now)
         assertTrue(rows.isEmpty())
+    }
+
+    @Test
+    fun blacklistedNodesAreKeptAndSortedLast() {
+        val state = ServerPickerState()
+        state.setServers(listOf(server("DE-0", 10), server("US-1", 20)))
+        state.setFavorites(setOf("US-1"))
+        state.setBlacklisted(setOf("DE-0"))
+
+        assertEquals(setOf("DE-0"), state.blacklisted())
+        val rows = state.rows("", now)
+
+        assertEquals(listOf("US-1", "DE-0"), rows.map { it.name })
+        assertTrue(rows.last().isBlacklisted)
+        assertEquals(ServerPickerModel.HIDDEN_BADGE, rows.last().badge)
+    }
+
+    @Test
+    fun favoritesAndBlacklistAreSnapshots() {
+        val state = ServerPickerState()
+        val favorites = linkedSetOf("US-1")
+        state.setFavorites(favorites)
+        favorites.add("DE-0")
+
+        val blacklisted = linkedSetOf("NL-2")
+        state.setBlacklisted(blacklisted)
+        blacklisted.add("DE-0")
+
+        assertEquals(setOf("US-1"), state.favorites())
+        assertEquals(setOf("NL-2"), state.blacklisted())
     }
 
     @Test

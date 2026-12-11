@@ -9,7 +9,22 @@ import java.util.Base64
 
 object SubscriptionParser {
 
-    data class ParseResult(val configJson: String, val nodeCount: Int)
+    /**
+     * @param nodeTags теги собранных узлов (`DE-a1b2c3d4`, `EU-…`) — по ним сервис
+     *   вычищает кэш стран от исчезнувших узлов, не теряя проверки оставшихся.
+     */
+    data class ParseResult(
+        val configJson: String,
+        val nodeCount: Int,
+        val nodeTags: List<String> = emptyList()
+    )
+
+    /** Узел из подписки до сборки JSON: строка VLESS, его страна и стабильный отпечаток. */
+    private data class NodeSource(
+        val line: String,
+        val serverKey: String,
+        val code: String?
+    )
 
     const val DEFAULT_DNS_ADDRESS = "1.1.1.1"
     const val ADGUARD_DNS_ADDRESS = "94.140.14.14"
@@ -54,8 +69,8 @@ object SubscriptionParser {
     ): ParseResult {
         val sources = resolveSources(primarySource, fallbacks)
 
-        val collected = LinkedHashSet<Pair<String, String>>()
-        val unknownLines = LinkedHashSet<String>()
+        val collected = LinkedHashSet<NodeSource>()
+        val unknownNodes = LinkedHashSet<NodeSource>()
         // Один и тот же сервер часто приходит из нескольких подписок с разными тегами.
         val seenServers = HashSet<String>()
         var lastError: Exception? = null
@@ -84,23 +99,17 @@ object SubscriptionParser {
                     // Дедупликация по полному «отпечатку» транспорта: один и тот же сервер,
                     // пришедший из разных подписок с разными тегами, остаётся один раз,
                     // а разные WS/gRPC-пути и SNI на том же порту считаются разными узлами.
-                    val serverKey = buildString {
-                        append(uri.uuid).append('|').append(uri.host).append(':').append(uri.port)
-                        append('|').append(uri.type)
-                        append('|').append(uri.sni)
-                        append('|').append(uri.path)
-                        append('|').append(uri.serviceName)
-                        append('|').append(uri.grpcMode)
-                        append('|').append(uri.authority)
-                        append('|').append(uri.security)
-                        append('|').append(uri.flow)
-                    }
+                    // Этот же отпечаток даёт стабильный тег узла (NodeId), поэтому порядок
+                    // серверов в подписке больше не влияет на имена в конфиге.
+                    val serverKey = serverKeyOf(uri)
                     if (!seenServers.add(serverKey)) continue
 
                     if (code == null) {
-                        if (unknownLines.size < MAX_UNKNOWN_NODES) unknownLines.add(line)
+                        if (unknownNodes.size < MAX_UNKNOWN_NODES) {
+                            unknownNodes.add(NodeSource(line, serverKey, null))
+                        }
                     } else {
-                        collected.add(code to line)
+                        collected.add(NodeSource(line, serverKey, code))
                     }
                 }
 
@@ -112,26 +121,33 @@ object SubscriptionParser {
 
         val outbounds = JSONArray()
         val nodeTags = JSONArray()
-
+        val tags = ArrayList<String>()
+        // Хэш из 8 символов практически не сталкивается, но два одинаковых тега сломали бы
+        // конфиг sing-box (tags должны быть уникальны) — второй такой узел просто пропускаем.
+        val usedTags = HashSet<String>()
         var index = 0
-        for ((code, line) in collected) {
+        for (source in collected) {
             if (index >= MAX_NODES) break
-            val tag = "$code-$index"
-            val node = parseVless(line, tag) ?: continue
+            val tag = NodeId.tag(source.code, source.serverKey)
+            if (!usedTags.add(tag)) continue
+            val node = parseVless(source.line, tag) ?: continue
             outbounds.put(node)
             nodeTags.put(tag)
+            tags.add(tag)
             index++
         }
 
         // Узлы без понятной страны — только если региональных совсем мало:
         // их выход может оказаться где угодно, поэтому держим их резервом.
         if (nodeTags.length() < MIN_REGION_NODES) {
-            for (line in unknownLines) {
+            for (source in unknownNodes) {
                 if (index >= MAX_NODES) break
-                val tag = "EU-$index"
-                val node = parseVless(line, tag) ?: continue
+                val tag = NodeId.tag(null, source.serverKey)
+                if (!usedTags.add(tag)) continue
+                val node = parseVless(source.line, tag) ?: continue
                 outbounds.put(node)
                 nodeTags.put(tag)
+                tags.add(tag)
                 index++
             }
         }
@@ -231,7 +247,23 @@ object SubscriptionParser {
             })
         }
 
-        return ParseResult(root.toString(), nodeTags.length())
+        return ParseResult(root.toString(), nodeTags.length(), tags)
+    }
+
+    /**
+     * «Отпечаток» сервера: всё, что влияет на фактическое соединение.
+     * Используется и для дедупликации, и как основа стабильного тега ([NodeId]).
+     */
+    private fun serverKeyOf(uri: VlessUri): String = buildString {
+        append(uri.uuid).append('|').append(uri.host).append(':').append(uri.port)
+        append('|').append(uri.type)
+        append('|').append(uri.sni)
+        append('|').append(uri.path)
+        append('|').append(uri.serviceName)
+        append('|').append(uri.grpcMode)
+        append('|').append(uri.authority)
+        append('|').append(uri.security)
+        append('|').append(uri.flow)
     }
 
     /**

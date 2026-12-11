@@ -3,6 +3,7 @@ package com.example.googleautotunnel
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -32,6 +33,30 @@ class SubscriptionParserTest {
 
     private fun node(index: Int, configJson: String): JSONObject =
         JSONObject(configJson).getJSONArray("outbounds").getJSONObject(index)
+
+    /** Стабильный тег узла: код страны и 8 hex-символов SHA-256 (см. NodeId). */
+    private val stableTag = Regex("^[A-Z]{2}-[0-9a-f]{8}$")
+
+    private fun assertStableTags(result: SubscriptionParser.ParseResult) {
+        assertTrue("в результате должны быть теги узлов", result.nodeTags.isNotEmpty())
+        for (tag in result.nodeTags) {
+            assertTrue("тег должен быть <CODE>-<hash8>, а не позиционным: $tag", stableTag.matches(tag))
+        }
+    }
+
+    private fun tagsWithCode(result: SubscriptionParser.ParseResult, code: String): List<String> =
+        result.nodeTags.filter { it.startsWith("$code-") }
+
+    /** Тег узла по порту из собранного конфига: страну в тесте знать не обязательно. */
+    private fun tagForPort(result: SubscriptionParser.ParseResult, port: Int): String {
+        val outbounds = JSONObject(result.configJson).getJSONArray("outbounds")
+        for (i in 0 until outbounds.length()) {
+            val obj = outbounds.getJSONObject(i)
+            if (obj.optInt("server_port", -1) == port) return obj.getString("tag")
+        }
+        fail("В конфиге нет узла с портом $port")
+        return ""
+    }
 
     @Test
     fun buildsConfigWithSecretProxyAuthAndIpv6() {
@@ -79,7 +104,12 @@ class SubscriptionParserTest {
 
         val proxy = outbounds.getJSONObject(2)
         assertEquals("vless", proxy.getString("type"))
-        assertEquals("PL-0", proxy.getString("tag"))
+        assertTrue(
+            "тег узла стабилен: <CODE>-<hash8>",
+            stableTag.matches(proxy.getString("tag"))
+        )
+        assertTrue("страна из комментария должна остаться в теге", proxy.getString("tag").startsWith("PL-"))
+        assertEquals(listOf(proxy.getString("tag")), result.nodeTags)
         assertEquals("example.com", proxy.getString("server"))
         assertEquals(443L, proxy.getInt("server_port").toLong())
         assertEquals(uuid, proxy.getString("uuid"))
@@ -118,7 +148,8 @@ class SubscriptionParserTest {
         )
 
         assertEquals(1L, result.nodeCount.toLong())
-        assertTrue(result.configJson.contains("PL-0"))
+        assertEquals(1, tagsWithCode(result, "PL").size)
+        assertStableTags(result)
     }
 
     @Test
@@ -179,7 +210,8 @@ class SubscriptionParserTest {
         val result = SubscriptionParser.fetchAndBuildConfig(raw)
 
         assertEquals(1L, result.nodeCount.toLong())
-        assertTrue(result.configJson.contains("PL-0"))
+        assertEquals(1, tagsWithCode(result, "PL").size)
+        assertStableTags(result)
     }
 
     @Test
@@ -218,8 +250,9 @@ class SubscriptionParserTest {
         )
 
         assertEquals(2L, result.nodeCount.toLong())
-        assertTrue(result.configJson.contains("DE-0"))
-        assertTrue(result.configJson.contains("JP-1"))
+        assertEquals(1, tagsWithCode(result, "DE").size)
+        assertEquals(1, tagsWithCode(result, "JP").size)
+        assertStableTags(result)
         assertFalse(result.configJson.contains("\"RU-"))
         assertFalse(result.configJson.contains("\"AF-"))
     }
@@ -232,7 +265,8 @@ class SubscriptionParserTest {
         val result = SubscriptionParser.fetchAndBuildConfig(hk)
 
         assertEquals(1L, result.nodeCount.toLong())
-        assertTrue(result.configJson.contains("HK-0"))
+        assertEquals(1, tagsWithCode(result, "HK").size)
+        assertStableTags(result)
     }
 
     @Test
@@ -248,10 +282,15 @@ class SubscriptionParserTest {
         )
         assertEquals(10L, withEnoughKnown.nodeCount.toLong())
         assertFalse(withEnoughKnown.configJson.contains("EU-"))
+        assertStableTags(withEnoughKnown)
 
         val onlyUnknown = SubscriptionParser.fetchAndBuildConfig(unknown)
         assertEquals(1L, onlyUnknown.nodeCount.toLong())
-        assertTrue(onlyUnknown.configJson.contains("EU-0"))
+        assertTrue(
+            "узел без страны получает EU-<hash8>",
+            stableTag.matches(onlyUnknown.nodeTags.single()) &&
+                onlyUnknown.nodeTags.single().startsWith("EU-")
+        )
     }
 
     @Test
@@ -288,7 +327,60 @@ class SubscriptionParserTest {
         val result = SubscriptionParser.fetchAndBuildConfig(listOf(ru, de).joinToString("\n"))
 
         assertEquals(1L, result.nodeCount.toLong())
-        assertTrue(result.configJson.contains("DE-0"))
+        assertEquals(1, tagsWithCode(result, "DE").size)
+        assertStableTags(result)
+    }
+
+    @Test
+    fun nodeTagsDoNotShiftWhenSubscriptionChanges() {
+        // Раньше тег был позиционным (DE-0, DE-1) и «съезжал» при любом изменении списка:
+        // кэш проверок и избранное начинали указывать на чужие серверы.
+        val deFirst = uri("type=tcp&security=tls&sni=example.com", remark = "🇩🇪 Frankfurt", port = 23001)
+        val deSecond = uri("type=tcp&security=tls&sni=example.com", remark = "🇩🇪 Berlin", port = 23002)
+        val nl = uri("type=tcp&security=tls&sni=example.com", remark = "🇳🇱 Amsterdam", port = 23003)
+        val added = uri("type=tcp&security=tls&sni=example.com", remark = "🇩🇪 Munich", port = 23004)
+
+        val before = SubscriptionParser.fetchAndBuildConfig(
+            listOf(deFirst, deSecond, nl).joinToString("\n")
+        )
+        // Провайдер добавил узел в начало подписки.
+        val after = SubscriptionParser.fetchAndBuildConfig(
+            listOf(added, deFirst, deSecond, nl).joinToString("\n")
+        )
+
+        assertEquals(tagForPort(before, 23001), tagForPort(after, 23001))
+        assertEquals(tagForPort(before, 23002), tagForPort(after, 23002))
+        assertEquals(tagForPort(before, 23003), tagForPort(after, 23003))
+        // Новый сервер получил свой ID, а не чужой «сдвинутый» номер.
+        assertNotEquals(tagForPort(after, 23001), tagForPort(after, 23004))
+        assertStableTags(before)
+        assertStableTags(after)
+    }
+
+    @Test
+    fun removingNodeKeepsTagsOfRemainingNodes() {
+        val first = uri("type=tcp&security=tls&sni=example.com", remark = "🇩🇪 Frankfurt", port = 23101)
+        val second = uri("type=tcp&security=tls&sni=example.com", remark = "🇵🇱 Warsaw", port = 23102)
+
+        val before = SubscriptionParser.fetchAndBuildConfig(listOf(first, second).joinToString("\n"))
+        val after = SubscriptionParser.fetchAndBuildConfig(second)
+
+        // Второй сервер остался в подписке — его тег обязан сохраниться.
+        assertEquals(tagForPort(before, 23102), tagForPort(after, 23102))
+    }
+
+    @Test
+    fun sameServerKeepsTagRegardlessOfRemark() {
+        // Отпечаток сервера не зависит от комментария: переименование узла в подписке
+        // не должно сбрасывать его избранное и кэш проверок.
+        val named = uri("type=tcp&security=tls&sni=example.com", remark = "🇩🇪 Frankfurt")
+        val renamed = uri("type=tcp&security=tls&sni=example.com", remark = "Germany premium node")
+
+        val first = SubscriptionParser.fetchAndBuildConfig(named)
+        val second = SubscriptionParser.fetchAndBuildConfig(renamed)
+
+        assertEquals(first.nodeTags.single(), second.nodeTags.single())
+        assertStableTags(first)
     }
 
     @Test

@@ -12,6 +12,9 @@ package com.example.googleautotunnel
  */
 object ServerPickerModel {
 
+    /** Метка узла из чёрного списка: он доступен вручную, но не участвует в автопереключении. */
+    const val HIDDEN_BADGE = "🙈 скрыт"
+
     /** Сервер из Clash API: тег-имя, подпись для человека и пинг из истории urltest. */
     data class Server(val name: String, val label: String, val delayMs: Int)
 
@@ -26,7 +29,9 @@ object ServerPickerModel {
         val badge: String,
         val dead: Boolean,
         val isCurrent: Boolean,
-        val isFavorite: Boolean
+        val isFavorite: Boolean,
+        /** Узел в чёрном списке: строка уходит в самый низ и получает метку «🙈 скрыт». */
+        val isBlacklisted: Boolean = false
     )
 
     /** Сводка по всем серверам (не по строкам, отфильтрованным поиском). */
@@ -40,19 +45,22 @@ object ServerPickerModel {
     )
 
     /**
-     * Порядок строк: активный узел, избранный, затем по метке статуса и пингу.
-     * На этом держится подпись «▶ / ⭐» в начале строки.
+     * Порядок строк: активный узел, избранные, затем по метке статуса и пингу.
+     * Узлы из чёрного списка всегда в самом низу: они видны, но не мешают выбору.
+     * На этом держится подпись «▶ / ⭐ / 🙈» в начале строки.
      */
     fun order(
         servers: List<Server>,
         current: String,
-        favorite: String,
+        favorites: Set<String>,
+        blacklisted: Set<String>,
         cache: Map<String, NodeCountryCache.Entry>,
         now: Long
     ): List<Server> = servers.sortedWith(
         compareBy(
+            { it.name in blacklisted },
             { it.name != current },
-            { it.name != favorite },
+            { it.name !in favorites },
             { NodeStatusView.rank(stateOf(it.name, cache, now)) },
             { it.delayMs <= 0 },
             { it.delayMs.coerceAtLeast(0) }
@@ -64,12 +72,14 @@ object ServerPickerModel {
      *
      * @param badge подпись статуса. Текст («⛔ не отвечает» для мёртвого узла или
      *   [NodeStatusView.badge]) задаёт Activity: строки интерфейса не должны
-     *   расползаться по моделям.
+     *   расползаться по моделям. Узел из чёрного списка всегда получает [HIDDEN_BADGE]:
+     *   иначе «🙈 скрыт» пришлось бы повторять в каждом вызове.
      */
     fun rows(
         servers: List<Server>,
         current: String,
-        favorite: String,
+        favorites: Set<String>,
+        blacklisted: Set<String>,
         dead: Set<String>,
         cache: Map<String, NodeCountryCache.Entry>,
         query: String,
@@ -80,16 +90,18 @@ object ServerPickerModel {
     ): List<Row> {
         val q = query.trim().lowercase()
         val result = ArrayList<Row>(servers.size)
-        for (server in order(servers, current, favorite, cache, now)) {
+        for (server in order(servers, current, favorites, blacklisted, cache, now)) {
             val isDead = server.name in dead
+            val isBlacklisted = server.name in blacklisted
             val row = Row(
                 name = server.name,
                 label = server.label,
                 delayMs = server.delayMs,
-                badge = badge(stateOf(server.name, cache, now), isDead),
+                badge = if (isBlacklisted) HIDDEN_BADGE else badge(stateOf(server.name, cache, now), isDead),
                 dead = isDead,
                 isCurrent = server.name == current,
-                isFavorite = server.name == favorite
+                isFavorite = server.name in favorites,
+                isBlacklisted = isBlacklisted
             )
             if (q.isNotEmpty() && !matches(row, q)) continue
             result.add(row)
