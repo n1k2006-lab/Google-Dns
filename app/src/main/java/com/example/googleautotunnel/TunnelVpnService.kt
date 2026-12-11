@@ -50,6 +50,8 @@ class TunnelVpnService : VpnService() {
         const val ACTION_UPDATE_MODE = "com.example.googleautotunnel.UPDATE_MODE"
         const val ACTION_PIN_NODE = "com.example.googleautotunnel.PIN_NODE"
         const val EXTRA_MANUAL = "manual"
+        /** ACTION_START от AppMonitorService: туннель поднят автоматически. */
+        const val EXTRA_STARTED_BY_MONITOR = "started_by_monitor"
         const val KEY_PIN_NODE = "pin_node"
         const val ACTION_TOGGLE_FAVORITE = "com.example.googleautotunnel.TOGGLE_FAVORITE"
         const val ACTION_SELECT_SERVER = "com.example.googleautotunnel.SELECT_SERVER"
@@ -152,6 +154,15 @@ class TunnelVpnService : VpnService() {
 
         @Volatile
         var isReady: Boolean = false
+            private set
+
+        /**
+         * Туннель поднял AppMonitorService, а не пользователь. Пока флаг true, монитор
+         * вправе выключить туннель при уходе из целевого приложения. Ручной старт или
+         * ручное переключение сервера сбрасывают флаг: такой туннель не гасим.
+         */
+        @Volatile
+        var startedByMonitor: Boolean = false
             private set
     }
 
@@ -301,7 +312,9 @@ class TunnelVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_START -> startTunnel()
+            ACTION_START -> startTunnel(
+                fromMonitor = intent.getBooleanExtra(EXTRA_STARTED_BY_MONITOR, false)
+            )
             ACTION_STOP -> stopTunnel()
             ACTION_SWITCH_SERVER ->
                 switchToNextServer(manual = intent.getBooleanExtra(EXTRA_MANUAL, false))
@@ -396,14 +409,18 @@ class TunnelVpnService : VpnService() {
         lastNetworkId = null
     }
 
-    private fun startTunnel() {
+    private fun startTunnel(fromMonitor: Boolean) {
         // Повторный ACTION_START (кнопка, плитка, виджет, уведомление) не должен поднимать
         // второй boxService: переход состояния делает только TunnelLifecycle, иначе второй
         // поток затирал ссылку на первый, а поток libbox оставался жить без владельца.
         val token: Int = lifecycle.beginStart() ?: run {
+            // Ручной старт уже работающего туннеля делает его «пользовательским»:
+            // монитор больше не должен выключать его по таймеру.
+            if (!fromMonitor) startedByMonitor = false
             AppLog.i(TAG, "Туннель уже запущен или запускается — повторный старт проигнорирован")
             return
         }
+        startedByMonitor = fromMonitor
         isRunning = true
         isReady = false
         ignoredNodes.clear()
@@ -526,6 +543,9 @@ class TunnelVpnService : VpnService() {
 
     private fun switchToNextServer(manual: Boolean) {
         if (!isRunning) return
+        // Пользователь переключил сервер сам — туннель больше не «автоматический»,
+        // и монитор приложений не должен его выключать.
+        if (manual) startedByMonitor = false
         if (!manual && isPinMode()) {
             AppLog.i(TAG, "Автопереключение отключено: сервер закреплён")
             return
@@ -567,6 +587,8 @@ class TunnelVpnService : VpnService() {
             Toast.makeText(applicationContext, "Сначала запустите туннель", Toast.LENGTH_SHORT).show()
             return
         }
+        // Ручной выбор сервера из списка: туннель становится «пользовательским».
+        startedByMonitor = false
         startForegroundNotification("Переключение на $nodeName...")
 
         Thread {
@@ -1877,10 +1899,12 @@ class TunnelVpnService : VpnService() {
         // они продолжали сетевые пробы, переключали узлы и показывали тосты «Проверяю регион».
         workers.cancelAll()
         if (!isRunning && boxService == null && tunInterface == null) {
+            startedByMonitor = false
             stopSelf()
             return
         }
         isRunning = false
+        startedByMonitor = false
         isReady = false
         unregisterSystemWatchers()
         stopPlatformInterfaceMonitor()
@@ -2452,11 +2476,20 @@ class TunnelVpnService : VpnService() {
                     if (failCount >= 2) {
                         failCount = 0
                         lastPingMs = -1
-                        try {
-                            startService(Intent(this, TunnelVpnService::class.java).apply {
-                                action = ACTION_SWITCH_SERVER
-                            })
-                        } catch (_: Exception) {}
+                        if (hasPhysicalInternet()) {
+                            try {
+                                startService(Intent(this, TunnelVpnService::class.java).apply {
+                                    action = ACTION_SWITCH_SERVER
+                                })
+                            } catch (_: Exception) {}
+                        } else {
+                            // Сеть только что переключилась (Wi-Fi ↔ 4G): сервер не виноват,
+                            // после восстановления связи пинги сами пойдут снова.
+                            AppLog.i(
+                                TAG,
+                                "Нет активной физической сети — переключение сервера пропущено"
+                            )
+                        }
                     }
                 }
 
@@ -2482,6 +2515,43 @@ class TunnelVpnService : VpnService() {
         proMonitorActive = false
         proMonitorThread?.interrupt()
         proMonitorThread = null
+    }
+
+    /**
+     * Есть ли активная физическая сеть с выходом в интернет.
+     *
+     * При смене Wi-Fi ↔ 4G IP-адрес пропадает на секунды, пинг через туннель падает,
+     * и раньше это выглядело как «сервер умер» — VPN переключал узел и рвал соединения.
+     * Перед автопереключением проверяем, что под VPN действительно есть живая сеть:
+     * [NetworkCapabilities.NET_CAPABILITY_INTERNET] + [NetworkCapabilities.NET_CAPABILITY_NOT_VPN]
+     * (то есть не сам VPN) и на API 23+ [NetworkCapabilities.NET_CAPABILITY_VALIDATED].
+     *
+     * Смотрим все сети, а не `activeNetwork`: пока VPN поднят, активной сетью как раз
+     * является VPN, у которой нет NOT_VPN.
+     */
+    private fun hasPhysicalInternet(): Boolean {
+        val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val networks = try {
+            cm.allNetworks
+        } catch (_: Exception) {
+            return false
+        }
+        for (network in networks) {
+            val caps = try {
+                cm.getNetworkCapabilities(network)
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            ) {
+                continue
+            }
+            return true
+        }
+        return false
     }
 }
 

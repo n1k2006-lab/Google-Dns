@@ -2,6 +2,7 @@ package com.example.googleautotunnel
 
 import android.content.Context
 import java.util.UUID
+import kotlin.math.abs
 
 object Prefs {
     private const val PREF_NAME = "auto_tunnel_prefs"
@@ -13,6 +14,13 @@ object Prefs {
     private const val KEY_NODE_COUNT = "last_node_count"
     private const val KEY_CLASH_SECRET = "clash_secret"
     private const val KEY_BATTERY_PROMPT_DONE = "battery_prompt_done"
+    private const val KEY_MONITOR_STOP_DELAY_SEC = "monitor_stop_delay_sec"
+
+    /** Пресеты задержки автоотключения VPN после ухода из целевого приложения. */
+    val MONITOR_STOP_DELAY_SEC_PRESETS = intArrayOf(5, 15, 30, 60)
+
+    /** Задержка по умолчанию: полминуты хватает, чтобы переключиться между окнами. */
+    const val DEFAULT_MONITOR_STOP_DELAY_SEC = 30
 
     const val MODE_V2RAYNG = "v2rayng"
     const val MODE_BUILTIN = "builtin"
@@ -53,6 +61,32 @@ object Prefs {
     fun setTargetPackages(context: Context, rawText: String) {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit().putString(KEY_PACKAGES, rawText).apply()
+    }
+
+    /**
+     * Задержка автоотключения VPN после ухода из целевого приложения, в секундах.
+     * Хранится только один из пресетов [MONITOR_STOP_DELAY_SEC_PRESETS]: старое или
+     * случайное значение приводится к ближайшему, чтобы туннель не гас мгновенно.
+     */
+    fun getMonitorStopDelaySec(context: Context): Int =
+        normalizeMonitorStopDelaySec(
+            context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                .getInt(KEY_MONITOR_STOP_DELAY_SEC, DEFAULT_MONITOR_STOP_DELAY_SEC)
+        )
+
+    fun setMonitorStopDelaySec(context: Context, sec: Int) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit().putInt(KEY_MONITOR_STOP_DELAY_SEC, normalizeMonitorStopDelaySec(sec)).apply()
+    }
+
+    /** Та же задержка в миллисекундах — для Handler.postDelayed в AppMonitorService. */
+    fun getMonitorStopDelayMs(context: Context): Long = getMonitorStopDelaySec(context) * 1000L
+
+    /** Ближайший допустимый пресет задержки (5/15/30/60 секунд). */
+    fun normalizeMonitorStopDelaySec(sec: Int): Int {
+        if (sec in MONITOR_STOP_DELAY_SEC_PRESETS) return sec
+        return MONITOR_STOP_DELAY_SEC_PRESETS.toList().minByOrNull { abs(it - sec) }
+            ?: DEFAULT_MONITOR_STOP_DELAY_SEC
     }
 
     fun getProxyUri(context: Context): String {
