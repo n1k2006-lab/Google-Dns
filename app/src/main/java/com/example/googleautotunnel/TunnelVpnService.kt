@@ -31,6 +31,7 @@ import io.nekohasekai.libbox.SetupOptions
 import org.json.JSONObject
 import java.io.File
 import java.io.InputStream
+import java.lang.reflect.Proxy
 import java.net.Authenticator
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
