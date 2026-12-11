@@ -31,7 +31,6 @@ import io.nekohasekai.libbox.SetupOptions
 import org.json.JSONObject
 import java.io.File
 import java.io.InputStream
-import java.lang.reflect.Proxy
 import java.net.Authenticator
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
@@ -155,9 +154,18 @@ class TunnelVpnService : VpnService() {
             private set
     }
 
+    @Volatile
     private var boxService: BoxService? = null
+    @Volatile
     private var tunInterface: ParcelFileDescriptor? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    /**
+     * Публикация ресурсов и остановка идут под одним замком: иначе STOP, попавший ровно
+     * между `markRunning()` и `boxService = service`, закрывал бы пустую ссылку, а поток
+     * запуска оставлял работающий libbox без владельца.
+     */
+    private val resourceLock = Any()
 
     private var screenReceiverRegistered = false
     private var networkCallbackRegistered = false
@@ -170,6 +178,13 @@ class TunnelVpnService : VpnService() {
      * [stopTunnel] их прерывает, поэтому после выключения VPN ни одна проба не продолжается.
      */
     private val workers = BackgroundWorkers()
+
+    /**
+     * Переходы «старт/стоп» атомарны: см. [TunnelLifecycle]. Без него быстрые
+     * ACTION_START/ACTION_STOP из кнопки, плитки, виджета и уведомления перекрывали
+     * `boxService`/`tunInterface` и оставляли работающий libbox без владельца.
+     */
+    private val lifecycle = TunnelLifecycle()
 
     private var platformInterfaceListener: Any? = null
     private var platformInterfaceCallback: ConnectivityManager.NetworkCallback? = null
@@ -381,16 +396,22 @@ class TunnelVpnService : VpnService() {
     }
 
     private fun startTunnel() {
-        if (isRunning) return
+        // Повторный ACTION_START (кнопка, плитка, виджет, уведомление) не должен поднимать
+        // второй boxService: переход состояния делает только TunnelLifecycle, иначе второй
+        // поток затирал ссылку на первый, а поток libbox оставался жить без владельца.
+        val token: Int = lifecycle.beginStart() ?: run {
+            AppLog.i(TAG, "Туннель уже запущен или запускается — повторный старт проигнорирован")
+            return
+        }
         isRunning = true
         isReady = false
         ignoredNodes.clear()
         registerSystemWatchers()
         installLocalProxyAuth()
-        val fav = getFavoriteNode()
-        if (fav.isNotEmpty()) {
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString("last_node", fav).apply()
-        } // sync-favorite-on-start
+        // last_node и favorite_node приводим к одному узлу до чтения конфига: иначе
+        // шторка и список серверов показывают разные «текущие» серверы (а после
+        // «Обновить базу» избранным остаётся тег из старой подписки).
+        syncNodePrefsOnStart()
         startForegroundNotification("Запуск туннеля...")
         startProMonitor()
         TunnelTileService.requestUpdate(this)
@@ -436,6 +457,13 @@ class TunnelVpnService : VpnService() {
                     nodeCount = result.nodeCount
                 }
 
+                // Пока грузили подписку и собирали конфиг, VPN могли выключить:
+                // поднимать libbox уже не нужно.
+                if (lifecycle.isStale(token)) {
+                    AppLog.i(TAG, "Запуск отменён остановкой VPN")
+                    return@Thread
+                }
+
                 val setupOptions = SetupOptions().apply {
                     basePath = filesDir.path
                     workingPath = filesDir.path
@@ -446,8 +474,29 @@ class TunnelVpnService : VpnService() {
                 Libbox.setup(setupOptions)
 
                 val platformInterface = createPlatformProxy()
-                boxService = Libbox.newService(configJson, platformInterface)
-                boxService?.start()
+                val service = Libbox.newService(configJson, platformInterface)
+                // STOP мог прийти, пока libbox создавался: сервис не публикуем, а закрываем,
+                // иначе он остался бы работать без единого владельца (утечка потоков лишнего
+                // туннеля и второй TUN на тот же адрес).
+                val published = synchronized(resourceLock) {
+                    if (!lifecycle.markRunning(token)) {
+                        false
+                    } else {
+                        boxService = service
+                        true
+                    }
+                }
+                if (!published) {
+                    try {
+                        service.close()
+                    } catch (e: Exception) {
+                        AppLog.w(TAG, "Не удалось закрыть невостребованный boxService", e)
+                    }
+                    stopPlatformInterfaceMonitor()
+                    AppLog.i(TAG, "Запуск отменён остановкой VPN")
+                    return@Thread
+                }
+                service.start()
 
                 isReady = true
                 startForegroundNotification(
@@ -549,7 +598,7 @@ class TunnelVpnService : VpnService() {
         workers.start(WORKER_COUNTRY_SYNC) {
             try {
                 val savedNode = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                    .getString("last_node", null)
+                    .getString(NodeSelection.KEY_LAST_NODE, null)
 
                 for (attempt in 1..6) {
                     // Первую попытку делаем сразу: иначе urltest успевает увести на другой узел.
@@ -570,7 +619,7 @@ class TunnelVpnService : VpnService() {
                         clashDelete("/connections")
                         getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                             .edit()
-                            .putString("last_node", nodeTag)
+                            .putString(NodeSelection.KEY_LAST_NODE, nodeTag)
                             .apply()
                         AppLog.i(TAG, "Сервер закреплён: $nodeTag")
                     }
@@ -738,7 +787,9 @@ class TunnelVpnService : VpnService() {
         if (isCancelled()) return
         clashPut("/proxies/proxy", JSONObject().put("name", node).toString())
         clashDelete("/connections")
-        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString("last_node", node).apply()
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+            .putString(NodeSelection.KEY_LAST_NODE, node)
+            .apply()
         // Даём sing-box пересоздать соединения, иначе проба уйдёт через прежний узел.
         try {
             Thread.sleep(WARMUP_DELAY_MS)
@@ -764,13 +815,25 @@ class TunnelVpnService : VpnService() {
                 readTimeout = timeoutMs
                 requestMethod = "GET"
                 setRequestProperty("User-Agent", "GoogleAutoTunnel")
+                // Авторизация локального прокси — на каждом запросе. Полагаться только на
+                // глобальный Authenticator нельзя: он один на процесс, срабатывает лишь
+                // после 407 (лишний круг запросов), а для HTTPS (CONNECT) может не
+                // вызываться вовсе — проба молча получала «HTTP 407».
+                LocalProxyAuth.authorize(
+                    this,
+                    SubscriptionParser.LOCAL_PROXY_USER,
+                    localProxyPasswordValue()
+                )
             }
             try {
                 val code = conn.responseCode
                 if (code in 200..299) {
                     conn.inputStream.bufferedReader().use { it.readText() }
                 } else {
-                    lastProbeError = "HTTP $code ($url)"
+                    lastProbeError = when (code) {
+                        407 -> "локальный прокси требует авторизацию (HTTP 407)"
+                        else -> "HTTP $code ($url)"
+                    }
                     null
                 }
             } finally {
@@ -957,6 +1020,12 @@ class TunnelVpnService : VpnService() {
                 setRequestProperty("Accept-Language", "en-US,en;q=0.9")
                 setRequestProperty("Accept", "text/html,application/xhtml+xml")
                 setRequestProperty("Accept-Encoding", "identity")
+                // Без этого заголовка sing-box отвечает 407 и вердикт всегда UNKNOWN.
+                LocalProxyAuth.authorize(
+                    this,
+                    SubscriptionParser.LOCAL_PROXY_USER,
+                    localProxyPasswordValue()
+                )
             }
             try {
                 val code = conn.responseCode
@@ -1085,7 +1154,9 @@ class TunnelVpnService : VpnService() {
                 NodeCountryCache.markTrusted(entries, node, country, System.currentTimeMillis())
                 saveCountryCache(entries)
             }
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString("last_node", node).apply()
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                .putString(NodeSelection.KEY_LAST_NODE, node)
+                .apply()
             showNodeStatus(node, country, 0, GeminiRegions.Status.OK, pageVerified = true)
             AppLog.i(TAG, "Узел помечен доверенным: $node (${country ?: "?"})")
             toast("Сервер доверенный: Gemini здесь работает (30 дней)")
@@ -1312,7 +1383,9 @@ class TunnelVpnService : VpnService() {
     /** Запоминает выбранный узел и показывает страну в шторке. */
     private fun finishGeminiPick(node: String, country: String?, delay: Int, pageVerified: Boolean) {
         ignoredNodes.clear()
-        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString("last_node", node).apply()
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+            .putString(NodeSelection.KEY_LAST_NODE, node)
+            .apply()
         showNodeStatus(node, country, delay, GeminiRegions.Status.OK, pageVerified)
         AppLog.i(TAG, "Выбран узел для Gemini: $node (${country ?: "?"}, страница: $pageVerified)")
         refreshPickerIfVisible()
@@ -1395,14 +1468,24 @@ class TunnelVpnService : VpnService() {
         return result
     }
 
+    /**
+     * Соединение с локальным Clash API (`127.0.0.1:9090`).
+     *
+     * `Proxy.NO_PROXY` обязателен: если в системе задан прокси (или он остался от другого
+     * приложения/профиля), запрос к localhost уходил бы через него и вместо JSON приходила
+     * ошибка прокси — «Clash API недоступен», хотя sing-box работает.
+     */
+    private fun openClashConnection(path: String): HttpURLConnection =
+        URL("$CLASH_API_BASE$path").openConnection(NetProxy.NO_PROXY) as HttpURLConnection
+
     /** Задержка конкретного узла через Clash API; -1, если узел не ответил. */
     private fun clashDelay(node: String): Int {
         return try {
             val encoded = ClashApiPath.encodeSegment(node)
-            val conn = (URL(
-                "$CLASH_API_BASE/proxies/$encoded/delay?timeout=$DELAY_TIMEOUT_MS" +
+            val conn = openClashConnection(
+                "/proxies/$encoded/delay?timeout=$DELAY_TIMEOUT_MS" +
                     "&url=http://www.gstatic.com/generate_204"
-            ).openConnection() as HttpURLConnection).apply {
+            ).apply {
                 connectTimeout = DELAY_TIMEOUT_MS + 1_000
                 readTimeout = DELAY_TIMEOUT_MS + 1_000
                 requestMethod = "GET"
@@ -1442,7 +1525,7 @@ class TunnelVpnService : VpnService() {
 
     private fun clashGet(path: String): String? {
         return try {
-            val conn = (URL("$CLASH_API_BASE$path").openConnection() as HttpURLConnection).apply {
+            val conn = openClashConnection(path).apply {
                 connectTimeout = 2000
                 readTimeout = 2000
                 requestMethod = "GET"
@@ -1458,7 +1541,7 @@ class TunnelVpnService : VpnService() {
 
     private fun clashPut(path: String, body: String) {
         try {
-            val conn = (URL("$CLASH_API_BASE$path").openConnection() as HttpURLConnection).apply {
+            val conn = openClashConnection(path).apply {
                 connectTimeout = 2000
                 readTimeout = 2000
                 requestMethod = "PUT"
@@ -1475,7 +1558,7 @@ class TunnelVpnService : VpnService() {
 
     private fun clashDelete(path: String) {
         try {
-            val conn = (URL("$CLASH_API_BASE$path").openConnection() as HttpURLConnection).apply {
+            val conn = openClashConnection(path).apply {
                 connectTimeout = 2000
                 readTimeout = 2000
                 requestMethod = "DELETE"
@@ -1647,21 +1730,64 @@ class TunnelVpnService : VpnService() {
         }
     }
 
+    /**
+     * Пароль локального прокси (он же секрет Clash API). Кэшируем: иначе
+     * SharedPreferences читались бы на каждый запрос пробы (см. [fetchThroughLocalProxy]).
+     */
+    @Volatile
+    private var localProxyPassword: String = ""
+
+    /**
+     * Включает Basic-авторизацию локального прокси.
+     *
+     * Глобальный `Authenticator` — только подстраховка: он один на процесс, срабатывает
+     * после ответа 407 и его может перетереть другой код. Поэтому основной путь —
+     * заголовок `Proxy-Authorization` на каждом запросе ([LocalProxyAuth]).
+     */
     private fun installLocalProxyAuth() {
-        val password = Prefs.getClashSecret(this)
+        localProxyPassword = Prefs.getClashSecret(this)
         try {
             Authenticator.setDefault(object : Authenticator() {
                 override fun getPasswordAuthentication(): PasswordAuthentication? {
                     if (requestorType != Authenticator.RequestorType.PROXY) return null
                     return PasswordAuthentication(
                         SubscriptionParser.LOCAL_PROXY_USER,
-                        password.toCharArray()
+                        localProxyPasswordValue().toCharArray()
                     )
                 }
             })
         } catch (e: Exception) {
             AppLog.w(TAG, "Не удалось включить авторизацию локального прокси", e)
         }
+    }
+
+    /** Пароль для `Proxy-Authorization`; если кэш пуст — читаем prefs на месте. */
+    private fun localProxyPasswordValue(): String {
+        val cached = localProxyPassword
+        if (cached.isNotEmpty()) return cached
+        val fresh = Prefs.getClashSecret(this)
+        localProxyPassword = fresh
+        return fresh
+    }
+
+    /**
+     * `last_node` и `favorite_node` должны указывать на один узел.
+     *
+     * Приложение меняет избранное звёздочкой, сервис — `last_node` при каждом
+     * переключении. Если ключи разъедутся, шторка покажет один сервер, а список
+     * в приложении — другой. Согласуем при старте: избранный узел важнее последнего.
+     */
+    private fun syncNodePrefsOnStart() {
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val lastNode = prefs.getString(NodeSelection.KEY_LAST_NODE, null)
+        val favorite = getFavoriteNode()
+        val preferred = NodeSelection.preferredOnStart(lastNode, favorite)
+        if (preferred.isEmpty() || preferred == lastNode) return
+        prefs.edit().putString(NodeSelection.KEY_LAST_NODE, preferred).apply()
+        AppLog.i(
+            TAG,
+            "Узел на старте: $preferred (last_node=${lastNode ?: "—"}, favorite=${favorite.ifEmpty { "—" }})"
+        )
     }
 
     /** Пакеты из настроек, которые реально установлены на устройстве. */
@@ -1686,11 +1812,16 @@ class TunnelVpnService : VpnService() {
 
     private fun openTunInterface(): Int {
         // libbox может пересоздать TUN: прежний дескриптор закрываем, иначе утечка fd.
+        // Обмен идёт под общим замком — stopTunnel() не должен «потерять» дескриптор.
+        val previous = synchronized(resourceLock) {
+            val old = tunInterface
+            tunInterface = null
+            old
+        }
         try {
-            tunInterface?.close()
+            previous?.close()
         } catch (_: Exception) {
         }
-        tunInterface = null
 
         // DNS VPN-интерфейса должен совпадать с DNS в конфиге sing-box (patchDnsForAdBlock):
         // при включённом AdGuard часть запросов иначе уходила бы в обычный резолвер.
@@ -1729,11 +1860,17 @@ class TunnelVpnService : VpnService() {
             }
         }
 
-        tunInterface = builder.establish() ?: throw IllegalStateException("Нет VPN-разрешения")
-        return tunInterface!!.fd
+        val established = builder.establish() ?: throw IllegalStateException("Нет VPN-разрешения")
+        // Публикуем дескриптор под общим замком: stopTunnel() должен видеть либо
+        // уже готовый TUN, либо ни одного (тогда закрывать нечего).
+        synchronized(resourceLock) { tunInterface = established }
+        return established.fd
     }
 
     private fun stopTunnel() {
+        // Токен остановки: если за время закрытия ресурсов пользователь успел нажать
+        // «Старт», stopSelf() нового сервиса не касается (иначе VPN гас сразу после старта).
+        val stopToken = lifecycle.beginStop()
         // Прерываем фоновые потоки до всех проверок: скан (scanThread), переключение сервера
         // (switchThread) и синхронизацию страны (countrySyncThread). Иначе после выключения VPN
         // они продолжали сетевые пробы, переключали узлы и показывали тосты «Проверяю регион».
@@ -1752,10 +1889,16 @@ class TunnelVpnService : VpnService() {
         TunnelTileService.requestUpdate(this)
         TunnelWidgetProvider.requestUpdate(this)
 
-        val serviceToClose = boxService
-        val tunToClose = tunInterface
-        boxService = null
-        tunInterface = null
+        // Забираем ресурсы под тем же замком, под которым их публикует запуск:
+        // либо здесь уже лежит готовый boxService, либо запуск увидит, что устарел.
+        val toClose = synchronized(resourceLock) {
+            val resources = boxService to tunInterface
+            boxService = null
+            tunInterface = null
+            resources
+        }
+        val serviceToClose = toClose.first
+        val tunToClose = toClose.second
 
         Thread {
             try {
@@ -1768,7 +1911,11 @@ class TunnelVpnService : VpnService() {
             } catch (e: Exception) {
                 AppLog.e(TAG, "Ошибка закрытия TUN", e)
             }
-            stopSelf()
+            if (lifecycle.isCurrent(stopToken)) {
+                stopSelf()
+            } else {
+                AppLog.i(TAG, "Туннель запустили заново — сервис не останавливаем")
+            }
         }.start()
     }
 
@@ -2132,7 +2279,7 @@ class TunnelVpnService : VpnService() {
                 } else {
                     prefs.edit()
                         .putString(KEY_FAVORITE_NODE, current)
-                        .putString("last_node", current)
+                        .putString(NodeSelection.KEY_LAST_NODE, current)
                         .apply()
                     val starred = if (lastNotifText.startsWith("★ ")) lastNotifText else "★ $lastNotifText"
                     startForegroundNotification(starred)
@@ -2159,20 +2306,18 @@ class TunnelVpnService : VpnService() {
     /**
      * Подменяет DNS-сервер в готовом конфиге, не изменяя файл кэша:
      * иначе фоновая докачка конфига возвращала бы обычный DNS и AdGuard «отключался» сам.
+     *
+     * Разбор идёт через [ConfigDnsPatcher]: строковая замена адреса попадала в любые
+     * совпадения (`remark`, `sni`, `path`) и делала конфиг невалидным — sing-box
+     * отвергал его целиком, и VPN не запускался.
      */
-    private fun patchDnsForAdBlock(configJson: String): String {
-        return if (isAdBlockDnsEnabled()) {
-            configJson.replace(
-                "\"${SubscriptionParser.DEFAULT_DNS_ADDRESS}\"",
-                "\"${SubscriptionParser.ADGUARD_DNS_ADDRESS}\""
-            )
-        } else {
-            configJson.replace(
-                "\"${SubscriptionParser.ADGUARD_DNS_ADDRESS}\"",
-                "\"${SubscriptionParser.DEFAULT_DNS_ADDRESS}\""
-            )
-        }
-    }
+    private fun patchDnsForAdBlock(configJson: String): String =
+        ConfigDnsPatcher.patch(
+            configJson = configJson,
+            defaultDns = SubscriptionParser.DEFAULT_DNS_ADDRESS,
+            adBlockDns = SubscriptionParser.ADGUARD_DNS_ADDRESS,
+            adBlock = isAdBlockDnsEnabled()
+        )
 
     /** Суммарный трафик туннеля из Clash API: upload и download в байтах. */
     private fun clashTrafficTotals(): Pair<Long, Long>? {
@@ -2282,11 +2427,12 @@ class TunnelVpnService : VpnService() {
                 tick++
                 if (tick % 5 == 0 && screenOn) {
                     try {
-                        val url = java.net.URL(
-                            "$CLASH_API_BASE/proxies/proxy/delay?timeout=3000" +
+                        // Прямое соединение с Clash API: системный прокси не должен
+                        // перехватывать запрос к 127.0.0.1:9090.
+                        val conn = openClashConnection(
+                            "/proxies/proxy/delay?timeout=3000" +
                                 "&url=http://www.gstatic.com/generate_204"
                         )
-                        val conn = url.openConnection() as java.net.HttpURLConnection
                         conn.connectTimeout = 3500
                         conn.readTimeout = 3500
                         clashAuthorization(conn)

@@ -28,6 +28,9 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val CLASH_API = "http://127.0.0.1:9090"
+
+        /** Метка узла, который не ответил на пинг: он всё равно не подключится. */
+        private const val DEAD_BADGE = "⛔ не отвечает"
     }
 
     private lateinit var binding: ActivityMainBinding
@@ -209,11 +212,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshNodeBase() {
         File(filesDir, TunnelVpnService.CACHE_FILE_NAME).delete()
-        tunnelPrefs().edit()
-            .remove("last_node")
-            // Теги узлов после обновления подписки укажут на другие IP — кэш стран невалиден.
-            .remove(TunnelVpnService.KEY_NODE_COUNTRY_CACHE)
-            .apply()
+        // Теги узлов после обновления подписки укажут на другие IP — кэш стран невалиден.
+        // last_node и favorite_node сбрасываем вместе: иначе избранным остаётся узел
+        // из старой подписки, при старте туннеля он же пишется в last_node, и шторка
+        // со списком серверов показывают разные «текущие» узлы.
+        val editor = tunnelPrefs().edit()
+        for (key in NodeSelection.keysToResetOnRefresh(TunnelVpnService.KEY_FAVORITE_NODE)) {
+            editor.remove(key)
+        }
+        editor.remove(TunnelVpnService.KEY_NODE_COUNTRY_CACHE).apply()
         Toast.makeText(this, "Кэш серверов очищен. Перезапустите VPN.", Toast.LENGTH_SHORT).show()
         if (TunnelVpnService.isRunning) {
             startService(Intent(this, TunnelVpnService::class.java).apply {
@@ -322,8 +329,13 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        // Избранный узел: меняется звёздочкой прямо в списке, поэтому var (а не val).
-        var favorite = tunnelPrefs().getString(TunnelVpnService.KEY_FAVORITE_NODE, "") ?: ""
+        // Всё состояние списка живёт в ServerPickerState: список заполняет фоновый поток
+        // Clash API, задержки приходят из пула пингов, кэш стран перечитывает Handler,
+        // а читает всё UI-поток. Раньше это были локальные var без синхронизации.
+        val state = ServerPickerState()
+        state.setFavorite(
+            tunnelPrefs().getString(TunnelVpnService.KEY_FAVORITE_NODE, "").orEmpty()
+        )
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -352,41 +364,31 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(legend)
 
-        // (name, baseLabel, delayMs) — метку статуса рисуем при каждом обновлении.
-        val servers = mutableListOf<Triple<String, String, Int>>()
-        // Узлы, не ответившие на пинг: показываем «⛔ не отвечает», а не пустое место.
-        val deadNodes = mutableSetOf<String>()
-        var currentName = ""
-        var loaded = false
-        var pinging = false
+        // Последний отрисованный набор строк: если данные не изменились, View не трогаем.
+        var renderedRows: List<ServerPickerModel.Row>? = null
         var autoPingStarted = false
+        var dialogRef: AlertDialog? = null
         var triggerAutoPing: () -> Unit = {}
         // Переключение избранного: реализация ниже, после renderList (иначе в Kotlin
         // не сослаться на объявленную позже локальную функцию).
         var toggleFavorite: (String, String) -> Unit = { _, _ -> }
-        var dialogRef: AlertDialog? = null
-        var cacheSnapshot: Map<String, NodeCountryCache.Entry> = emptyMap()
+
+        /** Диалог могли закрыть, пока шёл фоновый запрос: View уже нет, трогать нельзя. */
+        fun isAlive(): Boolean = !isFinishing && !isDestroyed
+
+        fun currentQuery(): String = searchBox.text?.toString() ?: ""
 
         fun refreshCacheSnapshot() {
-            cacheSnapshot = NodeCountryCache.parse(
-                tunnelPrefs().getString(TunnelVpnService.KEY_NODE_COUNTRY_CACHE, null)
-            )
-        }
-
-        fun stateOf(name: String): NodeStatusView.State =
-            NodeStatusView.of(name, cacheSnapshot[name], System.currentTimeMillis())
-
-        fun resortServers() {
-            servers.sortWith(
-                compareBy<Triple<String, String, Int>>(
-                    { it.first != currentName },
-                    { it.first != favorite },
-                    { NodeStatusView.rank(stateOf(it.first)) },
-                    { it.third <= 0 },
-                    { it.third.coerceAtLeast(0) }
+            state.setCache(
+                NodeCountryCache.parse(
+                    tunnelPrefs().getString(TunnelVpnService.KEY_NODE_COUNTRY_CACHE, null)
                 )
             )
         }
+
+        /** Метка строки: мёртвый узел важнее любого вердикта Gemini. */
+        fun badgeOf(status: NodeStatusView.State, dead: Boolean): String =
+            if (dead) DEAD_BADGE else NodeStatusView.badge(status)
 
         fun switchToServer(name: String, label: String) {
             startService(Intent(this@MainActivity, TunnelVpnService::class.java).apply {
@@ -410,55 +412,35 @@ class MainActivity : AppCompatActivity() {
         }
 
         fun renderList(query: String) {
+            // Один снимок состояния под блокировкой: строки уже отсортированы и отфильтрованы.
+            val rows = state.rows(query, System.currentTimeMillis()) { status, dead ->
+                badgeOf(status, dead)
+            }
+            // Данные не изменились — не пересоздаём до 80 View каждые 2 секунды: иначе
+            // список дёргается, прокрутка сбрасывается, а мусор копится быстрее.
+            if (rows == renderedRows) return
+            renderedRows = rows
             listLayout.removeAllViews()
-            val q = query.trim().lowercase()
-            var okCount = 0
-            var blockedCount = 0
-            var unknownCount = 0
-            var delaySum = 0
-            var delayCount = 0
-            for ((name, baseLabel, delay) in servers) {
-                val state = stateOf(name)
-                when (state.status) {
-                    GeminiRegions.Status.OK -> okCount++
-                    GeminiRegions.Status.UNSUPPORTED -> blockedCount++
-                    GeminiRegions.Status.UNKNOWN -> unknownCount++
-                }
-                if (delay > 0) {
-                    delaySum += delay
-                    delayCount++
-                }
-                val dead = name in deadNodes
-                // Мёртвому узлу метка Gemini не нужна: он всё равно не подключится.
-                val badge = if (dead) "⛔ не отвечает" else NodeStatusView.badge(state)
-                val fullLabel = "$baseLabel · $badge"
-                if (q.isNotEmpty() &&
-                    !fullLabel.lowercase().contains(q) &&
-                    !name.lowercase().contains(q)
-                ) {
-                    continue
-                }
-                val isCurrent = name == currentName
-                val isFav = name == favorite
+            for (row in rows) {
                 val prefix = when {
-                    isCurrent && isFav -> "▶ ⭐ "
-                    isCurrent -> "▶ "
-                    isFav -> "⭐ "
+                    row.isCurrent && row.isFavorite -> "▶ ⭐ "
+                    row.isCurrent -> "▶ "
+                    row.isFavorite -> "⭐ "
                     else -> "     "
                 }
-                val delayStr = if (delay > 0) " · ${delay} мс" else ""
+                val delayStr = if (row.delayMs > 0) " · ${row.delayMs} мс" else ""
 
-                val row = LinearLayout(this).apply {
+                val rowLayout = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = android.view.Gravity.CENTER_VERTICAL
                 }
                 val tv = TextView(this).apply {
-                    text = "$prefix$fullLabel$delayStr"
+                    text = "$prefix${row.label} · ${row.badge}$delayStr"
                     textSize = 16f
                     setPadding(16, 28, 8, 28)
-                    setOnClickListener { switchToServer(name, baseLabel) }
+                    setOnClickListener { switchToServer(row.name, row.label) }
                     setOnLongClickListener {
-                        switchToServer(name, baseLabel)
+                        switchToServer(row.name, row.label)
                         true
                     }
                 }
@@ -467,27 +449,40 @@ class MainActivity : AppCompatActivity() {
                     text = "✅"
                     textSize = 20f
                     setPadding(16, 20, 20, 20)
-                    contentDescription = "Доверять серверу $name"
-                    setOnClickListener { trustServer(name, baseLabel) }
+                    contentDescription = "Доверять серверу ${row.name}"
+                    setOnClickListener { trustServer(row.name, row.label) }
                 }
                 // «Звёздочка»: избранный узел всегда идёт вторым (сразу после активного)
                 // и поднимается при старте туннеля.
                 val star = TextView(this).apply {
-                    text = if (isFav) "⭐" else "☆"
+                    text = if (row.isFavorite) "⭐" else "☆"
                     textSize = 20f
                     setPadding(16, 20, 0, 20)
-                    contentDescription = if (isFav) "Убрать из избранного $name" else "В избранное $name"
-                    setOnClickListener { toggleFavorite(name, baseLabel) }
+                    contentDescription = if (row.isFavorite) {
+                        "Убрать из избранного ${row.name}"
+                    } else {
+                        "В избранное ${row.name}"
+                    }
+                    setOnClickListener { toggleFavorite(row.name, row.label) }
                 }
-                row.addView(tv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                row.addView(star)
-                row.addView(trust)
-                listLayout.addView(row)
+                rowLayout.addView(
+                    tv,
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                )
+                rowLayout.addView(star)
+                rowLayout.addView(trust)
+                listLayout.addView(rowLayout)
             }
-            // Сводка: сколько серверов реально работает с Gemini и какой средний пинг.
-            val avg = if (delayCount > 0) " · средний пинг ${delaySum / delayCount} мс" else ""
-            legend.text = "Проверено страницей gemini.google.com: ✅ $okCount · " +
-                "🚫 $blockedCount · ❔ $unknownCount$avg · ⛔ ${deadNodes.size} из ${servers.size}\n" +
+            // Сводка считается по всему списку, а не по строкам после фильтра.
+            val summary = state.summary(System.currentTimeMillis())
+            val avg = if (summary.averageDelayMs > 0) {
+                " · средний пинг ${summary.averageDelayMs} мс"
+            } else {
+                ""
+            }
+            legend.text = "Проверено страницей gemini.google.com: ✅ ${summary.ok} · " +
+                "🚫 ${summary.blocked} · ❔ ${summary.unknown}$avg · " +
+                "⛔ ${summary.dead} из ${summary.total}\n" +
                 "Тап — переключиться · ⭐ — в избранное · ✅ справа — доверять серверу · " +
                 "«Пинги» — замерить заново"
         }
@@ -495,36 +490,41 @@ class MainActivity : AppCompatActivity() {
         /**
          * ⭐/☆ в строке: избранный узел сохраняется в [TunnelVpnService.KEY_FAVORITE_NODE]
          * (это же поле читают бэкап и старт туннеля) и сразу поднимается вверх списка.
+         * `last_node` пишем вместе с ним: иначе шторка и список серверов показывают
+         * разные «текущие» узлы.
          */
         toggleFavorite = { name, baseLabel ->
-            if (name == favorite) {
+            if (name == state.favorite()) {
                 tunnelPrefs().edit().remove(TunnelVpnService.KEY_FAVORITE_NODE).apply()
-                favorite = ""
+                state.setFavorite("")
                 Toast.makeText(this@MainActivity, "Убрано из избранного", Toast.LENGTH_SHORT)
                     .show()
             } else {
                 tunnelPrefs().edit()
                     .putString(TunnelVpnService.KEY_FAVORITE_NODE, name)
-                    .putString("last_node", name)
+                    .putString(NodeSelection.KEY_LAST_NODE, name)
                     .apply()
-                favorite = name
+                state.setFavorite(name)
                 Toast.makeText(
                     this@MainActivity,
                     "Добавлено в избранное: $baseLabel",
                     Toast.LENGTH_SHORT
                 ).show()
             }
-            resortServers()
-            renderList(searchBox.text?.toString() ?: "")
+            renderList(currentQuery())
         }
 
         fun loadServers() {
+            // Кэш стран читаем на UI-потоке (это SharedPreferences + JSON разбора на 40 узлов)
+            // и отдаём в state целиком: фоновая запись не должна перетереть более свежий снимок.
+            refreshCacheSnapshot()
             Thread {
-                val result = mutableListOf<Triple<String, String, Int>>()
+                val loaded = mutableListOf<ServerPickerModel.Server>()
                 var cur = ""
-                refreshCacheSnapshot()
                 try {
-                    val conn = (java.net.URL("$CLASH_API/proxies").openConnection()
+                    // Proxy.NO_PROXY: системный прокси не должен перехватывать 127.0.0.1:9090.
+                    val conn = (java.net.URL("$CLASH_API/proxies")
+                        .openConnection(java.net.Proxy.NO_PROXY)
                         as java.net.HttpURLConnection).apply {
                         connectTimeout = 2500
                         readTimeout = 2500
@@ -552,12 +552,17 @@ class MainActivity : AppCompatActivity() {
                                     if (h.length() == 0) -1
                                     else h.optJSONObject(h.length() - 1)?.optInt("delay", 0) ?: 0
                                 } ?: -1
-                                result.add(Triple(name, nodeLabel(name), delay))
+                                loaded.add(
+                                    ServerPickerModel.Server(name, nodeLabel(name), delay)
+                                )
                             }
                         }
                     }
+                    conn.disconnect()
                 } catch (e: Exception) {
                     runOnUiThread {
+                        // Диалог могли закрыть, пока шёл запрос — тост уже не нужен.
+                        if (!isAlive()) return@runOnUiThread
                         Toast.makeText(
                             this@MainActivity,
                             "Не удалось получить список: ${e.message}",
@@ -566,16 +571,19 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 runOnUiThread {
-                    servers.clear()
-                    servers.addAll(result)
-                    currentName = cur
-                    loaded = true
-                    resortServers()
-                    renderList(searchBox.text?.toString() ?: "")
-                    if (result.isEmpty()) {
-                        Toast.makeText(this@MainActivity, "Список серверов пуст", Toast.LENGTH_SHORT).show()
+                    if (!isAlive()) return@runOnUiThread
+                    state.setServers(loaded)
+                    state.setCurrent(cur)
+                    state.markLoaded()
+                    renderList(currentQuery())
+                    if (loaded.isEmpty()) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Список серверов пуст",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     } else {
-                        // Пинг показываем сразу, без нажатия «Пинги»: по нему видно, живой ли сервер.
+                        // Пинг показываем сразу, без нажатия «Пинги»: по нему видно, жив ли сервер.
                         triggerAutoPing()
                     }
                 }
@@ -587,10 +595,10 @@ class MainActivity : AppCompatActivity() {
          * значения из истории urltest могут быть трёхминутной давности.
          */
         fun pingAllServers() {
-            if (pinging || servers.isEmpty()) return
-            pinging = true
+            // Атомарный захват «пингую»: два быстрых нажатия не запускают два пула потоков.
+            if (!state.tryBeginPing()) return
+            val snapshot = state.names()
             dialogRef?.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = false
-            val snapshot = servers.map { it.first }
             Toast.makeText(
                 this@MainActivity,
                 "Проверяю пинги: ${snapshot.size} узлов",
@@ -599,28 +607,23 @@ class MainActivity : AppCompatActivity() {
             Thread {
                 val delays = java.util.concurrent.ConcurrentHashMap<String, Int>()
                 val pool = java.util.concurrent.Executors.newFixedThreadPool(5)
-                for (name in snapshot) {
-                    pool.execute { delays[name] = pingNode(name) }
-                }
-                pool.shutdown()
                 try {
+                    for (name in snapshot) {
+                        pool.execute { delays[name] = pingNode(name) }
+                    }
+                    pool.shutdown()
                     pool.awaitTermination(45, java.util.concurrent.TimeUnit.SECONDS)
                 } catch (_: InterruptedException) {
+                    pool.shutdownNow()
+                } finally {
+                    // Слот освобождаем всегда, иначе «Пинги» остались бы заблокированы.
+                    state.endPing()
                 }
                 runOnUiThread {
-                    pinging = false
-                    val updated = servers.map { (name, label, delay) ->
-                        val fresh = delays[name] ?: -1
-                        Triple(name, label, if (fresh > 0) fresh else delay)
-                    }
-                    servers.clear()
-                    servers.addAll(updated)
-                    // Запоминаем мёртвые узлы: в списке у них будет значок «⛔ не отвечает».
-                    for ((name, fresh) in delays) {
-                        if (fresh <= 0) deadNodes.add(name) else deadNodes.remove(name)
-                    }
-                    resortServers()
-                    renderList(searchBox.text?.toString() ?: "")
+                    if (!isAlive()) return@runOnUiThread
+                    // Задержки и метки «⛔ не отвечает» применяются одним обновлением.
+                    state.applyDelays(delays)
+                    renderList(currentQuery())
                     dialogRef?.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = true
                     val alive = delays.count { it.value > 0 }
                     Toast.makeText(
@@ -643,22 +646,22 @@ class MainActivity : AppCompatActivity() {
         searchBox.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                if (loaded) renderList(s?.toString() ?: "")
+                if (state.isLoaded()) renderList(s?.toString() ?: "")
             }
 
             override fun afterTextChanged(s: Editable?) {}
         })
 
         // Пока диалог открыт — раз в 2 секунды подтягиваем свежие статусы из кэша сервиса,
-        // чтобы метки появлялись сами после проверки региона.
+        // чтобы метки появлялись сами после проверки региона. Перерисовка случается только
+        // когда данные реально изменились (см. renderList), поэтому пустых проходов нет.
         val refreshHandler = android.os.Handler(android.os.Looper.getMainLooper())
         val refreshTask = object : Runnable {
             override fun run() {
+                // Activity закрыли вместе с диалогом — себя больше не перезапускаем.
+                if (!isAlive()) return
                 refreshCacheSnapshot()
-                if (loaded) {
-                    resortServers()
-                    renderList(searchBox.text?.toString() ?: "")
-                }
+                if (state.isLoaded()) renderList(currentQuery())
                 refreshHandler.postDelayed(this, 2000)
             }
         }
@@ -685,10 +688,11 @@ class MainActivity : AppCompatActivity() {
     private fun pingNode(name: String): Int {
         return try {
             val encoded = ClashApiPath.encodeSegment(name)
+            // Proxy.NO_PROXY: системный прокси не должен перехватывать локальный Clash API.
             val conn = (java.net.URL(
                 "$CLASH_API/proxies/$encoded/delay?timeout=2000" +
                     "&url=http://www.gstatic.com/generate_204"
-            ).openConnection() as java.net.HttpURLConnection).apply {
+            ).openConnection(java.net.Proxy.NO_PROXY) as java.net.HttpURLConnection).apply {
                 connectTimeout = 3000
                 readTimeout = 3000
                 requestMethod = "GET"
