@@ -111,7 +111,8 @@ class GeminiRegionsTest {
     @Test
     fun rejectsHostsOnBlockedDomains() {
         assertTrue(GeminiRegions.isUnsupportedHost("node.example.ru"))
-        assertTrue(GeminiRegions.isUnsupportedHost("gateway.hk"))
+        // Гонконг разблокирован для Gemini: .hk больше не закрытый TLD.
+        assertFalse(GeminiRegions.isUnsupportedHost("gateway.hk"))
         assertFalse(GeminiRegions.isUnsupportedHost("de1.example.com"))
     }
 

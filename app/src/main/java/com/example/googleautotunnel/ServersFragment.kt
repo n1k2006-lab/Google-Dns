@@ -96,6 +96,9 @@ class ServersFragment : Fragment() {
             // Старый список относился к прежнему конфигу: покажем пустое состояние,
             // а узлы загрузятся заново после повторного запуска VPN.
             state.clear()
+            // Новый список — новый автопинг: без сброса флага пинги после
+            // повторного запуска VPN больше не считались бы сами.
+            autoPingStarted = false
             adapter.submitList(emptyList())
             binding.serversSummary.text = "Серверы не загружены"
             updateEmptyState()
@@ -407,7 +410,9 @@ class ServersFragment : Fragment() {
                 TunnelUi.saveFavoriteNodes(requireContext(), favorites)
                 state.setFavorites(favorites)
             }
-            if (TunnelVpnService.isRunning) {
+            // Переключаемся только если скрыли именно текущий узел: иначе любой
+            // 🙈 на другом сервере рвал бы рабочее соединение.
+            if (row.isCurrent && TunnelVpnService.isRunning) {
                 TunnelUi.sendServiceAction(
                     requireContext(),
                     TunnelVpnService.ACTION_SWITCH_SERVER,

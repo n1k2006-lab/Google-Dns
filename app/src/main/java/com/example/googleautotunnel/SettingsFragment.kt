@@ -50,6 +50,9 @@ class SettingsFragment : Fragment() {
     private val saveHandler = Handler(Looper.getMainLooper())
     private val saveSubscriptionRunnable = Runnable { saveSubscriptionNow() }
 
+    /** Подавляет слушатели на время программного обновления полей (импорт, вставка). */
+    private var suppressListeners = false
+
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
@@ -137,6 +140,7 @@ class SettingsFragment : Fragment() {
         binding.rbV2rayNg.isChecked = v2ray
         binding.rbBuiltin.isChecked = !v2ray
         binding.modeGroup.setOnCheckedChangeListener { _, checkedId ->
+            if (suppressListeners) return@setOnCheckedChangeListener
             Prefs.setMode(
                 requireContext(),
                 if (checkedId == R.id.rbV2rayNg) Prefs.MODE_V2RAYNG else Prefs.MODE_BUILTIN
@@ -153,6 +157,7 @@ class SettingsFragment : Fragment() {
     private fun setupSplitModeSelector() {
         syncSplitModeButtons()
         binding.splitModeGroup.setOnCheckedChangeListener { _, checkedId ->
+            if (suppressListeners) return@setOnCheckedChangeListener
             Prefs.setSplitMode(
                 requireContext(),
                 if (checkedId == R.id.rbSplitExclude) SplitMode.EXCLUDE else SplitMode.INCLUDE
@@ -172,6 +177,7 @@ class SettingsFragment : Fragment() {
         syncStopModeButtons()
 
         binding.stopModeGroup.setOnCheckedChangeListener { _, checkedId ->
+            if (suppressListeners) return@setOnCheckedChangeListener
             val mode = when (checkedId) {
                 R.id.rbStopIdle -> TunnelVpnService.MODE_IDLE
                 R.id.rbStopManual -> TunnelVpnService.MODE_MANUAL
@@ -207,6 +213,7 @@ class SettingsFragment : Fragment() {
     private fun setupMonitorDelaySelector() {
         syncMonitorDelayChips()
         binding.monitorDelayGroup.setOnCheckedStateChangeListener { _, checkedIds ->
+            if (suppressListeners) return@setOnCheckedStateChangeListener
             val seconds = when (checkedIds.firstOrNull()) {
                 R.id.chipDelay5 -> 5
                 R.id.chipDelay15 -> 15
@@ -237,9 +244,13 @@ class SettingsFragment : Fragment() {
         binding.logsButton.setOnClickListener { shareLogs() }
 
         // Подписки сохраняются сами: отдельной кнопки «СОХРАНИТЬ НАСТРОЙКИ» больше нет.
-        binding.proxyInput.doAfterTextChanged { scheduleSubscriptionSave() }
+        binding.proxyInput.doAfterTextChanged {
+            if (suppressListeners) return@doAfterTextChanged
+            scheduleSubscriptionSave()
+        }
 
         binding.adBlockCheckBox.setOnCheckedChangeListener { _, checked ->
+            if (suppressListeners) return@setOnCheckedChangeListener
             tunnelPrefs().edit()
                 .putBoolean(TunnelVpnService.KEY_ADBLOCK_DNS, checked)
                 .apply()
@@ -247,6 +258,7 @@ class SettingsFragment : Fragment() {
         }
 
         binding.pinNodeCheckBox.setOnCheckedChangeListener { _, checked ->
+            if (suppressListeners) return@setOnCheckedChangeListener
             tunnelPrefs().edit()
                 .putBoolean(TunnelVpnService.KEY_PIN_NODE, checked)
                 .apply()
@@ -293,7 +305,15 @@ class SettingsFragment : Fragment() {
             return
         }
         val added = Prefs.addSubscriptionSources(requireContext(), sources.joinToString("\n"))
-        binding.proxyInput.setText(Prefs.getProxyUri(requireContext()))
+        // Поле обновляем программно: слушатель не должен сохранять/предлагать
+        // «Применить» на каждую вставку — это уже сделано выше.
+        suppressListeners = true
+        try {
+            saveHandler.removeCallbacks(saveSubscriptionRunnable)
+            binding.proxyInput.setText(Prefs.getProxyUri(requireContext()))
+        } finally {
+            suppressListeners = false
+        }
         updateSubscriptionSummary()
         if (added > 0) {
             toast(
@@ -559,6 +579,8 @@ class SettingsFragment : Fragment() {
             toast("Экран настроек закрыт — откройте его снова и повторите импорт")
             return
         }
+        saveHandler.removeCallbacks(saveSubscriptionRunnable)
+        suppressListeners = true
         try {
             val obj = org.json.JSONObject(raw)
             val prefs = tunnelPrefs()
@@ -639,12 +661,15 @@ class SettingsFragment : Fragment() {
             // Конфиг собран из старых настроек — пересоберём его при следующем запуске.
             java.io.File(requireContext().filesDir, TunnelVpnService.CACHE_FILE_NAME).delete()
             updateSubscriptionSummary()
-            toast("Настройки восстановлены")
-            // Если VPN работает — предлагаем применить восстановленное одним тапом.
-            promptApplyRestart()
         } catch (e: Exception) {
             toast("Ошибка JSON: ${e.message}")
+            return
+        } finally {
+            suppressListeners = false
         }
+        toast("Настройки восстановлены")
+        // Если VPN работает — предлагаем применить восстановленное одним тапом.
+        promptApplyRestart()
     }
 
     /**

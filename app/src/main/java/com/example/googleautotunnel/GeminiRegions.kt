@@ -142,7 +142,7 @@ object GeminiRegions {
         it.code to Regex("(?<![A-Za-z])${it.code}(?![A-Za-z])")
     }
 
-    private val blockedTlds = listOf(".ru", ".by", ".su", ".cn", ".hk", ".ir", ".kp", ".sy", ".cu", ".af")
+    private val blockedTlds = listOf(".ru", ".by", ".su", ".cn", ".ir", ".kp", ".sy", ".cu", ".af")
 
     /** Тег узла вида "DE-3" → "DE"; пустая строка, если в теге нет ISO-кода. */
     fun codeOfTag(nodeTag: String): String = normalize(nodeTag.substringBefore('-')) ?: ""

@@ -136,7 +136,9 @@ object SubscriptionParser {
         httpProxyPassword: String = "",
         adBlockDns: Boolean = false
     ): ParseResult {
-        val sources = resolveSources(primarySource, fallbacks)
+        val (primarySources, backupSources) = resolveSources(primarySource, fallbacks)
+        val sources = primarySources + backupSources
+        val primaryCount = primarySources.size
 
         val collected = LinkedHashSet<NodeSource>()
         val unknownNodes = LinkedHashSet<NodeSource>()
@@ -144,9 +146,12 @@ object SubscriptionParser {
         val seenServers = HashSet<String>()
         var lastError: Exception? = null
 
-        for (src in sources) {
+        for ((srcIndex, src) in sources.withIndex()) {
+            // Резервные подписки не качаем, если пользовательские уже дали достаточно узлов.
+            // Все пользовательские источники (подписки и прямые ключи) читаем целиком.
+            if (srcIndex >= primaryCount && collected.size >= MAX_COLLECTED) break
             try {
-                val rawText = if (src.startsWith("http://") || src.startsWith("https://")) {
+                val rawText = if (isHttpUrl(src)) {
                     downloadText(src)
                 } else {
                     src
@@ -182,8 +187,6 @@ object SubscriptionParser {
                         collected.add(NodeSource(node, code))
                     }
                 }
-
-                if (collected.size >= MAX_COLLECTED) break
             } catch (e: Exception) {
                 lastError = e
             }
@@ -453,22 +456,29 @@ object SubscriptionParser {
     }
 
     /**
-     * Источники для загрузки:
-     *  - несколько http(s)-ссылок (по строке) — это несколько подписок, узлы сливаются;
-     *  - одна http(s)-ссылка — она плюс резервные адреса;
-     *  - иначе (сырой текст с ключами `vless://`, `trojan://`, `ss://`, `hysteria2://`) —
-     *    один источник без резервов.
+     * Разделяет пользовательские источники и резервные:
+     *  - прямые ключи (`vless://`, `trojan://`, ...) идут первыми, чтобы публичная
+     *    подписка не вытеснила их за лимит MAX_NODES;
+     *  - http(s)-ссылки качаются по отдельности;
+     *  - если среди строк нет ни одной http(s)-ссылки (сырые ключи или base64),
+     *    возвращаем текст целиком без резервных подписок.
      */
-    private fun resolveSources(primarySource: String, fallbacks: List<String>): List<String> {
+    private fun resolveSources(
+        primarySource: String,
+        fallbacks: List<String>
+    ): Pair<List<String>, List<String>> {
         val lines = splitSourceUrls(primarySource)
-        if (lines.size > 1 && lines.all { isHttpUrl(it) }) {
-            return lines + fallbacks
+        if (lines.isEmpty() || lines.none { isHttpUrl(it) }) {
+            return listOf(primarySource) to emptyList()
         }
-        return if (isHttpUrl(primarySource.trim())) {
-            listOf(primarySource.trim()) + fallbacks
-        } else {
-            listOf(primarySource)
+        val rawLines = lines.filterNot { isHttpUrl(it) }
+        val httpUrls = lines.filter { isHttpUrl(it) }
+        val primary = ArrayList<String>(httpUrls.size + 1)
+        if (rawLines.isNotEmpty()) {
+            primary.add(rawLines.joinToString("\n"))
         }
+        primary.addAll(httpUrls)
+        return primary to fallbacks
     }
 
     private fun isHttpUrl(value: String): Boolean =

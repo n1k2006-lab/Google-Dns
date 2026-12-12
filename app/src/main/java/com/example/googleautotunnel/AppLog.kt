@@ -48,9 +48,14 @@ object AppLog {
     /** Всё, что есть в файле (включая прошлые запуски); иначе — кольцевой буфер. */
     fun dump(): String {
         val file = logFile
-        if (file != null && file.exists() && file.length() > 0L) {
+        if (file != null) {
             try {
-                return file.readText()
+                // Чтение идёт под тем же замком, что и запись с ротацией:
+                // иначе можно прочитать файл ровно между renameTo и appendText.
+                val text = synchronized(this) {
+                    if (file.exists() && file.length() > 0L) file.readText() else null
+                }
+                if (text != null) return text
             } catch (_: Exception) {
             }
         }

@@ -537,6 +537,24 @@ class SubscriptionParserTest {
         assertEquals("example.com", proxy.getString("server"))
     }
 
+    @Test
+    fun keepsDirectKeysWhenSubscriptionUrlIsMixedIn() {
+        // Подписка в поле вперемешку с личными ключами: ключ должен попасть в конфиг,
+        // даже если ссылка на подписку недоступна. Раньше первая большая подписка
+        // отрезала личные ключи по лимиту MAX_COLLECTED.
+        val key = uri("type=tcp&security=tls&sni=example.com", remark = "PL-5 Warsaw")
+        val mixed = listOf("http://127.0.0.1:1/sub", key).joinToString("\n")
+
+        val result = SubscriptionParser.fetchAndBuildConfig(mixed)
+
+        assertEquals(1L, result.nodeCount.toLong())
+        assertStableTags(result)
+        assertTrue(
+            "личный ключ должен остаться в конфиге",
+            result.nodeTags.single().startsWith("PL-")
+        )
+    }
+
     // --- Импорт подписок/ключей из буфера и «Поделиться» ---
 
     @Test
