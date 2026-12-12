@@ -1,18 +1,25 @@
 package com.example.googleautotunnel
 
 import android.app.Activity
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.net.VpnService
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.widget.doAfterTextChanged
 import androidx.fragment.app.Fragment
+import androidx.fragment.app.setFragmentResultListener
 import com.example.googleautotunnel.databinding.FragmentSettingsBinding
+import com.google.android.material.snackbar.Snackbar
 
 /**
  * Вкладка «Настройки»: всё, что раньше было разбросано по одной длинной ленте.
@@ -24,8 +31,17 @@ import com.example.googleautotunnel.databinding.FragmentSettingsBinding
  */
 class SettingsFragment : Fragment() {
 
+    companion object {
+        /** Пауза в наборе подписки: prefs не пишутся на каждый символ. */
+        private const val SUBSCRIPTION_SAVE_DELAY_MS = 400L
+    }
+
     private var _binding: FragmentSettingsBinding? = null
     private val binding get() = _binding!!
+
+    /** Отложенное автосохранение поля подписок. */
+    private val saveHandler = Handler(Looper.getMainLooper())
+    private val saveSubscriptionRunnable = Runnable { saveSubscriptionNow() }
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -52,7 +68,18 @@ class SettingsFragment : Fragment() {
         // Галочек проверки региона больше нет: страница Gemini проверяется всегда,
         // вердикт и метки серверов приложение держит само (см. TunnelVpnService).
 
+        // Список приложений сохраняется сам (AppPickerDialogFragment): здесь только
+        // обновляем счётчик и предлагаем применить изменения к работающему туннелю.
+        parentFragmentManager.setFragmentResultListener(
+            AppPickerDialogFragment.REQUEST_KEY,
+            viewLifecycleOwner
+        ) { _, _ ->
+            updateAppsSummary()
+            promptApplyRestart()
+        }
+
         setupModeSelector()
+        setupSplitModeSelector()
         setupStopModeSelector()
         setupMonitorDelaySelector()
         setupListeners()
@@ -62,6 +89,14 @@ class SettingsFragment : Fragment() {
         updatePermissionsStatus()
     }
 
+    override fun onPause() {
+        super.onPause()
+        // Последний ввод в поле подписки должен сохраниться даже при быстром уходе
+        // с экрана: отложенная запись иначе осталась бы в Handler'е.
+        saveHandler.removeCallbacks(saveSubscriptionRunnable)
+        saveSubscriptionNow()
+    }
+
     override fun onResume() {
         super.onResume()
         // Разрешения могли выдать в системных настройках, пока экран был неактивен.
@@ -69,6 +104,7 @@ class SettingsFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        saveHandler.removeCallbacks(saveSubscriptionRunnable)
         super.onDestroyView()
         _binding = null
     }
@@ -84,8 +120,31 @@ class SettingsFragment : Fragment() {
                 requireContext(),
                 if (checkedId == R.id.rbV2rayNg) Prefs.MODE_V2RAYNG else Prefs.MODE_BUILTIN
             )
-            toast("Движок сохранён (применится при следующем запуске VPN)")
+            // Движок подхватывается при следующем запуске VPN: TUN пересобирать не нужно.
         }
+    }
+
+    /**
+     * Режим Split Tunneling: include — через VPN только отмеченные приложения,
+     * exclude — весь телефон, кроме отмеченных. Меняется одним тапом и сохраняется
+     * сразу; работающему туннелю предлагается «Применить» (пересборка TUN).
+     */
+    private fun setupSplitModeSelector() {
+        syncSplitModeButtons()
+        binding.splitModeGroup.setOnCheckedChangeListener { _, checkedId ->
+            Prefs.setSplitMode(
+                requireContext(),
+                if (checkedId == R.id.rbSplitExclude) SplitMode.EXCLUDE else SplitMode.INCLUDE
+            )
+            updateAppsSummary()
+            promptApplyRestart()
+        }
+    }
+
+    private fun syncSplitModeButtons() {
+        val exclude = SplitMode.isExclude(Prefs.getSplitMode(requireContext()))
+        binding.rbSplitExclude.isChecked = exclude
+        binding.rbSplitInclude.isChecked = !exclude
     }
 
     private fun setupStopModeSelector() {
@@ -150,20 +209,20 @@ class SettingsFragment : Fragment() {
     }
 
     private fun setupListeners() {
-        binding.saveButton.setOnClickListener { saveSettings() }
-        binding.pickAppsButton.setOnClickListener { showAppPickerDialog() }
+        binding.pickAppsButton.setOnClickListener { openAppPicker() }
+        binding.pasteButton.setOnClickListener { pasteFromClipboard() }
         binding.permissionsButton.setOnClickListener { showPermissionsDialog() }
         binding.backupButton.setOnClickListener { showBackupDialog() }
         binding.logsButton.setOnClickListener { shareLogs() }
+
+        // Подписки сохраняются сами: отдельной кнопки «СОХРАНИТЬ НАСТРОЙКИ» больше нет.
+        binding.proxyInput.doAfterTextChanged { scheduleSubscriptionSave() }
 
         binding.adBlockCheckBox.setOnCheckedChangeListener { _, checked ->
             tunnelPrefs().edit()
                 .putBoolean(TunnelVpnService.KEY_ADBLOCK_DNS, checked)
                 .apply()
-            toast(
-                if (checked) "AdGuard DNS включён (перезапустите VPN)"
-                else "Обычный DNS (перезапустите VPN)"
-            )
+            promptApplyRestart()
         }
 
         binding.pinNodeCheckBox.setOnCheckedChangeListener { _, checked ->
@@ -183,25 +242,82 @@ class SettingsFragment : Fragment() {
         }
     }
 
-    private fun saveSettings() {
-        Prefs.setMode(
-            requireContext(),
-            if (binding.rbV2rayNg.isChecked) Prefs.MODE_V2RAYNG else Prefs.MODE_BUILTIN
-        )
-        val subscriptions = SubscriptionParser.splitSourceUrls(binding.proxyInput.text.toString())
-        Prefs.setProxyUri(requireContext(), binding.proxyInput.text.toString())
-        // Prefs хранит нормализованный список: показываем его же, чтобы поле не «врало».
-        binding.proxyInput.setText(Prefs.getProxyUri(requireContext()))
-        toast(
-            if (subscriptions.size > 1) "Настройки сохранены: подписок — ${subscriptions.size}"
-            else "Настройки сохранены"
-        )
+    /** Ждём паузу в наборе, чтобы не писать prefs и не показывать Snackbar на каждый символ. */
+    private fun scheduleSubscriptionSave() {
+        saveHandler.removeCallbacks(saveSubscriptionRunnable)
+        saveHandler.postDelayed(saveSubscriptionRunnable, SUBSCRIPTION_SAVE_DELAY_MS)
+    }
+
+    /**
+     * Автосохранение подписок. Если список источников реально изменился, prefs пишутся
+     * и (для работающего VPN) предлагается «Применить» — кэш конфига пересоберётся.
+     */
+    private fun saveSubscriptionNow() {
+        if (_binding == null || !isAdded) return
+        val raw = binding.proxyInput.text?.toString().orEmpty()
+        val previous = Prefs.getProxyUri(requireContext())
         updateSubscriptionSummary()
+        if (SubscriptionParser.sameSourceList(previous, raw)) return
+        Prefs.setProxyUri(requireContext(), raw)
+        updateSubscriptionSummary()
+        promptApplyRestart()
+    }
+
+    /** «Вставить из буфера»: дописывает подписку/ключ без дублей и сразу сохраняет. */
+    private fun pasteFromClipboard() {
+        val clipboard = requireContext()
+            .getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val clip = clipboard?.primaryClip
+        val text = if (clip != null && clip.itemCount > 0) {
+            clip.getItemAt(0).coerceToText(requireContext()).toString()
+        } else {
+            ""
+        }
+        val sources = SubscriptionParser.extractSources(text)
+        if (sources.isEmpty()) {
+            toast("В буфере нет ссылки или ключа")
+            return
+        }
+        val added = Prefs.addSubscriptionSources(requireContext(), sources.joinToString("\n"))
+        binding.proxyInput.setText(Prefs.getProxyUri(requireContext()))
+        updateSubscriptionSummary()
+        if (added > 0) {
+            toast(
+                if (added == 1) "Подписка добавлена"
+                else "Добавлено источников: $added"
+            )
+            promptApplyRestart()
+        } else {
+            toast("Такая подписка уже есть в списке")
+        }
+    }
+
+    /**
+     * Параметры, требующие пересборки TUN/конфига, сохранены. Если VPN работает —
+     * предлагаем применить их одним тапом: Snackbar «Настройки изменены» с действием
+     * «Применить» отправляет [TunnelVpnService.ACTION_RESTART] (мягкий перезапуск).
+     */
+    private fun promptApplyRestart() {
+        if (_binding == null || !isAdded) return
+        if (!TunnelVpnService.isRunning) return
+        Snackbar.make(binding.root, R.string.settings_changed, Snackbar.LENGTH_LONG)
+            .setAction(R.string.settings_apply) {
+                TunnelUi.sendServiceAction(
+                    requireContext(),
+                    TunnelVpnService.ACTION_RESTART
+                )
+                toast("Применяю настройки: туннель перезапускается")
+            }
+            .show()
     }
 
     private fun updateAppsSummary() {
-        val packages = Prefs.getTargetPackages(requireContext())
-        binding.appsSummary.text = "Выбрано приложений: ${packages.size}"
+        val count = Prefs.getTargetPackages(requireContext()).size
+        binding.appsSummary.text = if (SplitMode.isExclude(Prefs.getSplitMode(requireContext()))) {
+            "Режим: весь телефон, кроме выбранных · исключено приложений: $count"
+        } else {
+            "Режим: только выбранные приложения · выбрано: $count"
+        }
     }
 
     private fun updateSubscriptionSummary() {
@@ -270,89 +386,13 @@ class SettingsFragment : Fragment() {
             .show()
     }
 
-    /** Выбор приложений галочками: результат сразу пишется в prefs (счётчик обновляется). */
-    private fun showAppPickerDialog() {
-        val selected = Prefs.getTargetPackages(requireContext()).toMutableSet()
-        val pm = requireContext().packageManager
-        val apps = pm.getInstalledApplications(0)
-            .filter {
-                pm.getLaunchIntentForPackage(it.packageName) != null ||
-                    it.packageName in selected
-            }
-            .map { it.packageName to pm.getApplicationLabel(it).toString() }
-            .distinctBy { it.first }
-            .sortedWith(
-                compareByDescending<Pair<String, String>> { it.first in selected }
-                    .thenBy { it.second.lowercase() }
-            )
-
-        val container = android.widget.LinearLayout(requireContext()).apply {
-            orientation = android.widget.LinearLayout.VERTICAL
-            setPadding(32, 16, 32, 16)
-        }
-        val searchBox = android.widget.EditText(requireContext()).apply {
-            hint = "Поиск приложения..."
-        }
-        container.addView(searchBox)
-
-        val listLayout = android.widget.LinearLayout(requireContext()).apply {
-            orientation = android.widget.LinearLayout.VERTICAL
-        }
-        val scroll = android.widget.ScrollView(requireContext()).apply {
-            addView(listLayout)
-        }
-        container.addView(
-            scroll,
-            android.widget.LinearLayout.LayoutParams(
-                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(360)
-            )
-        )
-
-        fun renderList(query: String) {
-            listLayout.removeAllViews()
-            val q = query.trim().lowercase()
-            for ((pkg, label) in apps) {
-                if (q.isNotEmpty() &&
-                    !label.lowercase().contains(q) &&
-                    !pkg.lowercase().contains(q)
-                ) {
-                    continue
-                }
-                val checkBox = android.widget.CheckBox(requireContext()).apply {
-                    text = "$label\n$pkg"
-                    isChecked = pkg in selected
-                    setOnCheckedChangeListener { _, isChecked ->
-                        if (isChecked) selected.add(pkg) else selected.remove(pkg)
-                    }
-                }
-                listLayout.addView(checkBox)
-            }
-        }
-
-        renderList("")
-        searchBox.addTextChangedListener(object : android.text.TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                renderList(s?.toString() ?: "")
-            }
-
-            override fun afterTextChanged(s: android.text.Editable?) {}
-        })
-
-        android.app.AlertDialog.Builder(requireContext())
-            .setTitle("Приложения для туннеля")
-            .setView(container)
-            .setPositiveButton("Сохранить") { _, _ ->
-                Prefs.setTargetPackages(requireContext(), selected.joinToString("\n"))
-                updateAppsSummary()
-                toast("Выбрано приложений: ${selected.size}")
-            }
-            .setNegativeButton("Отмена", null)
-            .show()
+    /**
+     * Выбор приложений — отдельный диалог с RecyclerView, иконками, поиском и
+     * чипами-пресетами. Выбор сохраняется сразу, поэтому «Сохранить» здесь не нужен.
+     */
+    private fun openAppPicker() {
+        AppPickerDialogFragment().show(parentFragmentManager, AppPickerDialogFragment.TAG)
     }
-
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     /** Экспорт / импорт настроек: JSON со всеми наборами узлов и режимами. */
     private fun showBackupDialog() {
@@ -364,6 +404,8 @@ class SettingsFragment : Fragment() {
             put("packages", Prefs.getTargetPackages(requireContext()).joinToString("\n"))
             put("proxy_uri", Prefs.getProxyUri(requireContext()))
             put("mode", Prefs.getMode(requireContext()))
+            // Режим Split Tunneling переживает переустановку и переносится на другое устройство.
+            put("split_mode", Prefs.getSplitMode(requireContext()))
             // Наборы узлов: звёздочек может быть несколько, а 🙈 — постоянный список.
             put("favorite_nodes", org.json.JSONArray(favorites.toList()))
             put("blacklisted_nodes", org.json.JSONArray(blacklisted.toList()))
@@ -432,6 +474,13 @@ class SettingsFragment : Fragment() {
                 binding.rbV2rayNg.isChecked = v2ray
                 binding.rbBuiltin.isChecked = !v2ray
             }
+            // Старый бэкап без split_mode — безопасный include.
+            Prefs.setSplitMode(
+                requireContext(),
+                SplitMode.normalize(obj.optString("split_mode", SplitMode.DEFAULT))
+            )
+            syncSplitModeButtons()
+            updateAppsSummary()
             val adBlock = obj.optBoolean("adblock_dns", false)
             val pinNode = obj.optBoolean("pin_node", false)
             // Новые наборы + старый одиночный favorite_node: бэкап прошлой версии
@@ -468,16 +517,12 @@ class SettingsFragment : Fragment() {
             // если та же кнопка уже выбрана, и экран остался бы со старым режимом.
             syncStopModeButtons()
             syncMonitorDelayChips()
-            if (TunnelVpnService.isRunning) {
-                TunnelUi.sendServiceAction(
-                    requireContext(),
-                    TunnelVpnService.ACTION_UPDATE_MODE
-                )
-            }
             // Конфиг собран из старых настроек — пересоберём его при следующем запуске.
             java.io.File(requireContext().filesDir, TunnelVpnService.CACHE_FILE_NAME).delete()
             updateSubscriptionSummary()
             toast("Настройки восстановлены")
+            // Если VPN работает — предлагаем применить восстановленное одним тапом.
+            promptApplyRestart()
         } catch (e: Exception) {
             toast("Ошибка JSON: ${e.message}")
         }

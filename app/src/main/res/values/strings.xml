@@ -10,4 +10,10 @@
     <string name="server_picker_check">Проверить Gemini</string>
     <string name="server_picker_prev">◀ Назад</string>
     <string name="server_picker_next">Ещё ▶</string>
+    <string name="app_preset_google">Google + Gemini</string>
+    <string name="app_preset_ai">AI-приложения</string>
+    <string name="app_preset_browsers">Браузеры</string>
+    <string name="app_preset_reset">Сбросить</string>
+    <string name="settings_changed">Настройки изменены</string>
+    <string name="settings_apply">Применить</string>
 </resources>

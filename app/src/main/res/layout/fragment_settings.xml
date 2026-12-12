@@ -76,10 +76,31 @@
                     style="@style/CardTitle"
                     android:text="Приложения в туннеле" />
 
+                <!-- Split Tunneling: только выбранные или весь телефон, кроме выбранных. -->
+                <RadioGroup
+                    android:id="@+id/splitModeGroup"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:orientation="vertical">
+
+                    <com.google.android.material.radiobutton.MaterialRadioButton
+                        android:id="@+id/rbSplitInclude"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Только выбранные приложения" />
+
+                    <com.google.android.material.radiobutton.MaterialRadioButton
+                        android:id="@+id/rbSplitExclude"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Весь телефон, кроме выбранных" />
+                </RadioGroup>
+
                 <TextView
                     android:id="@+id/appsSummary"
                     style="@style/CardHint"
-                    android:text="Выбрано приложений: 0" />
+                    android:text="Режим: только выбранные приложения · выбрано: 0" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/pickAppsButton"
@@ -87,7 +108,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="Выбрать приложения (галочками)" />
+                    android:text="Выбрать приложения (иконки, поиск, пресеты)" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
         <!-- Подписки: поле ссылок + сводка узлов. -->
@@ -130,12 +151,18 @@
                     style="@style/CardHint"
                     android:text="Подписок: 0 · узлов в кэше проверок: 0" />
 
+                <!-- Список подписок сохраняется сам; кнопка только дописывает из буфера. -->
+                <TextView
+                    style="@style/CardHint"
+                    android:text="Изменения сохраняются автоматически — отдельная кнопка «Сохранить» больше не нужна." />
+
                 <com.google.android.material.button.MaterialButton
-                    android:id="@+id/saveButton"
+                    android:id="@+id/pasteButton"
+                    style="@style/Widget.Material3.Button.TonalButton"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="СОХРАНИТЬ НАСТРОЙКИ" />
+                    android:text="Вставить из буфера" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
         <!-- Автоотключение VPN: режим + задержка AppMonitorService. -->

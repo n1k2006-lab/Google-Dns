@@ -1,8 +1,9 @@
 # Скрипт-проверка UI: приложение собрано из трёх фрагментов (главная, серверы, настройки)
 # в BottomNavigationView, а не из одной длинной ленты ScrollView. id элементов берутся
 # из ViewBinding (ActivityMainBinding / FragmentHomeBinding / FragmentServersBinding /
-# FragmentSettingsBinding), а не ищутся в коде по тексту. Проверки согласованности
-# констант TunnelVpnService и списка серверов в шторке уведомлений сохранены.
+# FragmentSettingsBinding / DialogAppPickerBinding / ItemAppBinding), а не ищутся в коде
+# по тексту. Проверки согласованности констант TunnelVpnService и списка серверов в
+# шторке уведомлений сохранены.
 # Скрипт ничего не изменяет, только проверяет согласованность констант и элементов UI.
 
 import os
@@ -23,6 +24,10 @@ servers_path = f"{BASE}/ServersFragment.kt"
 settings_path = f"{BASE}/SettingsFragment.kt"
 adapter_path = f"{BASE}/ServerAdapter.kt"
 helper_path = f"{BASE}/TunnelUi.kt"
+app_picker_path = f"{BASE}/AppPickerDialogFragment.kt"
+app_adapter_path = f"{BASE}/AppPickerAdapter.kt"
+app_presets_path = f"{BASE}/AppPresets.kt"
+split_mode_path = f"{BASE}/SplitMode.kt"
 
 main_code = read_text(main_path)
 service = read_text(service_path)
@@ -31,10 +36,23 @@ servers_code = read_text(servers_path)
 settings_code = read_text(settings_path)
 adapter_code = read_text(adapter_path)
 helper_code = read_text(helper_path)
+app_picker_code = read_text(app_picker_path)
+app_adapter_code = read_text(app_adapter_path)
+app_presets_code = read_text(app_presets_path)
+split_mode_code = read_text(split_mode_path)
 
 # Всё, что относится к интерфейсу: старые проверки «в MainActivity» теперь смотрят сюда.
 ui_code = "\n".join(
-    (main_code, home_code, servers_code, settings_code, adapter_code, helper_code)
+    (
+        main_code,
+        home_code,
+        servers_code,
+        settings_code,
+        adapter_code,
+        helper_code,
+        app_picker_code,
+        app_adapter_code,
+    )
 )
 # Экран серверов: фрагмент, адаптер строк и общие действия из TunnelUi.
 server_ui_code = "\n".join((servers_code, adapter_code, helper_code))
@@ -45,16 +63,44 @@ home_layout = read_text("app/src/main/res/layout/fragment_home.xml")
 servers_layout = read_text("app/src/main/res/layout/fragment_servers.xml")
 settings_layout = read_text("app/src/main/res/layout/fragment_settings.xml")
 item_layout = read_text("app/src/main/res/layout/item_server.xml")
+picker_layout_new = read_text("app/src/main/res/layout/dialog_app_picker.xml")
+item_app_layout = read_text("app/src/main/res/layout/item_app.xml")
 all_layouts = "\n".join(
-    (main_layout, home_layout, servers_layout, settings_layout, item_layout)
+    (
+        main_layout,
+        home_layout,
+        servers_layout,
+        settings_layout,
+        item_layout,
+        picker_layout_new,
+        item_app_layout,
+    )
 )
 
 # --- Три вкладки вместо одной длинной ленты ---
-for path in (home_path, servers_path, settings_path, adapter_path, helper_path):
+for path in (
+    home_path,
+    servers_path,
+    settings_path,
+    adapter_path,
+    helper_path,
+    app_picker_path,
+    app_adapter_path,
+    app_presets_path,
+    split_mode_path,
+):
     assert os.path.exists(path), f"Нет {path}"
-for layout_name in ("fragment_home", "fragment_servers", "fragment_settings", "item_server"):
+for layout_name in (
+    "fragment_home",
+    "fragment_servers",
+    "fragment_settings",
+    "item_server",
+    "dialog_app_picker",
+    "item_app",
+):
     assert os.path.exists(f"app/src/main/res/layout/{layout_name}.xml"), \
         f"Нет layout {layout_name}.xml"
+
 
 assert "FragmentContainerView" in main_layout, "Нет контейнера фрагментов в activity_main.xml"
 assert "@+id/fragmentContainer" in main_layout, "У контейнера фрагментов нет id fragmentContainer"
@@ -211,11 +257,14 @@ for view_id in (
     "modeGroup",
     "rbBuiltin",
     "rbV2rayNg",
+    "splitModeGroup",
+    "rbSplitInclude",
+    "rbSplitExclude",
     "appsSummary",
     "pickAppsButton",
     "proxyInput",
     "subscriptionSummary",
-    "saveButton",
+    "pasteButton",
     "stopModeGroup",
     "rbStopScreenOff",
     "rbStopIdle",
@@ -233,13 +282,108 @@ assert "ПОДЕЛИТЬСЯ ЛОГАМИ" in settings_layout, "Нет кноп�
 assert "по одной ссылке в строке" in settings_layout, \
     "Подсказка поля подписки не объясняет несколько ссылок"
 assert "textMultiLine" in settings_layout, "Поле подписки должно быть многострочным"
-assert "Prefs.setTargetPackages(" in settings_code, "Выбор приложений не сохраняется в prefs"
+assert "Prefs.setTargetPackages(" in app_picker_code, "Выбор приложений не сохраняется в prefs"
 assert "appsSummary" in settings_code, "Нет счётчика выбранных приложений"
 assert "splitSourceUrls" in read_text(f"{BASE}/SubscriptionParser.kt"), \
     "Нет разбора нескольких подписок (splitSourceUrls)"
 assert "getSubscriptionUrls" in read_text(f"{BASE}/Prefs.kt"), "Prefs не отдаёт список подписок"
 assert "private fun shareLogs()" in settings_code, "Не найден shareLogs в настройках"
 assert "LogSharing.prepare(" in settings_code, "Логи не обрезаются перед отправкой"
+
+# --- Автосохранение настроек, мягкий перезапуск и Split Tunneling ---
+assert "saveButton" not in settings_layout, "Кнопка «Сохранить настройки» должна быть убрана"
+assert "СОХРАНИТЬ НАСТРОЙКИ" not in settings_layout, "Отдельной кнопки сохранения больше нет"
+assert "private fun saveSettings()" not in settings_code, "Ручное сохранение настроек больше не нужно"
+assert "setFragmentResultListener" in settings_code, "Настройки не узнают о выборе приложений"
+assert "AppPickerDialogFragment" in settings_code, \
+    "Старый AlertDialog не заменён на AppPickerDialogFragment"
+assert "private fun showAppPickerDialog()" not in ui_code, \
+    "Старый showAppPickerDialog должен быть удалён"
+
+# Все переключатели сохраняются сами.
+for auto_save in (
+    "doAfterTextChanged",
+    "Prefs.setProxyUri(",
+    "Prefs.setSplitMode(",
+    "Prefs.setTargetPackages(",
+):
+    assert auto_save in ui_code, f"Автосохранение не найдено: {auto_save}"
+
+strings_xml = read_text("app/src/main/res/values/strings.xml")
+assert "Snackbar.make(" in settings_code, "Нет Snackbar «Настройки изменены»"
+assert "Настройки изменены" in strings_xml, "Нет текста Snackbar «Настройки изменены»"
+assert "Применить" in strings_xml, "У Snackbar нет действия «Применить»"
+assert "TunnelVpnService.ACTION_RESTART" in settings_code, \
+    "Snackbar «Применить» не отправляет ACTION_RESTART"
+assert "const val ACTION_RESTART" in service, "В TunnelVpnService нет ACTION_RESTART"
+assert "ACTION_RESTART -> restartTunnel()" in service, "ACTION_RESTART не обрабатывается"
+assert "private fun restartTunnel()" in service, "Нет мягкого перезапуска туннеля"
+assert "stopTunnel(restart = true" in service, "Перезапуск должен идти через stopTunnel"
+assert "lifecycle.isCurrent(stopToken)" in service, \
+    "Перезапуск не учитывает TunnelLifecycle"
+
+prefs_code = read_text(f"{BASE}/Prefs.kt")
+assert "const val KEY_SPLIT_MODE" in prefs_code, "В Prefs нет KEY_SPLIT_MODE"
+assert "fun getSplitMode(" in prefs_code, "Prefs не отдаёт режим split"
+assert "fun setSplitMode(" in prefs_code, "Prefs не сохраняет режим split"
+assert "object SplitMode" in split_mode_code, "Нет нормализации режима SplitMode"
+assert 'const val INCLUDE = "include"' in split_mode_code, "Режим include потерян"
+assert 'const val EXCLUDE = "exclude"' in split_mode_code, "Режим exclude потерян"
+assert "builder.addAllowedApplication(pkg)" in service, "include-режим должен разрешать пакеты"
+assert "builder.addDisallowedApplication(pkg)" in service, \
+    "exclude-режим должен запрещать пакеты"
+assert "builder.addDisallowedApplication(packageName)" in service, \
+    "Свой процесс обязан исключаться из exclude-туннеля (иначе VPN зациклится)"
+assert "private fun isExcludeSplitMode()" in service, "Сервис не читает режим split"
+
+# --- Выбор приложений: RecyclerView, иконки в фоне, пресеты ---
+assert "RecyclerView" in picker_layout_new, "Список приложений должен быть RecyclerView"
+assert "ProgressBar" in picker_layout_new, "Нет ProgressBar на время загрузки приложений"
+assert "appSearch" in picker_layout_new, "Нет поиска по приложениям"
+for view_id in ("appIcon", "appName", "appPackage", "appCheck"):
+    assert f"@+id/{view_id}" in item_app_layout, f"В item_app.xml нет {view_id}"
+assert "ListAdapter" in app_adapter_code and "DiffUtil" in app_adapter_code, \
+    "Список приложений должен идти через ListAdapter/DiffUtil"
+assert "Dispatchers.IO" in app_picker_code, "Список приложений и иконки грузятся не в фоне"
+assert "pm.getApplicationIcon(" in app_picker_code, "Строки списка должны показывать иконки"
+for chip in ("chipPresetGoogle", "chipPresetAi", "chipPresetBrowsers", "chipPresetReset"):
+    assert f"@+id/{chip}" in picker_layout_new, f"Нет чипа-пресета {chip}"
+for label in ("Google + Gemini", "AI-приложения", "Браузеры", "Сбросить"):
+    assert label in picker_layout_new or label in strings_xml, \
+        f"В пресетах нет «{label}»"
+for pkg in (
+    "com.openai.chatgpt",
+    "com.anthropic.claude",
+    "ai.perplexity.app.android",
+    "com.android.chrome",
+    "org.mozilla.firefox",
+    "com.microsoft.emmx",
+    "com.opera.browser",
+    "com.brave.browser",
+):
+    assert pkg in app_presets_code, f"В пресетах нет пакета {pkg}"
+assert "fun installedOnly(" in app_presets_code, \
+    "Пресеты не фильтруют установленные пакеты"
+assert "fun toggle(" in app_presets_code, "Повторный тап по пресету не снимает выбор"
+
+# --- Импорт подписок: буфер обмена, ACTION_SEND и VIEW-схемы ---
+assert "Вставить из буфера" in settings_layout, "Нет кнопки «Вставить из буфера»"
+assert "private fun pasteFromClipboard()" in settings_code, "Кнопка буфера не обрабатывается"
+assert "Prefs.addSubscriptionSources(" in settings_code, "Вставка из буфера не сохраняется"
+assert "Prefs.addSubscriptionSources(" in main_code, "Принятая извне подписка не сохраняется"
+assert "Добавить подписку/ключ в список?" in main_code, "Нет диалога подтверждения ссылки"
+assert "SubscriptionParser.extractSources(" in main_code, "Входящий Intent не разбирается"
+parser_code = read_text(f"{BASE}/SubscriptionParser.kt")
+assert "fun extractSources(" in parser_code, "Нет разбора ссылок из текста"
+assert "fun mergeSourceUrls(" in parser_code, "Нет добавления без дублей"
+assert "addSubscriptionSources" in prefs_code, "Prefs не дописывает подписки"
+manifest_code = read_text("app/src/main/AndroidManifest.xml")
+assert "android.intent.action.SEND" in manifest_code, "Нет приёма ACTION_SEND"
+assert 'android:mimeType="text/plain"' in manifest_code, \
+    "ACTION_SEND должен принимать text/plain"
+assert "android.intent.action.VIEW" in manifest_code, "Нет приёма ACTION_VIEW"
+for scheme in ("vless", "trojan", "ss", "hy2", "hysteria2"):
+    assert f'android:scheme="{scheme}"' in manifest_code, f"Нет схемы {scheme}://"
 
 # Пинги и статусы серверов.
 assert "fun pingNode(" in helper_code, "Нет pingNode в TunnelUi"
@@ -364,6 +508,8 @@ for path in (
     "NodeIdTest.kt",
     "NodeSelectionTest.kt",
     "SubscriptionParserTest.kt",
+    "SplitModeTest.kt",
+    "AppPresetsTest.kt",
 ):
     assert os.path.exists(f"app/src/test/java/com/example/googleautotunnel/{path}"), \
         f"Нет тестов {path}"

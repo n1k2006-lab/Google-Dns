@@ -283,6 +283,77 @@ object SubscriptionParser {
      */
     fun sameSourceList(a: String, b: String): Boolean = splitSourceUrls(a) == splitSourceUrls(b)
 
+    /** Схемы ключей, которые приложение понимает как источник узлов. */
+    val SOURCE_SCHEMES = listOf("vless", "trojan", "ss", "hy2", "hysteria2")
+
+    /**
+     * Ссылка/ключ внутри произвольного текста: `https://…`, `vless://…`, `trojan://…`,
+     * `ss://…`, `hy2://…`, `hysteria2://…`. Останавливается на пробеле, кавычке и `<`.
+     */
+    private val SOURCE_TOKEN_REGEX = Regex(
+        "(?i)(?:hysteria2://|https?://|vless://|trojan://|hy2://|ss://)[^\\s\"'<>]+"
+    )
+
+    /** Знаки препинания, которые часто «прилипают» к ссылке в чате или письме. */
+    private const val TRAILING_PUNCTUATION = ".,;:!?)]}>\"'«»"
+
+    /** Строка целиком — это ссылка на подписку или ключ узла? */
+    fun isSourceEntry(value: String): Boolean {
+        val lower = value.trim().lowercase()
+        if (lower.startsWith("http://") || lower.startsWith("https://")) return true
+        return SOURCE_SCHEMES.any { lower.startsWith("$it://") }
+    }
+
+    /**
+     * Вытаскивает источники из свободного текста: подпись к ссылке в мессенджере,
+     * `EXTRA_TEXT` из «Поделиться», буфер обмена. Комментарии (`#`) и пустые строки
+     * игнорируются, «прилипшая» пунктуация в конце ссылки отбрасывается,
+     * дубли убираются с сохранением порядка.
+     */
+    fun extractSources(raw: String): List<String> {
+        val result = LinkedHashSet<String>()
+        for (line in raw.lines()) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            for (match in SOURCE_TOKEN_REGEX.findAll(trimmed)) {
+                val token = trimSourceToken(match.value)
+                if (token.isNotEmpty()) result.add(token)
+            }
+        }
+        return result.toList()
+    }
+
+    /** Убирает пунктуацию, прилипшую к ссылке в конце («…/sub?token=1).»). */
+    private fun trimSourceToken(raw: String): String {
+        var value = raw.trim()
+        while (value.isNotEmpty() && value.last() in TRAILING_PUNCTUATION) {
+            value = value.dropLast(1)
+        }
+        return value
+    }
+
+    /**
+     * Добавляет найденные в [addition] источники к [existing] без дублей.
+     * Порядок сохраняется: сначала текущие подписки, затем новые — так поле
+     * в настройках не «прыгает» после вставки из буфера.
+     */
+    fun mergeSourceUrls(existing: String, addition: String): List<String> {
+        val merged = LinkedHashSet<String>()
+        merged.addAll(splitSourceUrls(existing))
+        merged.addAll(extractSources(addition))
+        return merged.toList()
+    }
+
+    /** То же, что [mergeSourceUrls], но в виде текста для `Prefs.setProxyUri`. */
+    fun mergeSourceText(existing: String, addition: String): String =
+        mergeSourceUrls(existing, addition).joinToString("\n")
+
+    /** Сколько источников из [addition] ещё не сохранено в [existing]. */
+    fun countNewSources(existing: String, addition: String): Int {
+        val current = splitSourceUrls(existing).toSet()
+        return extractSources(addition).count { it !in current }
+    }
+
     /**
      * Источники для загрузки:
      *  - несколько http(s)-ссылок (по строке) — это несколько подписок, узлы сливаются;

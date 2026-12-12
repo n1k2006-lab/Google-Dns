@@ -78,9 +78,11 @@ object TunnelUi {
                 }
             }
         }
-        if (action == TunnelVpnService.ACTION_START &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-        ) {
+        // ACTION_RESTART тоже может запускать сервис (если VPN уже выключили, а в
+        // настройках нажали «Применить»), поэтому идём тем же foreground-путём.
+        val startsService = action == TunnelVpnService.ACTION_START ||
+            action == TunnelVpnService.ACTION_RESTART
+        if (startsService && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             ContextCompat.startForegroundService(context, intent)
         } else {
             context.startService(intent)

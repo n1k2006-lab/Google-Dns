@@ -46,6 +46,13 @@ class TunnelVpnService : VpnService() {
         const val TAG = "TunnelVpnService"
         const val ACTION_START = "com.example.googleautotunnel.START"
         const val ACTION_STOP = "com.example.googleautotunnel.STOP"
+        /**
+         * «Применить»: мягкий перезапуск. Аккуратно закрывает TUN/libbox и сразу
+         * поднимает их заново под новые настройки (AdGuard DNS, список приложений,
+         * режим Split Tunneling, подписки). Переходы идут через [TunnelLifecycle],
+         * поэтому быстрые старт/стоп/рестарт не оставляют второй libbox без владельца.
+         */
+        const val ACTION_RESTART = "com.example.googleautotunnel.RESTART"
         const val ACTION_SWITCH_SERVER = "com.example.googleautotunnel.SWITCH_SERVER"
         const val ACTION_UPDATE_MODE = "com.example.googleautotunnel.UPDATE_MODE"
         const val ACTION_PIN_NODE = "com.example.googleautotunnel.PIN_NODE"
@@ -334,6 +341,7 @@ class TunnelVpnService : VpnService() {
                 fromMonitor = intent.getBooleanExtra(EXTRA_STARTED_BY_MONITOR, false)
             )
             ACTION_STOP -> stopTunnel()
+            ACTION_RESTART -> restartTunnel()
             ACTION_SWITCH_SERVER ->
                 switchToNextServer(manual = intent.getBooleanExtra(EXTRA_MANUAL, false))
             ACTION_UPDATE_MODE -> applyStopMode()
@@ -459,11 +467,18 @@ class TunnelVpnService : VpnService() {
 
         Thread {
             try {
-                if (resolveAllowedPackages().isEmpty()) {
-                    val missing = Prefs.getTargetPackages(this).joinToString(", ")
+                // В режиме exclude пустой список — это нормально: через VPN идёт весь
+                // телефон, кроме отмеченных. Fail-closed нужен только для include.
+                if (!isExcludeSplitMode() && resolveAllowedPackages().isEmpty()) {
+                    val target = Prefs.getTargetPackages(this)
                     throw IllegalStateException(
-                        "Ни одно приложение из списка туннеля не установлено ($missing). " +
-                            "Нажмите «ВЫБРАТЬ ПРИЛОЖЕНИЯ» и отметьте установленные"
+                        if (target.isEmpty()) {
+                            "Список приложений туннеля пуст. Откройте «Настройки» → " +
+                                "«Выбрать приложения» и отметьте нужные"
+                        } else {
+                            "Ни одно приложение из списка туннеля не установлено " +
+                                "(${target.joinToString(", ")}). Отметьте установленные заново"
+                        }
                     )
                 }
                 val cacheFile = File(filesDir, CACHE_FILE_NAME)
@@ -2065,23 +2080,48 @@ class TunnelVpnService : VpnService() {
             .addRoute("::", 0)
             .addDnsServer(dnsAddress)
 
-        var allowedCount = 0
-        for (pkg in resolveAllowedPackages()) {
-            try {
-                builder.addAllowedApplication(pkg)
-                allowedCount++
-            } catch (e: Exception) {
-                AppLog.w(TAG, "Пакет не найден: $pkg")
+        val targetPackages = resolveAllowedPackages()
+        if (isExcludeSplitMode()) {
+            // exclude: через VPN идёт весь телефон, кроме отмеченных приложений.
+            for (pkg in targetPackages) {
+                if (pkg == packageName) continue
+                try {
+                    builder.addDisallowedApplication(pkg)
+                } catch (e: Exception) {
+                    AppLog.w(TAG, "Пакет не найден: $pkg")
+                }
             }
-        }
-        if (allowedCount == 0) {
-            // Fail-closed: пустой список не должен превращать per-app VPN в глобальный.
-            // Оставлено как защита на случай, если целевые приложения удалили уже после
-            // запуска туннеля (при старте startTunnel() такую ситуацию отклоняет сам).
-            AppLog.e(TAG, "Нет доступных целевых приложений — туннелируем только свой процесс")
+            // Свой процесс исключаем всегда: иначе трафик sing-box уходил бы
+            // в собственный TUN и VPN зациклился бы сам на себя.
             try {
-                builder.addAllowedApplication(packageName)
-            } catch (_: Exception) {
+                builder.addDisallowedApplication(packageName)
+            } catch (e: Exception) {
+                AppLog.e(TAG, "Не удалось исключить собственный процесс из туннеля", e)
+            }
+            AppLog.i(
+                TAG,
+                "Split-туннель (exclude): весь телефон, кроме ${targetPackages.size} приложений " +
+                    "и самого VPN"
+            )
+        } else {
+            var allowedCount = 0
+            for (pkg in targetPackages) {
+                try {
+                    builder.addAllowedApplication(pkg)
+                    allowedCount++
+                } catch (e: Exception) {
+                    AppLog.w(TAG, "Пакет не найден: $pkg")
+                }
+            }
+            if (allowedCount == 0) {
+                // Fail-closed: пустой список не должен превращать per-app VPN в глобальный.
+                // Оставлено как защита на случай, если целевые приложения удалили уже после
+                // запуска туннеля (при старте startTunnel() такую ситуацию отклоняет сам).
+                AppLog.e(TAG, "Нет доступных целевых приложений — туннелируем только свой процесс")
+                try {
+                    builder.addAllowedApplication(packageName)
+                } catch (_: Exception) {
+                }
             }
         }
 
@@ -2092,7 +2132,35 @@ class TunnelVpnService : VpnService() {
         return established.fd
     }
 
-    private fun stopTunnel() {
+    /**
+     * «Применить»: мягкий перезапуск под новые настройки.
+     *
+     * Не выключает VPN насовсем (иначе система показала бы «VPN отключён»,
+     * а ярлык Gemini — пустой экран): аккуратно останавливает текущий туннель,
+     * закрывает TUN/libbox и сразу поднимает их заново. Переходы идут через
+     * [TunnelLifecycle], поэтому повторное нажатие «Применить» не оставит
+     * второй libbox без владельца.
+     */
+    private fun restartTunnel() {
+        val fromMonitor = startedByMonitor
+        if (!isRunning && boxService == null && tunInterface == null) {
+            // Туннель уже выключен — «перезапуск» превращается в обычный запуск.
+            AppLog.i(TAG, "ACTION_RESTART без активного туннеля — просто запускаем")
+            startTunnel(fromMonitor)
+            return
+        }
+        AppLog.i(TAG, "ACTION_RESTART: пересобираем туннель под новые настройки")
+        stopTunnel(restart = true, restartFromMonitor = fromMonitor)
+    }
+
+    /**
+     * @param restart не гасить сервис, а сразу запустить туннель заново
+     *   ([ACTION_RESTART]). Уведомление при этом не убираем: система не должна
+     *   увидеть разрыв foreground-сервиса между остановкой и новым стартом.
+     * @param restartFromMonitor сохранить признак «туннель поднял монитор»,
+     *   чтобы автоотключение после выхода из приложения работало как раньше.
+     */
+    private fun stopTunnel(restart: Boolean = false, restartFromMonitor: Boolean = false) {
         // Токен остановки: если за время закрытия ресурсов пользователь успел нажать
         // «Старт», stopSelf() нового сервиса не касается (иначе VPN гас сразу после старта).
         val stopToken = lifecycle.beginStop()
@@ -2106,7 +2174,11 @@ class TunnelVpnService : VpnService() {
         if (!isRunning && boxService == null && tunInterface == null) {
             startedByMonitor = false
             requestTileAndWidget()
-            stopSelf()
+            if (restart) {
+                mainHandler.post { startTunnel(restartFromMonitor) }
+            } else {
+                stopSelf()
+            }
             return
         }
         isRunning = false
@@ -2116,7 +2188,9 @@ class TunnelVpnService : VpnService() {
         stopPlatformInterfaceMonitor()
         stopProMonitor()
         stopGeminiHealthWatch()
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        if (!restart) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        }
         requestTileAndWidget()
 
         // Забираем ресурсы под тем же замком, под которым их публикует запуск:
@@ -2142,7 +2216,12 @@ class TunnelVpnService : VpnService() {
                 AppLog.e(TAG, "Ошибка закрытия TUN", e)
             }
             if (lifecycle.isCurrent(stopToken)) {
-                stopSelf()
+                if (restart) {
+                    AppLog.i(TAG, "Ресурсы освобождены — поднимаем туннель заново")
+                    mainHandler.post { startTunnel(restartFromMonitor) }
+                } else {
+                    stopSelf()
+                }
             } else {
                 AppLog.i(TAG, "Туннель запустили заново — сервис не останавливаем")
             }
@@ -2554,6 +2633,9 @@ class TunnelVpnService : VpnService() {
 
     private fun isAdBlockDnsEnabled(): Boolean =
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_ADBLOCK_DNS, false)
+
+    /** Split Tunneling: exclude — весь телефон, кроме отмеченных приложений. */
+    private fun isExcludeSplitMode(): Boolean = SplitMode.isExclude(Prefs.getSplitMode(this))
 
     /**
      * Подменяет DNS-сервер в готовом конфиге, не изменяя файл кэша:

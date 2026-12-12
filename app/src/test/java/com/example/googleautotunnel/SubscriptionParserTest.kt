@@ -536,4 +536,92 @@ class SubscriptionParserTest {
         assertEquals(443L, proxy.getInt("server_port").toLong())
         assertEquals("example.com", proxy.getString("server"))
     }
+
+    // --- Импорт подписок/ключей из буфера и «Поделиться» ---
+
+    @Test
+    fun extractsSourcesFromShareText() {
+        val key = "vless://$uuid@example.com:443?type=tcp&security=tls#DE-1"
+        val text = "Смотри какой сервер: $key — работает!"
+
+        assertEquals(listOf(key), SubscriptionParser.extractSources(text))
+    }
+
+    @Test
+    fun extractsAllSupportedSchemes() {
+        val text = """
+            https://sub.example/list
+            vless://$uuid@example.com:443?type=tcp#DE-1
+            trojan://pass@example.com:443#NL-1
+            ss://YWVzLTI1Ni1nY206cGFzcw==@example.com:8388#PL-1
+            hy2://pass@example.com:443#FI-1
+            hysteria2://pass@example.com:8443#SE-1
+        """.trimIndent()
+
+        val sources = SubscriptionParser.extractSources(text)
+
+        assertEquals(6, sources.size)
+        assertTrue(sources[0].startsWith("https://"))
+        assertTrue(sources.any { it.startsWith("vless://") })
+        assertTrue(sources.any { it.startsWith("trojan://") })
+        assertTrue(sources.any { it.startsWith("ss://") })
+        assertTrue(sources.any { it.startsWith("hy2://") })
+        assertTrue(sources.any { it.startsWith("hysteria2://") })
+    }
+
+    @Test
+    fun stripsTrailingPunctuationAndDuplicates() {
+        val text = """
+            (1) https://a.example/sub).
+            (2) https://a.example/sub
+            «vless://key» —
+        """.trimIndent()
+
+        assertEquals(
+            listOf("https://a.example/sub", "vless://key"),
+            SubscriptionParser.extractSources(text)
+        )
+    }
+
+    @Test
+    fun ignoresCommentsAndPlainText() {
+        assertEquals(
+            emptyList<String>(),
+            SubscriptionParser.extractSources(
+                "просто текст без ссылок\n# https://commented.example/sub"
+            )
+        )
+    }
+
+    @Test
+    fun mergeAppendsOnlyNewSourcesAndKeepsOrder() {
+        val existing = "https://a.example/sub1\nhttps://b.example/sub2"
+        val addition = """
+            https://b.example/sub2
+            vless://$uuid@example.com:443?type=tcp#DE-1
+        """.trimIndent()
+
+        assertEquals(
+            listOf(
+                "https://a.example/sub1",
+                "https://b.example/sub2",
+                "vless://$uuid@example.com:443?type=tcp#DE-1"
+            ),
+            SubscriptionParser.mergeSourceUrls(existing, addition)
+        )
+        assertEquals(1, SubscriptionParser.countNewSources(existing, addition))
+        assertEquals(
+            existing,
+            SubscriptionParser.mergeSourceText(existing, "https://b.example/sub2")
+        )
+    }
+
+    @Test
+    fun countNewSourcesReportsZeroForDuplicates() {
+        val existing = " https://a.example/sub1 \n\n https://b.example/sub2 "
+
+        assertEquals(0, SubscriptionParser.countNewSources(existing, "https://a.example/sub1"))
+        assertEquals(1, SubscriptionParser.countNewSources(existing, "https://c.example/sub3"))
+        assertEquals(0, SubscriptionParser.countNewSources(existing, " "))
+    }
 }

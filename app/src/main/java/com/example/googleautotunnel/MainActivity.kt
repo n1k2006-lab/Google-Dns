@@ -1,6 +1,7 @@
 package com.example.googleautotunnel
 
 import android.Manifest
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -8,9 +9,11 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.fragment.app.commit
 import com.example.googleautotunnel.databinding.ActivityMainBinding
+import com.google.android.material.snackbar.Snackbar
 
 /**
  * Контейнер трёх вкладок: «Главная», «Серверы», «Настройки».
@@ -42,6 +45,66 @@ class MainActivity : AppCompatActivity() {
 
         if (savedInstanceState == null) {
             showTab(R.id.nav_home)
+            // Из другого приложения пришла подписка или ключ (ACTION_SEND / ACTION_VIEW).
+            handleIncomingIntent(intent)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    /**
+     * Приём подписки/ключа из другого приложения: «Поделиться» (`ACTION_SEND`, text/plain)
+     * или клик по ссылке `vless://`, `trojan://`, `ss://`, `hy2://`, `hysteria2://`.
+     *
+     * В prefs ничего не пишется без согласия: сначала диалог «Добавить подписку/ключ
+     * в список?». После добавления для работающего VPN показывается Snackbar
+     * с кнопкой «Применить» — туннель пересоберётся одним тапом.
+     */
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        val raw = when (intent.action) {
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
+            Intent.ACTION_VIEW -> intent.dataString.orEmpty()
+            else -> return
+        }
+        val sources = SubscriptionParser.extractSources(raw)
+        if (sources.isEmpty()) return
+        confirmAddSources(sources)
+    }
+
+    private fun confirmAddSources(sources: List<String>) {
+        val preview = if (sources.size <= 3) {
+            sources.joinToString("\n")
+        } else {
+            sources.take(3).joinToString("\n") + "\n… ещё ${sources.size - 3}"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Добавить подписку/ключ в список?")
+            .setMessage(preview)
+            .setPositiveButton("Добавить") { _, _ -> addSources(sources) }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun addSources(sources: List<String>) {
+        // addSubscriptionSources дописывает без дублей и сразу сохраняет в Prefs.
+        val added = Prefs.addSubscriptionSources(this, sources.joinToString("\n"))
+        if (added == 0) {
+            Toast.makeText(this, "Эта подписка уже есть в списке", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val text = if (added == 1) "Подписка добавлена" else "Добавлено источников: $added"
+        Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+        if (TunnelVpnService.isRunning) {
+            Snackbar.make(binding.root, R.string.settings_changed, Snackbar.LENGTH_LONG)
+                .setAction(R.string.settings_apply) {
+                    TunnelUi.sendServiceAction(this, TunnelVpnService.ACTION_RESTART)
+                }
+                .show()
         }
     }
 

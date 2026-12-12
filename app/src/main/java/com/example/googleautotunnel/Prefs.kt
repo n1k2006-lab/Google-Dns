@@ -8,6 +8,11 @@ object Prefs {
     private const val PREF_NAME = "auto_tunnel_prefs"
     private const val KEY_MODE = "mode"
     private const val KEY_PACKAGES = "target_packages"
+    /**
+     * Режим Split Tunneling: `include` — через VPN только выбранные приложения
+     * (по умолчанию), `exclude` — весь телефон, кроме выбранных (см. [SplitMode]).
+     */
+    const val KEY_SPLIT_MODE = "split_mode"
     private const val KEY_PROXY_URI = "proxy_uri"
     private const val KEY_FORCE_REFRESH = "force_refresh"
     private const val KEY_LAST_FETCH = "last_fetch_time"
@@ -63,6 +68,19 @@ object Prefs {
             .edit().putString(KEY_PACKAGES, rawText).apply()
     }
 
+    /** Текущий режим Split Tunneling; неизвестное значение сводится к include. */
+    fun getSplitMode(context: Context): String = SplitMode.normalize(
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_SPLIT_MODE, SplitMode.DEFAULT)
+    )
+
+    fun setSplitMode(context: Context, mode: String) {
+        val normalized = SplitMode.normalize(mode)
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        if (prefs.getString(KEY_SPLIT_MODE, null) == normalized) return
+        prefs.edit().putString(KEY_SPLIT_MODE, normalized).apply()
+    }
+
     /**
      * Задержка автоотключения VPN после ухода из целевого приложения, в секундах.
      * Хранится только один из пресетов [MONITOR_STOP_DELAY_SEC_PRESETS]: старое или
@@ -114,6 +132,25 @@ object Prefs {
             .putString(KEY_PROXY_URI, normalized)
             .putBoolean(KEY_FORCE_REFRESH, changed)
             .apply()
+    }
+
+    /**
+     * Дописывает подписки/ключи к текущему списку без дублей и сразу сохраняет.
+     *
+     * Используется кнопкой «Вставить из буфера» и приёмом `ACTION_SEND` / `ACTION_VIEW`
+     * из других приложений: в буфере или ссылке обычно лежит «мусор» вокруг URL,
+     * поэтому кандидаты вытаскивает [SubscriptionParser.extractSources].
+     *
+     * @return сколько источников реально добавилось (0 — всё уже было в списке).
+     */
+    fun addSubscriptionSources(context: Context, raw: String): Int {
+        if (raw.isBlank()) return 0
+        val previous = getProxyUri(context)
+        val added = SubscriptionParser.countNewSources(previous, raw)
+        if (added == 0) return 0
+        val merged = SubscriptionParser.mergeSourceUrls(previous, raw)
+        setProxyUri(context, merged.joinToString("\n"))
+        return added
     }
 
     fun consumeForceRefresh(context: Context): Boolean {
