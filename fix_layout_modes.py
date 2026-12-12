@@ -79,6 +79,7 @@ settings_layout = read_text("app/src/main/res/layout/fragment_settings.xml")
 item_layout = read_text("app/src/main/res/layout/item_server.xml")
 picker_layout_new = read_text("app/src/main/res/layout/dialog_app_picker.xml")
 item_app_layout = read_text("app/src/main/res/layout/item_app.xml")
+bottom_sheet_layout = read_text("app/src/main/res/layout/bottom_sheet_server_actions.xml")
 all_layouts = "\n".join(
     (
         main_layout,
@@ -88,6 +89,7 @@ all_layouts = "\n".join(
         item_layout,
         picker_layout_new,
         item_app_layout,
+        bottom_sheet_layout,
     )
 )
 
@@ -111,6 +113,7 @@ for layout_name in (
     "item_server",
     "dialog_app_picker",
     "item_app",
+    "bottom_sheet_server_actions",
 ):
     assert os.path.exists(f"app/src/main/res/layout/{layout_name}.xml"), \
         f"Нет layout {layout_name}.xml"
@@ -213,30 +216,46 @@ assert "Запустить VPN" in servers_layout, "В пустом состоя
 assert "@+id/serversStartVpn" in servers_layout, "У кнопки пустого состояния нет id"
 assert "VPN выключен" in servers_layout, "Пустое состояние не объясняет выключенный VPN"
 
-# Поиск и быстрые фильтры.
+# Поиск и быстрые фильтры. Базовые подписи без эмодзи: счётчики в чипах
+# добавляет ServersFragment.updateFilterChips, а цвет несут сами Chip-стили.
 assert "@+id/serverSearch" in servers_layout, "Нет строки поиска сервера"
 for chip, label in (
     ("chipAll", "Все"),
-    ("chipGemini", "✅ Gemini"),
-    ("chipFavorites", "⭐ Избранное"),
-    ("chipFast", "Пинг &lt; 150 мс"),
-    ("chipHidden", "🙈 Скрытые"),
+    ("chipGemini", "Gemini"),
+    ("chipFavorites", "Избранные"),
+    ("chipFast", "&lt;150 мс"),
+    ("chipHidden", "Скрытые"),
 ):
     assert f"@+id/{chip}" in servers_layout, f"Нет фильтра {chip}"
     assert label in servers_layout, f"Фильтр {chip} должен называться «{label}»"
 assert "setOnCheckedStateChangeListener" in servers_code, "Фильтры ChipGroup не обрабатываются"
 
-# Строка списка: индикатор текущего узла, флаг, имя, бейдж, пинг, ⭐ и ✅.
+# Строка списка: карточка, индикатор текущего узла, флаг, имя, бейдж, тег, пинг,
+# ⭐, ✅ и «⋮». Активный узел подсвечивает карточку целиком (ServerAdapter).
 for view_id in (
+    "serverCard",
     "rowCurrent",
     "rowFlag",
     "rowName",
     "rowBadge",
+    "rowTag",
     "rowPing",
     "rowFavorite",
     "rowTrust",
+    "rowMore",
 ):
     assert f"@+id/{view_id}" in item_layout, f"В item_server.xml нет {view_id}"
+for attr in ('app:cardCornerRadius="16dp"', 'app:cardElevation="0dp"',
+             'android:layout_marginBottom="8dp"',
+             'android:clickable="true"', 'android:focusable="true"'):
+    assert attr in item_layout, f"Карточка сервера: нет {attr}"
+assert "@drawable/bg_pill" in item_layout, \
+    "Индикатор узла и плашка статуса должны использовать bg_pill"
+for icon in ("@drawable/ic_star_border", "@drawable/ic_verified_user",
+             "@drawable/ic_more_vert"):
+    assert icon in item_layout, f"В строке сервера нет иконки {icon}"
+assert 'android:fontFamily="monospace"' in item_layout, \
+    "Тег узла (rowTag) должен быть моноширинным"
 for color in ("ping_fast", "ping_medium", "ping_slow"):
     assert f"R.color.{color}" in helper_code, f"Пинг не окрашивается через {color}"
 # Цвет пинга живёт в одном месте (TunnelUi): два одинаковых метода в экранах
@@ -323,6 +342,14 @@ for icon_name in (
     "ic_help_outline",
     "ic_verified_user",
     "ic_sparkle",
+    # UI-блок 3: звезда, меню, глаз и действия списка серверов.
+    "ic_star",
+    "ic_star_border",
+    "ic_more_vert",
+    "ic_visibility",
+    "ic_visibility_off",
+    "ic_speed",
+    "ic_refresh",
 ):
     icon_path = f"app/src/main/res/drawable/{icon_name}.xml"
     assert os.path.exists(icon_path), f"Нет иконки {icon_name}.xml"
@@ -542,7 +569,8 @@ for scheme in ("vless", "trojan", "ss", "hy2", "hysteria2"):
 
 # Пинги и статусы серверов.
 assert "fun pingNode(" in helper_code, "Нет pingNode в TunnelUi"
-assert "fun pingAllServers()" in servers_code, "Нет pingAllServers на экране серверов"
+assert "fun pingAllServers(fromSwipe: Boolean = false)" in servers_code, \
+    "Нет pingAllServers с режимом Pull-to-Refresh на экране серверов"
 assert "fun pingAllNodes(" in helper_code, "Нет пула пингов (pingAllNodes)"
 assert "ACTION_PIN_NODE" in service, "Нет закрепления сервера (ACTION_PIN_NODE)"
 assert "fun switchToNextServer(manual: Boolean)" in service, \
@@ -681,7 +709,9 @@ assert "private fun runGeminiScan(sweepAll: Boolean" in gemini_scanner_code, \
     "Скан должен уметь проверять все серверы, а не только до первого рабочего"
 assert "notifySweepProgress" in gemini_scanner_code, \
     "Нет прогресса проверки всех серверов в шторке"
-assert "Проверить Gemini" in servers_layout, "Кнопка должна называться «Проверить Gemini»"
+assert 'android:text="Gemini"' in servers_layout, \
+    "Кнопка скана в шапке должна называться «Gemini»"
+assert '"Стоп скан"' in servers_code, "Во время скана кнопка должна называться «Стоп скан»"
 assert "ПРОВЕРИТЬ РЕГИОН" not in all_layouts, "Кнопки «ПРОВЕРИТЬ РЕГИОН» больше нет"
 for removed_id in ("geminiOnlyCheckBox", "geminiStrictCheckBox", "geminiPageCheckCheckBox"):
     assert removed_id not in all_layouts, f"Галочки региона убраны: {removed_id}"
@@ -770,6 +800,7 @@ for path in (
     "LibboxPlatformAdapterTest.kt",
     "GeminiScannerTest.kt",
     "NotificationStyleTest.kt",
+    "ServerAdapterTest.kt",
 ):
     assert os.path.exists(f"app/src/test/java/com/example/googleautotunnel/{path}"), \
         f"Нет тестов {path}"
@@ -947,6 +978,7 @@ for layout_name in (
     "item_app",
     "dialog_app_picker",
     "activity_gemini_launcher",
+    "bottom_sheet_server_actions",
 ):
     layout_text = read_text(f"app/src/main/res/layout/{layout_name}.xml")
     for light_color in ("#FFFFFF", "#ffffff", "#F5F5F5", "#000000",
@@ -1012,6 +1044,112 @@ assert_tnum(servers_layout, "serversSummary", "fragment_servers.xml")
 assert_tnum(servers_layout, "serversScanText", "fragment_servers.xml")
 assert_tnum(item_layout, "rowPing", "item_server.xml")
 assert_tnum(gemini_layout, "geminiStatus", "activity_gemini_launcher.xml")
+
+# --- UI-блок 3: редизайн вкладки «Серверы» ---
+# Pull-to-Refresh: зависимость, контейнер и сброс индикатора.
+assert "swiperefreshlayout:1.1.0" in build_gradle, \
+    "Нет androidx.swiperefreshlayout:swiperefreshlayout:1.1.0"
+assert "androidx.swiperefreshlayout.widget.SwipeRefreshLayout" in servers_layout, \
+    "Список серверов должен быть обёрнут в SwipeRefreshLayout"
+assert "@+id/serversSwipeRefresh" in servers_layout, \
+    "У SwipeRefreshLayout нет id serversSwipeRefresh"
+assert 'android:clipToPadding="false"' in servers_layout and \
+    'android:paddingBottom="12dp"' in servers_layout, \
+    "serversList должен прокручиваться под низ с отступом 12dp"
+assert "serversSwipeRefresh.setColorSchemeResources(R.color.state_running)" in servers_code, \
+    "Индикатор обновления красится state_running"
+assert "setProgressBackgroundColorSchemeColor(" in servers_code and \
+    "colorSurfaceContainerHigh" in servers_code, \
+    "Фон индикатора обновления — ?attr/colorSurfaceContainerHigh"
+assert "serversSwipeRefresh.setOnRefreshListener" in servers_code, \
+    "Свайп вниз не запускает пинги"
+assert "pingAllServers(fromSwipe = true)" in servers_code, \
+    "Pull-to-Refresh должен звать pingAllServers(fromSwipe = true)"
+assert servers_code.count("serversSwipeRefresh.isRefreshing = false") >= 3, \
+    "Индикатор обновления должен сбрасываться и в finally, и при раннем выходе"
+assert "binding.serversSwipeRefresh.isVisible = running && !empty" in servers_code and \
+    "binding.serversList.isVisible = running && !empty" in servers_code, \
+    "Список и Pull-to-Refresh прячутся вместе с пустым состоянием"
+assert "binding.serversSwipeRefresh.isEnabled =" in servers_code, \
+    "Во время скана Pull-to-Refresh должен отключаться"
+
+# Компактная шапка: три TonalButton с векторными иконками и короткими подписями.
+for button_id, icon in (
+    ("pingButton", "@drawable/ic_speed"),
+    ("geminiScanButton", "@drawable/ic_sparkle"),
+    ("refreshBaseButton", "@drawable/ic_refresh"),
+):
+    assert f"@+id/{button_id}" in servers_layout, f"Нет кнопки {button_id}"
+    assert f'app:icon="{icon}"' in servers_layout, f"У {button_id} нет иконки {icon}"
+assert 'app:cornerRadius="14dp"' in servers_layout, "Кнопки шапки скругляются на 14dp"
+assert 'app:iconSize="18dp"' in servers_layout and 'app:iconPadding="6dp"' in servers_layout, \
+    "Иконки кнопок шапки — 18dp с отступом 6dp"
+
+# Счётчики в чипах: чистая модель + подписи из фрагмента.
+picker_model_code = read_text(f"{BASE}/ServerPickerModel.kt")
+assert "data class FilterCounts(" in picker_model_code, "Нет модели FilterCounts"
+assert "fun filterCounts(rows: List<Row>): FilterCounts" in picker_model_code, \
+    "Нет подсчёта счётчиков фильтров"
+assert "ServerPickerModel.filterCounts(rows)" in servers_code, \
+    "Чипы фильтров не получают счётчики"
+for chip_label in ("Все · ", "Gemini · ", "Избранные · ", "<150 мс · ", "Скрытые · "):
+    assert chip_label in servers_code, f"Нет подписи чипа со счётчиком «{chip_label}»"
+assert "fun updateFilterChips(counts: ServerPickerModel.FilterCounts?)" in servers_code, \
+    "Нет updateFilterChips для подписей чипов"
+assert "updateFilterChips(null)" in servers_code, \
+    "При выключенном VPN чипы должны сбрасываться к базовым подписям"
+assert "Показано $visible из ${summary.total}" in servers_code, \
+    "Сводка должна оставаться одной аккуратной строкой"
+
+# Плашка статуса: чистая функция badgeStyle + цвета из палитры (обе темы).
+assert "fun badgeStyle(row: ServerPickerModel.Row)" in adapter_code, \
+    "Нет ServerAdapter.badgeStyle для unit-тестов"
+assert "favorite_active" in colors_xml and "favorite_active" in night_colors_xml, \
+    "Цвет активной звезды должен быть в обеих палитрах"
+assert "R.color.state_running_container" in adapter_code and \
+    "R.color.state_blocked_container" in adapter_code and \
+    "R.color.state_stopped_container" in adapter_code, \
+    "Плашка статуса должна использовать контейнеры state_*"
+assert "ViewCompat.setBackgroundTintList(" in adapter_code, \
+    "Фон плашки красится через setBackgroundTintList"
+assert "binding.rowTag.text = row.name" in adapter_code, \
+    "Тег узла выводится в rowTag"
+assert "R.drawable.ic_star_border" in adapter_code and \
+    "R.drawable.ic_star" in adapter_code, \
+    "Звезда избранного должна менять залитую/контурную иконку"
+
+# Шторка действий по серверу: шапка, разделитель и четыре строки.
+for view_id in (
+    "sheetFlag",
+    "sheetTitle",
+    "sheetSubtitle",
+    "actionConnect",
+    "actionConnectTitle",
+    "actionFavorite",
+    "actionFavoriteIcon",
+    "actionFavoriteTitle",
+    "actionTrust",
+    "actionBlacklist",
+    "actionBlacklistIcon",
+    "actionBlacklistTitle",
+):
+    assert f"@+id/{view_id}" in bottom_sheet_layout, \
+        f"В bottom_sheet_server_actions.xml нет {view_id}"
+assert "BottomSheetDragHandleView" in bottom_sheet_layout, "У шторки нет drag handle"
+assert "MaterialDivider" in bottom_sheet_layout, "В шторке нет разделителя"
+assert 'android:minHeight="52dp"' in bottom_sheet_layout, \
+    "Строки шторки должны быть не ниже 52dp"
+assert "private fun showServerActionsSheet(" in servers_code, \
+    "Нет шторки действий по серверу"
+assert "onLongPress = ::showServerActionsSheet" in servers_code, \
+    "Долгое нажатие/«⋮» должны открывать шторку"
+assert "actionsSheet?.dismiss()" in servers_code, "onDestroyView не закрывает шторку"
+assert "R.drawable.ic_visibility_off" in servers_code and \
+    "R.drawable.ic_visibility" in servers_code, \
+    "Строка «Скрыть/Вернуть в автовыбор» должна менять иконку"
+assert "Доверять для Gemini (30 дней)" in bottom_sheet_layout, \
+    "Нет строки «Доверять для Gemini (30 дней)»"
+
 
 # Хаптика: лёгкий тик на переключениях и подтверждение основного действия.
 assert "fun hapticTap(view: View)" in helper_code, "Нет TunnelUi.hapticTap"

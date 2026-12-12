@@ -44,6 +44,39 @@ object ServerPickerModel {
         val averageDelayMs: Int
     )
 
+    /** Счётчики по строкам для подписей чипов фильтров (до применения выбранного чипа). */
+    data class FilterCounts(
+        val all: Int,
+        val gemini: Int,
+        val favorites: Int,
+        val fast: Int,
+        val hidden: Int
+    )
+
+    /**
+     * Счётчики для чипов: считаются по тем же правилам, что и фильтры
+     * ([HIDDEN_BADGE], «✅», избранное, пинг 1..149 мс).
+     */
+    fun filterCounts(rows: List<Row>): FilterCounts {
+        var gemini = 0
+        var favorites = 0
+        var fast = 0
+        var hidden = 0
+        for (row in rows) {
+            if (row.badge.startsWith("✅")) gemini++
+            if (row.isFavorite) favorites++
+            if (row.delayMs in 1 until 150) fast++
+            if (row.isBlacklisted) hidden++
+        }
+        return FilterCounts(
+            all = rows.size,
+            gemini = gemini,
+            favorites = favorites,
+            fast = fast,
+            hidden = hidden
+        )
+    }
+
     /**
      * Порядок строк: активный узел, избранные, затем по метке статуса и пингу.
      * Узлы из чёрного списка всегда в самом низу: они видны, но не мешают выбору.

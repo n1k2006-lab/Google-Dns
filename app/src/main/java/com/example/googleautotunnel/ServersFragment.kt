@@ -2,6 +2,7 @@ package com.example.googleautotunnel
 
 import android.app.Activity
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.net.VpnService
 import android.os.Bundle
 import android.os.Handler
@@ -11,14 +12,19 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.core.view.isVisible
+import androidx.core.widget.ImageViewCompat
 import androidx.core.widget.doAfterTextChanged
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
+import com.example.googleautotunnel.databinding.BottomSheetServerActionsBinding
 import com.example.googleautotunnel.databinding.FragmentServersBinding
+import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.google.android.material.color.MaterialColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -60,6 +66,9 @@ class ServersFragment : Fragment() {
     /** Текущий узел из [TunnelState]: меняем подсветку, только когда он реально сменился. */
     private var lastCurrentNode: String = ""
 
+    /** Открытая шторка действий: при уходе с экрана её нужно закрыть. */
+    private var actionsSheet: BottomSheetDialog? = null
+
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -83,10 +92,22 @@ class ServersFragment : Fragment() {
             onSelect = ::selectServer,
             onFavorite = ::toggleFavorite,
             onTrust = ::trustServer,
-            onLongPress = ::toggleBlacklist
+            onLongPress = ::showServerActionsSheet
         )
         binding.serversList.layoutManager = LinearLayoutManager(requireContext())
         binding.serversList.adapter = adapter
+
+        // Pull-to-Refresh: свайп вниз запускает пинги всех узлов.
+        binding.serversSwipeRefresh.setColorSchemeResources(R.color.state_running)
+        binding.serversSwipeRefresh.setProgressBackgroundColorSchemeColor(
+            MaterialColors.getColor(
+                binding.serversSwipeRefresh,
+                com.google.android.material.R.attr.colorSurfaceContainerHigh
+            )
+        )
+        binding.serversSwipeRefresh.setOnRefreshListener {
+            pingAllServers(fromSwipe = true)
+        }
 
         binding.serverSearch.doAfterTextChanged { refreshRows() }
 
@@ -162,6 +183,8 @@ class ServersFragment : Fragment() {
         pingJob?.cancel()
         cacheJob?.cancel()
         ui.removeCallbacksAndMessages(null)
+        actionsSheet?.dismiss()
+        actionsSheet = null
         super.onDestroyView()
         _binding = null
     }
@@ -239,9 +262,10 @@ class ServersFragment : Fragment() {
     /** Прогресс скана в шапке; во время скана кнопка становится «Стоп скан». */
     private fun renderScan(snapshot: TunnelState.Snapshot) {
         binding.serversScanBox.isVisible = snapshot.scanActive
-        binding.geminiScanButton.text =
-            if (snapshot.scanActive) "Стоп скан" else "Проверить Gemini"
+        binding.geminiScanButton.text = if (snapshot.scanActive) "Стоп скан" else "Gemini"
         binding.pingButton.isEnabled = !snapshot.scanActive && !pinging
+        binding.serversSwipeRefresh.isEnabled =
+            TunnelVpnService.isRunning && !snapshot.scanActive
         if (!snapshot.scanActive) return
         binding.serversScanText.text =
             "${snapshot.scanChecked}/${snapshot.scanTotal} · ✅ ${snapshot.scanOk}"
@@ -264,6 +288,15 @@ class ServersFragment : Fragment() {
         binding.serversEmpty.isVisible = !running || empty
         binding.serversStartVpn.isVisible = !running
         binding.serversList.isVisible = running && !empty
+        binding.serversSwipeRefresh.isVisible = running && !empty
+        binding.serversSwipeRefresh.isEnabled =
+            running && !TunnelState.snapshot().scanActive
+        if (!running) {
+            // Список скрыт — индикатор обновления не должен остаться крутиться,
+            // а чипы возвращаются к базовым подписям без счётчиков.
+            binding.serversSwipeRefresh.isRefreshing = false
+            updateFilterChips(null)
+        }
         binding.serversEmptyText.text = when {
             !running -> "VPN выключен — список серверов появится после подключения."
             !state.isLoaded() -> "Загружаю список серверов…"
@@ -320,18 +353,23 @@ class ServersFragment : Fragment() {
      * с экрана или остановка туннеля больше не оставляют пул на 80 узлов жить
      * до 45 секунд и не блокируют кнопку «Пинги».
      */
-    private fun pingAllServers() {
+    private fun pingAllServers(fromSwipe: Boolean = false) {
         // Атомарный захват «пингую»: два быстрых нажатия не запускают два пула потоков.
-        if (!state.tryBeginPing()) return
+        if (!state.tryBeginPing()) {
+            if (_binding != null) binding.serversSwipeRefresh.isRefreshing = false
+            return
+        }
         val names = state.names()
         if (names.isEmpty()) {
             state.endPing()
+            if (_binding != null) binding.serversSwipeRefresh.isRefreshing = false
             return
         }
         val appContext = requireContext().applicationContext
         pinging = true
         binding.pingButton.isEnabled = false
-        toast("Проверяю пинги: ${names.size} узлов")
+        // При свайпе индикатор обновления уже показывает, что идёт работа.
+        if (!fromSwipe) toast("Проверяю пинги: ${names.size} узлов")
         pingJob?.cancel()
         pingJob = viewLifecycleOwner.lifecycleScope.launch {
             try {
@@ -351,6 +389,7 @@ class ServersFragment : Fragment() {
                 pinging = false
                 if (_binding != null) {
                     binding.pingButton.isEnabled = !TunnelState.snapshot().scanActive
+                    binding.serversSwipeRefresh.isRefreshing = false
                 }
             }
         }
@@ -403,19 +442,40 @@ class ServersFragment : Fragment() {
         }
         val visible = rows.filter(::matchesFilter)
         adapter.submitList(visible)
+        // Счётчики считаются по строкам до применения чипа, поэтому видны сразу все категории.
+        updateFilterChips(ServerPickerModel.filterCounts(rows))
         binding.serversSummary.text = summaryText(visible.size)
         updateEmptyState(visible.isEmpty())
     }
 
+    /** Подписи чипов со счётчиками: «Gemini · 12», «Скрытые · 2». */
+    private fun updateFilterChips(counts: ServerPickerModel.FilterCounts?) {
+        if (_binding == null) return
+        binding.chipAll.text =
+            if (counts != null && counts.all > 0) "Все · ${counts.all}" else "Все"
+        binding.chipGemini.text =
+            if (counts != null && counts.gemini > 0) "Gemini · ${counts.gemini}" else "Gemini"
+        binding.chipFavorites.text = if (counts != null && counts.favorites > 0) {
+            "Избранные · ${counts.favorites}"
+        } else {
+            "Избранные"
+        }
+        binding.chipFast.text =
+            if (counts != null && counts.fast > 0) "<150 мс · ${counts.fast}" else "<150 мс"
+        binding.chipHidden.text =
+            if (counts != null && counts.hidden > 0) "Скрытые · ${counts.hidden}" else "Скрытые"
+    }
+
+    /**
+     * Сводка одной строкой: счётчики категорий уже живут в чипах, поэтому здесь
+     * только видимое количество, средний пинг и число неотвечающих узлов.
+     */
     private fun summaryText(visible: Int): String {
         val summary = state.summary(System.currentTimeMillis())
-        val average = if (summary.averageDelayMs > 0) {
-            " · средний пинг ${summary.averageDelayMs} мс"
-        } else {
-            ""
-        }
-        return "✅ ${summary.ok} · 🚫 ${summary.blocked} · ❔ ${summary.unknown} · " +
-            "⛔ ${summary.dead} из ${summary.total}$average\nПоказано: $visible"
+        val parts = mutableListOf("Показано $visible из ${summary.total}")
+        if (summary.averageDelayMs > 0) parts.add("средний пинг ${summary.averageDelayMs} мс")
+        if (summary.dead > 0) parts.add("не отвечают ${summary.dead}")
+        return parts.joinToString(" · ")
     }
 
     private fun matchesFilter(row: ServerPickerModel.Row): Boolean = when (filter) {
@@ -514,6 +574,93 @@ class ServersFragment : Fragment() {
             else "Узел снова доступен: ${row.label}"
         )
         refreshRows()
+    }
+
+    /**
+     * Шторка действий по серверу: подключиться, избранное, «доверять» и чёрный список.
+     *
+     * Открывается кнопкой «⋮» и долгим нажатием по карточке. Все действия — прежние
+     * методы экрана, поэтому поведение (включая переключение туннеля при скрытии
+     * активного узла) не меняется.
+     */
+    private fun showServerActionsSheet(row: ServerPickerModel.Row) {
+        if (_binding == null) return
+        val sheetBinding = BottomSheetServerActionsBinding.inflate(layoutInflater)
+        val sheet = BottomSheetDialog(requireContext())
+        sheet.setContentView(sheetBinding.root)
+
+        sheetBinding.sheetFlag.text = TunnelUi.flagOfTag(row.name)
+        sheetBinding.sheetTitle.text =
+            TunnelUi.countryNameOfTag(row.name).ifEmpty { row.name }
+        val pingText = if (row.delayMs > 0) "${row.delayMs} мс" else "—"
+        sheetBinding.sheetSubtitle.text =
+            "${row.name} · $pingText · ${ServerAdapter.badgeStyle(row).text}"
+
+        val neutral = MaterialColors.getColor(
+            sheetBinding.root,
+            com.google.android.material.R.attr.colorOnSurfaceVariant
+        )
+
+        // Подключиться: для активного узла строка неактивна.
+        if (row.isCurrent) {
+            sheetBinding.actionConnect.isEnabled = false
+            sheetBinding.actionConnect.alpha = 0.5f
+            sheetBinding.actionConnectTitle.text = "Уже подключён"
+        } else {
+            sheetBinding.actionConnectTitle.text = "Подключиться"
+            sheetBinding.actionConnect.setOnClickListener {
+                TunnelUi.hapticTap(it)
+                selectServer(row)
+                sheet.dismiss()
+            }
+        }
+
+        val favorite = row.isFavorite
+        sheetBinding.actionFavoriteIcon.setImageResource(
+            if (favorite) R.drawable.ic_star else R.drawable.ic_star_border
+        )
+        ImageViewCompat.setImageTintList(
+            sheetBinding.actionFavoriteIcon,
+            ColorStateList.valueOf(
+                if (favorite) {
+                    ContextCompat.getColor(requireContext(), R.color.favorite_active)
+                } else {
+                    neutral
+                }
+            )
+        )
+        sheetBinding.actionFavoriteTitle.text =
+            if (favorite) "Убрать из избранного" else "Добавить в избранное"
+        sheetBinding.actionFavorite.setOnClickListener {
+            TunnelUi.hapticTap(it)
+            toggleFavorite(row)
+            sheet.dismiss()
+        }
+
+        sheetBinding.actionTrust.setOnClickListener {
+            TunnelUi.hapticTap(it)
+            trustServer(row)
+            sheet.dismiss()
+        }
+
+        val hidden = row.isBlacklisted
+        sheetBinding.actionBlacklistIcon.setImageResource(
+            if (hidden) R.drawable.ic_visibility else R.drawable.ic_visibility_off
+        )
+        sheetBinding.actionBlacklistTitle.text =
+            if (hidden) "Вернуть в автовыбор" else "Скрыть из автовыбора"
+        sheetBinding.actionBlacklist.setOnClickListener {
+            TunnelUi.hapticTap(it)
+            toggleBlacklist(row)
+            sheet.dismiss()
+        }
+
+        sheet.setOnDismissListener {
+            if (actionsSheet === sheet) actionsSheet = null
+        }
+        actionsSheet?.dismiss()
+        actionsSheet = sheet
+        sheet.show()
     }
 
     private fun toast(text: String) {

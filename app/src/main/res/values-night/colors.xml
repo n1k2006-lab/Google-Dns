@@ -19,6 +19,9 @@
     <color name="ping_medium">#FBBF24</color>
     <color name="ping_slow">#F87171</color>
 
+    <!-- Активная звезда избранного (залитая ic_star). -->
+    <color name="favorite_active">#FBBF24</color>
+
     <!-- Поверхности и текст: фон экрана, карточки, обводки, основной/вторичный текст. -->
     <color name="app_background">#111318</color>
     <color name="app_surface">#111318</color>

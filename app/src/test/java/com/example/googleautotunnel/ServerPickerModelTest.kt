@@ -132,6 +132,43 @@ class ServerPickerModelTest {
     }
 
     @Test
+    fun filterCounts_countsAllCategoriesFromUnfilteredRows() {
+        fun row(
+            name: String,
+            delay: Int,
+            badge: String,
+            favorite: Boolean = false,
+            hidden: Boolean = false
+        ) = ServerPickerModel.Row(
+            name = name,
+            label = "🌍 $name",
+            delayMs = delay,
+            badge = badge,
+            dead = badge.startsWith("⛔"),
+            isCurrent = false,
+            isFavorite = favorite,
+            isBlacklisted = hidden
+        )
+
+        val counts = ServerPickerModel.filterCounts(
+            listOf(
+                row("DE-0", 40, "✅ Gemini", favorite = true),
+                row("US-1", 149, "❔ не проверен"),
+                row("NL-2", 150, "❔ не проверен"),
+                row("RU-3", 0, ServerPickerModel.HIDDEN_BADGE, hidden = true),
+                row("FR-4", -1, "⛔ не отвечает")
+            )
+        )
+
+        assertEquals(5, counts.all)
+        assertEquals(1, counts.gemini)
+        assertEquals(1, counts.favorites)
+        // «Быстрый» — только 1..149 мс: 0, 150 и -1 в диапазон не попадают.
+        assertEquals(2, counts.fast)
+        assertEquals(1, counts.hidden)
+    }
+
+    @Test
     fun emptyListGivesZeroedSummary() {
         val summary = ServerPickerModel.summary(emptyList(), emptySet(), emptyMap(), now)
 

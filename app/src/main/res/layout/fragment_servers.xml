@@ -18,10 +18,12 @@
             android:id="@+id/serversSummary"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:ellipsize="end"
             android:fontFeatureSettings="tnum"
+            android:maxLines="1"
             android:text="Серверы не загружены"
-            android:textSize="14sp"
-            android:textStyle="bold" />
+            android:textColor="?attr/colorOnSurfaceVariant"
+            android:textSize="12sp" />
 
         <LinearLayout
             android:id="@+id/serversScanBox"
@@ -93,39 +95,45 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:checked="true"
-                android:text="Все" />
+                android:text="Все"
+                android:textSize="12sp" />
 
             <com.google.android.material.chip.Chip
                 android:id="@+id/chipGemini"
                 style="@style/Widget.Material3.Chip.Filter"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="✅ Gemini" />
+                android:text="Gemini"
+                android:textSize="12sp" />
 
             <com.google.android.material.chip.Chip
                 android:id="@+id/chipFavorites"
                 style="@style/Widget.Material3.Chip.Filter"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="⭐ Избранное" />
+                android:text="Избранные"
+                android:textSize="12sp" />
 
             <com.google.android.material.chip.Chip
                 android:id="@+id/chipFast"
                 style="@style/Widget.Material3.Chip.Filter"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Пинг &lt; 150 мс" />
+                android:text="&lt;150 мс"
+                android:textSize="12sp" />
 
             <com.google.android.material.chip.Chip
                 android:id="@+id/chipHidden"
                 style="@style/Widget.Material3.Chip.Filter"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="🙈 Скрытые" />
+                android:text="Скрытые"
+                android:textSize="12sp" />
         </com.google.android.material.chip.ChipGroup>
     </HorizontalScrollView>
 
-    <!-- Панель действий: пинги, проверка Gemini (во время скана — «Стоп скан»), база. -->
+    <!-- Единый компактный ряд действий: пинги, проверка Gemini (во время скана —
+         «Стоп скан»), обновление базы. -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -136,40 +144,76 @@
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/pingButton"
-            style="@style/PanelAction"
-            android:text="Пинги" />
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:minWidth="0dp"
+            android:text="Пинги"
+            android:textSize="12sp"
+            app:cornerRadius="14dp"
+            app:icon="@drawable/ic_speed"
+            app:iconPadding="6dp"
+            app:iconSize="18dp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/geminiScanButton"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:minWidth="0dp"
+            android:text="Gemini"
+            android:textSize="12sp"
+            app:cornerRadius="14dp"
+            app:icon="@drawable/ic_sparkle"
+            app:iconPadding="6dp"
+            app:iconSize="18dp" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/refreshBaseButton"
-            style="@style/PanelAction"
-            android:layout_marginStart="8dp"
-            android:text="Обновить базу" />
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:minWidth="0dp"
+            android:text="База"
+            android:textSize="12sp"
+            app:cornerRadius="14dp"
+            app:icon="@drawable/ic_refresh"
+            app:iconPadding="6dp"
+            app:iconSize="18dp" />
     </LinearLayout>
 
-    <com.google.android.material.button.MaterialButton
-        android:id="@+id/geminiScanButton"
-        style="@style/Widget.Material3.Button.TonalButton"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginStart="16dp"
-        android:layout_marginTop="4dp"
-        android:layout_marginEnd="16dp"
-        android:text="Проверить Gemini"
-        android:textSize="12sp" />
-
+    <!-- Список с Pull-to-Refresh: свайп вниз запускает пинги всех узлов.
+         Пустое состояние — оверлей поверх списка в том же контейнере. -->
     <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_marginTop="6dp"
         android:layout_weight="1">
 
-        <androidx.recyclerview.widget.RecyclerView
-            android:id="@+id/serversList"
+        <androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+            android:id="@+id/serversSwipeRefresh"
             android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:clipToPadding="false"
-            android:paddingBottom="12dp"
-            android:scrollbars="vertical" />
+            android:layout_height="match_parent">
+
+            <androidx.recyclerview.widget.RecyclerView
+                android:id="@+id/serversList"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:clipToPadding="false"
+                android:paddingBottom="12dp"
+                android:scrollbars="vertical" />
+        </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
 
         <!-- Пустое состояние: VPN выключен или список ещё не загружен. -->
         <LinearLayout

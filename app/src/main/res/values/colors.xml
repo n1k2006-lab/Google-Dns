@@ -16,6 +16,9 @@
     <color name="ping_medium">#F9A825</color>
     <color name="ping_slow">#C62828</color>
 
+    <!-- Активная звезда избранного (залитая ic_star). -->
+    <color name="favorite_active">#D97706</color>
+
     <!-- Палитра поверхностей и текста (светлые значения).
          Тёмные аналоги — в res/values-night/colors.xml; имена обязаны совпадать. -->
     <color name="app_background">#F7F9FC</color>
