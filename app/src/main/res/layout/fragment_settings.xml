@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Настройки: единый ритм карточек M3 (20dp, поверхность + обводка) и
+     сегментированные переключатели MaterialButtonToggleGroup вместо
+     вертикальных RadioGroup. Литеральных цветов нет: только ?attr/... и
+     ресурсы из colors.xml, иначе ночная тема оставила бы «белые пятна». -->
 <androidx.core.widget.NestedScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
@@ -15,16 +19,20 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:text="Настройки"
+            android:textColor="?attr/colorOnSurface"
             android:textSize="22sp"
             android:textStyle="bold" />
 
-        <!-- Движок. -->
+        <!-- Движок: сегментированный переключатель вместо двух RadioButton. -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            app:cardCornerRadius="16dp"
-            app:cardElevation="1dp">
+            app:cardBackgroundColor="?attr/colorSurfaceContainer"
+            app:cardCornerRadius="20dp"
+            app:cardElevation="0dp"
+            app:strokeColor="?attr/colorOutlineVariant"
+            app:strokeWidth="1dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -36,35 +44,51 @@
                     style="@style/CardTitle"
                     android:text="Движок" />
 
-                <RadioGroup
+                <com.google.android.material.button.MaterialButtonToggleGroup
                     android:id="@+id/modeGroup"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:orientation="vertical">
+                    android:layout_marginTop="8dp"
+                    app:selectionRequired="true"
+                    app:singleSelection="true">
 
-                    <com.google.android.material.radiobutton.MaterialRadioButton
+                    <com.google.android.material.button.MaterialButton
                         android:id="@+id/rbBuiltin"
-                        android:layout_width="match_parent"
+                        style="?attr/materialButtonOutlinedStyle"
+                        android:layout_width="0dp"
                         android:layout_height="wrap_content"
-                        android:text="Встроенный VPN (sing-box)" />
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:paddingHorizontal="6dp"
+                        android:text="Встроенный"
+                        android:textSize="12sp" />
 
-                    <com.google.android.material.radiobutton.MaterialRadioButton
+                    <com.google.android.material.button.MaterialButton
                         android:id="@+id/rbV2rayNg"
-                        android:layout_width="match_parent"
+                        style="?attr/materialButtonOutlinedStyle"
+                        android:layout_width="0dp"
                         android:layout_height="wrap_content"
-                        android:text="Контроллер v2rayNG (должен быть установлен)" />
-                </RadioGroup>
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:paddingHorizontal="6dp"
+                        android:text="v2rayNG"
+                        android:textSize="12sp" />
+                </com.google.android.material.button.MaterialButtonToggleGroup>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Приложения в туннеле: выбор галочками + краткий счётчик. -->
+        <!-- Приложения в туннеле: режим split + выбор приложений списком. -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            app:cardCornerRadius="16dp"
-            app:cardElevation="1dp">
+            app:cardBackgroundColor="?attr/colorSurfaceContainer"
+            app:cardCornerRadius="20dp"
+            app:cardElevation="0dp"
+            app:strokeColor="?attr/colorOutlineVariant"
+            app:strokeWidth="1dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -77,25 +101,38 @@
                     android:text="Приложения в туннеле" />
 
                 <!-- Split Tunneling: только выбранные или весь телефон, кроме выбранных. -->
-                <RadioGroup
+                <com.google.android.material.button.MaterialButtonToggleGroup
                     android:id="@+id/splitModeGroup"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:orientation="vertical">
+                    android:layout_marginTop="8dp"
+                    app:selectionRequired="true"
+                    app:singleSelection="true">
 
-                    <com.google.android.material.radiobutton.MaterialRadioButton
+                    <com.google.android.material.button.MaterialButton
                         android:id="@+id/rbSplitInclude"
-                        android:layout_width="match_parent"
+                        style="?attr/materialButtonOutlinedStyle"
+                        android:layout_width="0dp"
                         android:layout_height="wrap_content"
-                        android:text="Только выбранные приложения" />
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:paddingHorizontal="6dp"
+                        android:text="Только выбранные"
+                        android:textSize="12sp" />
 
-                    <com.google.android.material.radiobutton.MaterialRadioButton
+                    <com.google.android.material.button.MaterialButton
                         android:id="@+id/rbSplitExclude"
-                        android:layout_width="match_parent"
+                        style="?attr/materialButtonOutlinedStyle"
+                        android:layout_width="0dp"
                         android:layout_height="wrap_content"
-                        android:text="Весь телефон, кроме выбранных" />
-                </RadioGroup>
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:paddingHorizontal="6dp"
+                        android:text="Кроме выбранных"
+                        android:textSize="12sp" />
+                </com.google.android.material.button.MaterialButtonToggleGroup>
 
                 <TextView
                     android:id="@+id/appsSummary"
@@ -108,16 +145,23 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="Выбрать приложения (иконки, поиск, пресеты)" />
+                    android:text="Выбрать приложения"
+                    app:cornerRadius="14dp"
+                    app:icon="@drawable/ic_apps"
+                    app:iconSize="18dp" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
+
         <!-- Подписки: поле ссылок + сводка узлов. -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            app:cardCornerRadius="16dp"
-            app:cardElevation="1dp">
+            app:cardBackgroundColor="?attr/colorSurfaceContainer"
+            app:cardCornerRadius="20dp"
+            app:cardElevation="0dp"
+            app:strokeColor="?attr/colorOutlineVariant"
+            app:strokeWidth="1dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -130,20 +174,26 @@
                     android:text="Подписки" />
 
                 <com.google.android.material.textfield.TextInputLayout
-                    style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
+                    style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:hint="Подписки: по одной ссылке в строке">
+                    android:hint="Подписки: по одной ссылке в строке"
+                    app:boxCornerRadiusBottomEnd="14dp"
+                    app:boxCornerRadiusBottomStart="14dp"
+                    app:boxCornerRadiusTopEnd="14dp"
+                    app:boxCornerRadiusTopStart="14dp">
 
                     <com.google.android.material.textfield.TextInputEditText
                         android:id="@+id/proxyInput"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
                         android:gravity="top|start"
                         android:inputType="textMultiLine|textNoSuggestions"
-                        android:minLines="2"
-                        android:textSize="14sp" />
+                        android:maxLines="6"
+                        android:minLines="3"
+                        android:textSize="13sp" />
                 </com.google.android.material.textfield.TextInputLayout>
 
                 <TextView
@@ -162,16 +212,23 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="Вставить из буфера" />
+                    android:text="Вставить из буфера"
+                    app:cornerRadius="14dp"
+                    app:icon="@drawable/ic_content_paste"
+                    app:iconSize="18dp" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
+
         <!-- Автоотключение VPN: режим + задержка AppMonitorService. -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            app:cardCornerRadius="16dp"
-            app:cardElevation="1dp">
+            app:cardBackgroundColor="?attr/colorSurfaceContainer"
+            app:cardCornerRadius="20dp"
+            app:cardElevation="0dp"
+            app:strokeColor="?attr/colorOutlineVariant"
+            app:strokeWidth="1dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -183,34 +240,64 @@
                     style="@style/CardTitle"
                     android:text="Автоотключение VPN" />
 
-                <RadioGroup
+                <com.google.android.material.button.MaterialButtonToggleGroup
                     android:id="@+id/stopModeGroup"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:orientation="vertical">
+                    android:layout_marginTop="8dp"
+                    app:selectionRequired="true"
+                    app:singleSelection="true">
 
-                    <com.google.android.material.radiobutton.MaterialRadioButton
+                    <com.google.android.material.button.MaterialButton
                         android:id="@+id/rbStopScreenOff"
-                        android:layout_width="match_parent"
+                        style="?attr/materialButtonOutlinedStyle"
+                        android:layout_width="0dp"
                         android:layout_height="wrap_content"
-                        android:text="При блокировке экрана (60 сек)" />
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:paddingHorizontal="6dp"
+                        android:text="Экран"
+                        android:textSize="12sp" />
 
-                    <com.google.android.material.radiobutton.MaterialRadioButton
+                    <com.google.android.material.button.MaterialButton
                         android:id="@+id/rbStopIdle"
-                        android:layout_width="match_parent"
+                        style="?attr/materialButtonOutlinedStyle"
+                        android:layout_width="0dp"
                         android:layout_height="wrap_content"
-                        android:text="При простое трафика (3 мин)" />
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:paddingHorizontal="6dp"
+                        android:text="Простой"
+                        android:textSize="12sp" />
 
-                    <com.google.android.material.radiobutton.MaterialRadioButton
+                    <com.google.android.material.button.MaterialButton
                         android:id="@+id/rbStopManual"
-                        android:layout_width="match_parent"
+                        style="?attr/materialButtonOutlinedStyle"
+                        android:layout_width="0dp"
                         android:layout_height="wrap_content"
-                        android:text="Только вручную (кнопка в шторке)" />
-                </RadioGroup>
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:paddingHorizontal="6dp"
+                        android:text="Вручную"
+                        android:textSize="12sp" />
+                </com.google.android.material.button.MaterialButtonToggleGroup>
+
+                <!-- Подсказка: короткие подписи кнопок расшифровываются одной строкой. -->
+                <TextView
+                    android:id="@+id/stopModeHint"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="Отключится через 60 сек после выключения экрана"
+                    android:textColor="?attr/colorOnSurfaceVariant"
+                    android:textSize="12sp" />
 
                 <TextView
                     style="@style/CardHint"
+                    android:layout_marginTop="12dp"
                     android:text="Выключать VPN после ухода из приложения:" />
 
                 <com.google.android.material.chip.ChipGroup
@@ -253,13 +340,16 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Опции серверов. -->
+        <!-- Опции серверов: нативные переключатели Android 14+ с разделителями. -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            app:cardCornerRadius="16dp"
-            app:cardElevation="1dp">
+            app:cardBackgroundColor="?attr/colorSurfaceContainer"
+            app:cardCornerRadius="20dp"
+            app:cardElevation="0dp"
+            app:strokeColor="?attr/colorOutlineVariant"
+            app:strokeWidth="1dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -271,18 +361,33 @@
                     style="@style/CardTitle"
                     android:text="Опции" />
 
-                <com.google.android.material.checkbox.MaterialCheckBox
+                <com.google.android.material.materialswitch.MaterialSwitch
                     android:id="@+id/pinNodeCheckBox"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
-                    android:text="🔒 Закрепить сервер (не переключать автоматически)" />
+                    android:minHeight="48dp"
+                    android:text="🔒 Закрепить сервер (не переключать автоматически)"
+                    android:textColor="?attr/colorOnSurface"
+                    android:textSize="14sp" />
 
-                <com.google.android.material.checkbox.MaterialCheckBox
+                <com.google.android.material.divider.MaterialDivider
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
                     android:id="@+id/adBlockCheckBox"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="Блокировка рекламы (AdGuard DNS)" />
+                    android:minHeight="48dp"
+                    android:text="Блокировка рекламы (AdGuard DNS)"
+                    android:textColor="?attr/colorOnSurface"
+                    android:textSize="14sp" />
+
+                <com.google.android.material.divider.MaterialDivider
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="8dp" />
 
                 <!-- Стиль уведомления: невидимое / минимализм / подробное. -->
                 <TextView
@@ -331,13 +436,17 @@
                     android:text="Проверка Gemini включена всегда: приложение открывает страницу gemini.google.com через каждый сервер и оставляет метки ✅ / 🚫. Если Gemini здесь не работает — сервер меняется сам." />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
+
         <!-- Система: разрешения, бэкап настроек и логи. -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            app:cardCornerRadius="16dp"
-            app:cardElevation="1dp">
+            app:cardBackgroundColor="?attr/colorSurfaceContainer"
+            app:cardCornerRadius="20dp"
+            app:cardElevation="0dp"
+            app:strokeColor="?attr/colorOutlineVariant"
+            app:strokeWidth="1dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -354,21 +463,44 @@
                     style="@style/CardHint"
                     android:text="Спецвозможности: ВЫКЛ · VPN-разрешение: НЕТ" />
 
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/permissionsButton"
-                    style="@style/Widget.Material3.Button.TonalButton"
+                <!-- 2 + 1: «Разрешения» и «Бэкап» в один ряд, «Логи» — во всю ширину. -->
+                <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="Разрешения" />
+                    android:baselineAligned="false"
+                    android:orientation="horizontal">
 
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/backupButton"
-                    style="@style/Widget.Material3.Button.OutlinedButton"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:text="ЭКСПОРТ / ИМПОРТ НАСТРОЕК (JSON)" />
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/permissionsButton"
+                        style="@style/Widget.Material3.Button.TonalButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="4dp"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:text="Разрешения"
+                        android:textSize="12sp"
+                        app:cornerRadius="14dp"
+                        app:icon="@drawable/ic_security"
+                        app:iconSize="18dp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/backupButton"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="4dp"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:text="Бэкап"
+                        android:textSize="12sp"
+                        app:cornerRadius="14dp"
+                        app:icon="@drawable/ic_backup"
+                        app:iconSize="18dp" />
+                </LinearLayout>
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/logsButton"
@@ -376,7 +508,11 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:text="ПОДЕЛИТЬСЯ ЛОГАМИ" />
+                    android:text="ПОДЕЛИТЬСЯ ЛОГАМИ"
+                    android:textSize="12sp"
+                    app:cornerRadius="14dp"
+                    app:icon="@drawable/ic_article"
+                    app:iconSize="18dp" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
     </LinearLayout>

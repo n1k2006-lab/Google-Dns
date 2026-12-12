@@ -11,11 +11,12 @@ import android.widget.Toast
 import androidx.core.os.bundleOf
 import androidx.core.view.isVisible
 import androidx.core.widget.doAfterTextChanged
-import androidx.fragment.app.DialogFragment
 import androidx.fragment.app.setFragmentResult
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.example.googleautotunnel.databinding.DialogAppPickerBinding
+import com.google.android.material.bottomsheet.BottomSheetBehavior
+import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -29,6 +30,8 @@ import kotlinx.coroutines.withContext
  * а выбор сохранялся только по кнопке «Сохранить» (её больше нет).
  *
  * Теперь:
+ *  - выбор приложений — нативная нижняя шторка (`BottomSheetDialogFragment`)
+ *    с drag handle, шапкой «Готово» и растяжением на 90% высоты экрана;
  *  - список приложений и `Drawable`-иконки грузятся в фоновом потоке
  *    (`Dispatchers.IO`), пока идёт загрузка — виден `ProgressBar`;
  *  - каждое изменение сразу пишется в [Prefs] (никакой отдельной кнопки сохранения);
@@ -38,7 +41,7 @@ import kotlinx.coroutines.withContext
  * Результат (`RESULT_CHANGED`) отдаётся в `SettingsFragment` через Fragment Result,
  * чтобы тот обновил счётчик и предложил «Применить» перезапуск туннеля.
  */
-class AppPickerDialogFragment : DialogFragment() {
+class AppPickerDialogFragment : BottomSheetDialogFragment() {
 
     companion object {
         const val TAG = "AppPickerDialogFragment"
@@ -101,13 +104,17 @@ class AppPickerDialogFragment : DialogFragment() {
 
     override fun onStart() {
         super.onStart()
-        // Диалог на весь экран: в списке приложений иначе видно 3–4 строки.
-        dialog?.window?.let { window ->
-            val metrics = resources.displayMetrics
-            window.setLayout(
-                (metrics.widthPixels * 0.95).toInt(),
-                (metrics.heightPixels * 0.9).toInt()
-            )
+        // Шторка на 90% высоты: в списке приложений иначе видно 3–4 строки.
+        // Высоту задаём у design_bottom_sheet — window.setLayout для шторки не работает.
+        val sheet = dialog?.findViewById<View>(
+            com.google.android.material.R.id.design_bottom_sheet
+        ) ?: return
+        val targetHeight = (resources.displayMetrics.heightPixels * 0.9f).toInt()
+        sheet.layoutParams = sheet.layoutParams.apply { height = targetHeight }
+        BottomSheetBehavior.from(sheet).apply {
+            state = BottomSheetBehavior.STATE_EXPANDED
+            skipCollapsed = true
+            isDraggable = true
         }
     }
 
@@ -237,6 +244,7 @@ class AppPickerDialogFragment : DialogFragment() {
         selected.clear()
         selected.addAll(updated)
         persistSelection()
+        TunnelUi.hapticTap(binding.root)
         render(binding.appSearch.text?.toString().orEmpty())
         val nowSelected = available.all { it in selected }
         toast(
@@ -249,6 +257,7 @@ class AppPickerDialogFragment : DialogFragment() {
         selected.clear()
         selected.addAll(AppPresets.reset())
         persistSelection()
+        TunnelUi.hapticTap(binding.root)
         render(binding.appSearch.text?.toString().orEmpty())
         toast("Список приложений очищен")
     }

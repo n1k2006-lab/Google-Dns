@@ -1190,5 +1190,231 @@ assert "DecelerateInterpolator" in launcher_code, \
     "Появление карточки должно идти с DecelerateInterpolator"
 assert "CARD_ANIMATION_MS = 220L" in launcher_code, "Длительность появления — 220 мс"
 
+# --- UI-блок 4: настройки на сегментированных кнопках и шторка выбора приложений ---
+def assert_element_tag(layout_text, view_id, tag, layout_name):
+    """Тег элемента с данным id: id сохранили, а класс могли подменить незаметно."""
+    marker = f'android:id="@+id/{view_id}"'
+    start = layout_text.find(marker)
+    assert start >= 0, f"В {layout_name} нет {view_id}"
+    tag_start = layout_text.rfind("<", 0, start)
+    element = layout_text[tag_start:start]
+    assert tag in element, \
+        f"{layout_name}: {view_id} должен быть {tag}, а не {element.strip()}"
+
+
+# Карточки настроек: единый ритм M3 — 20dp, поверхность и обводка вместо тени.
+for card_attr in (
+    'app:cardCornerRadius="20dp"',
+    'app:cardElevation="0dp"',
+    'app:cardBackgroundColor="?attr/colorSurfaceContainer"',
+    'app:strokeColor="?attr/colorOutlineVariant"',
+    'app:strokeWidth="1dp"',
+):
+    assert card_attr in settings_layout, f"Карточки настроек: нет {card_attr}"
+assert settings_layout.count('app:cardCornerRadius="20dp"') >= 6, \
+    "Все шесть карточек настроек должны быть скруглены на 20dp"
+assert 'android:padding="16dp"' in settings_layout, \
+    "Внутренние отступы карточек настроек — 16dp"
+
+# Вертикальные RadioGroup заменены сегментированными MaterialButtonToggleGroup.
+assert "<RadioGroup" not in settings_layout, \
+    "Вертикальные RadioGroup должны быть заменены MaterialButtonToggleGroup"
+assert settings_layout.count(
+    "<com.google.android.material.button.MaterialButtonToggleGroup"
+) == 3, "Все три переключателя — MaterialButtonToggleGroup"
+for group_id in ("modeGroup", "splitModeGroup", "stopModeGroup"):
+    assert_element_tag(
+        settings_layout, group_id,
+        "com.google.android.material.button.MaterialButtonToggleGroup",
+        "fragment_settings.xml"
+    )
+assert settings_layout.count('app:singleSelection="true"') >= 3 and \
+    settings_layout.count('app:selectionRequired="true"') >= 3, \
+    "Группы кнопок: singleSelection + selectionRequired"
+for button_id in (
+    "rbBuiltin", "rbV2rayNg",
+    "rbSplitInclude", "rbSplitExclude",
+    "rbStopScreenOff", "rbStopIdle", "rbStopManual",
+):
+    assert_element_tag(
+        settings_layout, button_id,
+        "com.google.android.material.button.MaterialButton",
+        "fragment_settings.xml"
+    )
+assert settings_layout.count('style="?attr/materialButtonOutlinedStyle"') == 7, \
+    "У каждой из семи кнопок групп — outlined-стиль"
+for short_label in ("Встроенный", "v2rayNG", "Только выбранные", "Кроме выбранных",
+                    "Экран", "Простой", "Вручную"):
+    assert f'android:text="{short_label}"' in settings_layout, \
+        f"Нет подписи кнопки «{short_label}»"
+
+# Подсказка под группой автоотключения: короткие подписи кнопок читались бы двояко.
+hint_start = settings_layout.find("@+id/stopModeHint")
+assert hint_start >= 0, "Нет подсказки stopModeHint"
+stop_hint_element = settings_layout[hint_start:settings_layout.find("/>", hint_start)]
+assert 'android:textSize="12sp"' in stop_hint_element, "Подсказка режима — 12sp"
+assert 'android:textColor="?attr/colorOnSurfaceVariant"' in stop_hint_element, \
+    "Подсказка режима — ?attr/colorOnSurfaceVariant"
+assert 'android:layout_marginTop="6dp"' in stop_hint_element, \
+    "Отступ подсказки режима — 6dp"
+
+# CheckBox заменены на MaterialSwitch, id сохранены.
+for switch_id in ("adBlockCheckBox", "pinNodeCheckBox"):
+    assert_element_tag(
+        settings_layout, switch_id,
+        "com.google.android.material.materialswitch.MaterialSwitch",
+        "fragment_settings.xml"
+    )
+assert "com.google.android.material.checkbox.MaterialCheckBox" not in settings_layout, \
+    "Галочки в настройках должны быть заменены MaterialSwitch"
+assert settings_layout.count(
+    "com.google.android.material.materialswitch.MaterialSwitch"
+) == 2, "Ровно два нативных переключателя — закрепление сервера и блокировка рекламы"
+assert "com.google.android.material.divider.MaterialDivider" in settings_layout, \
+    "Между строками переключателей нужен MaterialDivider"
+for switch_attr in ('android:minHeight="48dp"', 'android:textSize="14sp"'):
+    assert switch_attr in settings_layout, f"У MaterialSwitch нет {switch_attr}"
+
+# Поле подписок — в TextInputLayout с мягким скруглением, текст — моноширинный.
+assert 'app:boxCornerRadiusTopStart="14dp"' in settings_layout, \
+    "У поля подписок нет скругления 14dp"
+assert_element_tag(
+    settings_layout, "proxyInput",
+    "com.google.android.material.textfield.TextInputEditText",
+    "fragment_settings.xml"
+)
+assert 'android:fontFamily="monospace"' in settings_layout, "Поле подписок — моноширинное"
+assert 'android:minLines="3"' in settings_layout and 'android:maxLines="6"' in settings_layout, \
+    "Поле подписок: от 3 до 6 строк"
+assert 'android:textSize="13sp"' in settings_layout, "Поле подписок — 13sp"
+
+# Кнопки действий: векторные иконки 18dp и единое скругление 14dp.
+for button_id, icon in (
+    ("pickAppsButton", "@drawable/ic_apps"),
+    ("pasteButton", "@drawable/ic_content_paste"),
+    ("permissionsButton", "@drawable/ic_security"),
+    ("backupButton", "@drawable/ic_backup"),
+    ("logsButton", "@drawable/ic_article"),
+):
+    button_start = settings_layout.find(f"@+id/{button_id}")
+    assert button_start >= 0, f"Нет кнопки {button_id}"
+    button_element = settings_layout[button_start:settings_layout.find("/>", button_start)]
+    assert f'app:icon="{icon}"' in button_element, f"У {button_id} нет иконки {icon}"
+    assert 'app:iconSize="18dp"' in button_element, f"У {button_id} иконка не 18dp"
+assert 'app:cornerRadius="14dp"' in settings_layout, "Кнопки скруглены на 14dp"
+
+# Пять новых векторных иконок: 24×24dp, цвет — только tint.
+for icon_name in ("ic_apps", "ic_content_paste", "ic_security", "ic_backup", "ic_article"):
+    icon_path = f"app/src/main/res/drawable/{icon_name}.xml"
+    assert os.path.exists(icon_path), f"Нет иконки {icon_name}.xml"
+    icon_code = read_text(icon_path)
+    assert 'android:width="24dp"' in icon_code and 'android:height="24dp"' in icon_code, \
+        f"{icon_name}.xml должен быть 24×24dp"
+    assert 'android:fillColor="#FF000000"' in icon_code, \
+        f"{icon_name}.xml: цвет задаётся tint'ом, внутри вектора — #FF000000"
+
+# Слушатели и синхронизация — под MaterialButtonToggleGroup.
+for group in ("modeGroup", "splitModeGroup", "stopModeGroup"):
+    assert f"binding.{group}.addOnButtonCheckedListener" in settings_code, \
+        f"{group}: нет addOnButtonCheckedListener"
+    assert f"binding.{group}.setOnCheckedChangeListener" not in settings_code, \
+        f"{group} больше не RadioGroup: setOnCheckedChangeListener не нужен"
+    assert f"binding.{group}.check(" in settings_code, \
+        f"{group}: выбор выставляется через check(id), а не isChecked"
+for sync_fun in ("private fun syncModeButtons()", "private fun syncSplitModeButtons()",
+                 "private fun syncStopModeButtons()"):
+    assert sync_fun in settings_code, f"Нет {sync_fun}"
+for legacy_check in ("binding.rbV2rayNg.isChecked", "binding.rbBuiltin.isChecked",
+                     "binding.rbSplitExclude.isChecked", "binding.rbSplitInclude.isChecked",
+                     "binding.rbStopIdle.isChecked", "binding.rbStopManual.isChecked",
+                     "binding.rbStopScreenOff.isChecked"):
+    assert legacy_check not in settings_code, \
+        f"Кнопки группы не переключаются вручную: {legacy_check}"
+assert "private fun updateStopModeHint(mode: String)" in settings_code, \
+    "Нет подсказки выбранного режима автоотключения"
+for hint_text in ("Отключится через 3 минуты без трафика",
+                  "Работает, пока не выключите вручную",
+                  "Отключится через 60 сек после выключения экрана"):
+    assert hint_text in settings_code, f"Подсказка режима не знает «{hint_text}»"
+import_backup_body = settings_code.split("private fun importBackup(")[1]
+assert "syncModeButtons()" in import_backup_body, \
+    "Импорт бэкапа не синхронизирует переключатель движка"
+
+# Тактильный отклик у нативных переключателей.
+for switch_name in ("adBlockCheckBox", "pinNodeCheckBox"):
+    switch_listener = settings_code.split(
+        f"binding.{switch_name}.setOnCheckedChangeListener"
+    )[1][:400]
+    assert "TunnelUi.hapticTap(buttonView)" in switch_listener, \
+        f"{switch_name}: переключатель должен давать лёгкий отклик"
+
+# «Вставить JSON»: TextInputLayout с рамкой + моноширинный TextInputEditText.
+paste_body = settings_code.split("private fun showPasteBackupDialog()")[1].split(
+    "private fun clipboardText()")[0]
+for paste_marker in (
+    "TextInputLayout(requireContext())",
+    "TextInputLayout.BOX_BACKGROUND_OUTLINE",
+    "setBoxCornerRadii(",
+    "TextInputEditText(requireContext())",
+    "Typeface.MONOSPACE",
+    "Gravity.TOP or Gravity.START",
+    "dialogContent(input)",
+):
+    assert paste_marker in paste_body, f"В диалоге «Вставить JSON» нет {paste_marker}"
+
+# Выбор приложений — нативная нижняя шторка вместо ручного размера окна.
+assert "class AppPickerDialogFragment : BottomSheetDialogFragment()" in app_picker_code, \
+    "Выбор приложений должен быть BottomSheetDialogFragment"
+assert "BottomSheetBehavior.from(sheet)" in app_picker_code, \
+    "Шторка не настраивается через BottomSheetBehavior"
+for behavior in ("BottomSheetBehavior.STATE_EXPANDED", "skipCollapsed = true",
+                 "isDraggable = true"):
+    assert behavior in app_picker_code, f"У шторки нет {behavior}"
+assert "window.setLayout(" not in app_picker_code, \
+    "Ручной window.setLayout для шторки больше не нужен"
+assert "com.google.android.material.R.id.design_bottom_sheet" in app_picker_code, \
+    "Высота шторки задаётся у design_bottom_sheet"
+for preset_fun in ("private fun applyPreset(", "private fun resetSelection()"):
+    preset_body = app_picker_code.split(preset_fun)[1][:700]
+    assert "TunnelUi.hapticTap(" in preset_body, \
+        f"{preset_fun}: пресет должен давать тактильный отклик"
+
+# Layout шторки: drag handle, шапка с «Готово», поиск с очисткой, прокрутка списка.
+assert "com.google.android.material.bottomsheet.BottomSheetDragHandleView" in picker_layout_new, \
+    "У шторки нет drag handle"
+assert "@+id/appsDone" in picker_layout_new and 'android:text="Готово"' in picker_layout_new, \
+    "В шапке шторки нет кнопки «Готово»"
+assert 'app:endIconMode="clear_text"' in picker_layout_new, \
+    "У поиска нет кнопки очистки (clear_text)"
+assert "HorizontalScrollView" in picker_layout_new and \
+    'app:singleLine="true"' in picker_layout_new, \
+    "Чипы-пресеты — одна строка с горизонтальным скроллом"
+assert 'android:clipToPadding="false"' in picker_layout_new and \
+    'android:paddingBottom="16dp"' in picker_layout_new and \
+    'android:nestedScrollingEnabled="true"' in picker_layout_new, \
+    "appsList прокручивается под низ с отступом 16dp"
+
+# Строка приложения — карточка с подсветкой выбранного (как в ServerAdapter).
+assert "@+id/appCard" in item_app_layout, "В item_app.xml нет карточки appCard"
+for app_card_attr in ('app:cardCornerRadius="14dp"', 'app:cardElevation="0dp"',
+                      'android:layout_marginBottom="6dp"', 'android:clickable="true"',
+                      'android:focusable="true"'):
+    assert app_card_attr in item_app_layout, f"Карточка приложения: нет {app_card_attr}"
+assert 'android:layout_width="40dp"' in item_app_layout and \
+    'android:layout_height="40dp"' in item_app_layout, "Иконка приложения — 40×40dp"
+assert 'android:fontFamily="monospace"' in item_app_layout, "Пакет — моноширинный"
+assert "com.google.android.material.checkbox.MaterialCheckBox" in item_app_layout, \
+    "Галочка выбора должна быть MaterialCheckBox"
+assert "R.color.state_running_container" in app_adapter_code and \
+    "R.color.state_running" in app_adapter_code, \
+    "Выбранная строка подсвечивается парой state_running_container / state_running"
+assert "colorSurfaceContainer" in app_adapter_code and \
+    "colorOutlineVariant" in app_adapter_code, \
+    "Невыбранная строка — поверхность и обводка темы"
+
+# Локальные настройки VS Code не должны попадать в git status.
+assert ".vscode/" in read_text(".gitignore"), "В .gitignore нет .vscode/"
+
 print("OK: вкладки (главная/серверы/настройки), список серверов, режимы, шторка, "
-      "Edge-to-Edge, ночная палитра, M3-диалоги и хаптика согласованы")
+      "Edge-to-Edge, ночная палитра, M3-диалоги, сегментированные настройки и хаптика "
+      "согласованы")

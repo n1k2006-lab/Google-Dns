@@ -3,10 +3,13 @@ package com.example.googleautotunnel
 import android.graphics.drawable.Drawable
 import android.view.LayoutInflater
 import android.view.ViewGroup
+import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.example.googleautotunnel.databinding.ItemAppBinding
+import com.google.android.material.color.MaterialColors
+import kotlin.math.roundToInt
 
 /** Строка списка приложений: пакет, название и признак выбора. */
 data class AppEntry(
@@ -45,6 +48,30 @@ class AppPickerAdapter(
         RecyclerView.ViewHolder(binding.root) {
 
         fun bind(entry: AppEntry) {
+            val context = binding.root.context
+            val card = binding.appCard
+            // Выбранная карточка подсвечивается мягким контейнером state_running,
+            // невыбранная — поверхностью и обводкой темы (как строка в ServerAdapter).
+            if (entry.selected) {
+                card.setCardBackgroundColor(
+                    ContextCompat.getColor(context, R.color.state_running_container)
+                )
+                card.strokeWidth = dp(1f)
+                card.strokeColor = ContextCompat.getColor(context, R.color.state_running)
+            } else {
+                card.setCardBackgroundColor(
+                    MaterialColors.getColor(
+                        card,
+                        com.google.android.material.R.attr.colorSurfaceContainer
+                    )
+                )
+                card.strokeWidth = dp(1f)
+                card.strokeColor = MaterialColors.getColor(
+                    card,
+                    com.google.android.material.R.attr.colorOutlineVariant
+                )
+            }
+
             binding.appIcon.setImageDrawable(icons[entry.packageName])
             binding.appName.text = entry.label
             binding.appPackage.text = entry.packageName
@@ -57,6 +84,9 @@ class AppPickerAdapter(
                 onToggle(entry)
             }
         }
+
+        private fun dp(value: Float): Int =
+            (value * binding.root.resources.displayMetrics.density).roundToInt()
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RowHolder {

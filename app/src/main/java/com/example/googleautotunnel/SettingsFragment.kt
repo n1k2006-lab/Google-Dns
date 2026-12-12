@@ -12,11 +12,12 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.InputType
 import android.util.TypedValue
+import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -28,6 +29,8 @@ import androidx.fragment.app.setFragmentResultListener
 import com.example.googleautotunnel.databinding.FragmentSettingsBinding
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
+import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
 
 /**
  * Вкладка «Настройки»: всё, что раньше было разбросано по одной длинной ленте.
@@ -174,18 +177,28 @@ class SettingsFragment : Fragment() {
 
     private fun tunnelPrefs() = TunnelUi.tunnelPrefs(requireContext())
 
+    /**
+     * Движок: сегментированный переключатель. У `MaterialButtonToggleGroup` своё
+     * событие `addOnButtonCheckedListener`, а выбор выставляется через `check(id)`,
+     * поэтому слушатели RadioGroup здесь больше не используются.
+     */
     private fun setupModeSelector() {
-        val v2ray = Prefs.getMode(requireContext()) == Prefs.MODE_V2RAYNG
-        binding.rbV2rayNg.isChecked = v2ray
-        binding.rbBuiltin.isChecked = !v2ray
-        binding.modeGroup.setOnCheckedChangeListener { _, checkedId ->
-            if (suppressListeners) return@setOnCheckedChangeListener
+        syncModeButtons()
+        binding.modeGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked || suppressListeners) return@addOnButtonCheckedListener
+            TunnelUi.hapticTap(binding.modeGroup)
             Prefs.setMode(
                 requireContext(),
                 if (checkedId == R.id.rbV2rayNg) Prefs.MODE_V2RAYNG else Prefs.MODE_BUILTIN
             )
             // Движок подхватывается при следующем запуске VPN: TUN пересобирать не нужно.
         }
+    }
+
+    /** Показывает в группе движок из prefs (старт экрана и импорт бэкапа). */
+    private fun syncModeButtons() {
+        val v2ray = Prefs.getMode(requireContext()) == Prefs.MODE_V2RAYNG
+        binding.modeGroup.check(if (v2ray) R.id.rbV2rayNg else R.id.rbBuiltin)
     }
 
     /**
@@ -195,8 +208,9 @@ class SettingsFragment : Fragment() {
      */
     private fun setupSplitModeSelector() {
         syncSplitModeButtons()
-        binding.splitModeGroup.setOnCheckedChangeListener { _, checkedId ->
-            if (suppressListeners) return@setOnCheckedChangeListener
+        binding.splitModeGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked || suppressListeners) return@addOnButtonCheckedListener
+            TunnelUi.hapticTap(binding.splitModeGroup)
             Prefs.setSplitMode(
                 requireContext(),
                 if (checkedId == R.id.rbSplitExclude) SplitMode.EXCLUDE else SplitMode.INCLUDE
@@ -208,15 +222,15 @@ class SettingsFragment : Fragment() {
 
     private fun syncSplitModeButtons() {
         val exclude = SplitMode.isExclude(Prefs.getSplitMode(requireContext()))
-        binding.rbSplitExclude.isChecked = exclude
-        binding.rbSplitInclude.isChecked = !exclude
+        binding.splitModeGroup.check(if (exclude) R.id.rbSplitExclude else R.id.rbSplitInclude)
     }
 
     private fun setupStopModeSelector() {
         syncStopModeButtons()
 
-        binding.stopModeGroup.setOnCheckedChangeListener { _, checkedId ->
-            if (suppressListeners) return@setOnCheckedChangeListener
+        binding.stopModeGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked || suppressListeners) return@addOnButtonCheckedListener
+            TunnelUi.hapticTap(binding.stopModeGroup)
             val mode = when (checkedId) {
                 R.id.rbStopIdle -> TunnelVpnService.MODE_IDLE
                 R.id.rbStopManual -> TunnelVpnService.MODE_MANUAL
@@ -225,6 +239,7 @@ class SettingsFragment : Fragment() {
             tunnelPrefs().edit()
                 .putString(TunnelVpnService.KEY_STOP_MODE, mode)
                 .apply()
+            updateStopModeHint(mode)
             if (TunnelVpnService.isRunning) {
                 TunnelUi.sendServiceAction(
                     requireContext(),
@@ -234,17 +249,31 @@ class SettingsFragment : Fragment() {
         }
     }
 
-    /** Показывает в переключателе тот режим автоотключения, который сохранён в prefs. */
+    /** Показывает в группе тот режим автоотключения, который сохранён в prefs. */
     private fun syncStopModeButtons() {
         val mode = tunnelPrefs().getString(
             TunnelVpnService.KEY_STOP_MODE,
             TunnelVpnService.MODE_SCREEN_OFF
         ) ?: TunnelVpnService.MODE_SCREEN_OFF
 
-        when (mode) {
-            TunnelVpnService.MODE_IDLE -> binding.rbStopIdle.isChecked = true
-            TunnelVpnService.MODE_MANUAL -> binding.rbStopManual.isChecked = true
-            else -> binding.rbStopScreenOff.isChecked = true
+        val id = when (mode) {
+            TunnelVpnService.MODE_IDLE -> R.id.rbStopIdle
+            TunnelVpnService.MODE_MANUAL -> R.id.rbStopManual
+            else -> R.id.rbStopScreenOff
+        }
+        binding.stopModeGroup.check(id)
+        updateStopModeHint(mode)
+    }
+
+    /**
+     * Короткие подписи «Экран / Простой / Вручную» без пояснения читались бы
+     * двусмысленно, поэтому выбранный режим расшифровывается одной строкой.
+     */
+    private fun updateStopModeHint(mode: String) {
+        binding.stopModeHint.text = when (mode) {
+            TunnelVpnService.MODE_IDLE -> "Отключится через 3 минуты без трафика"
+            TunnelVpnService.MODE_MANUAL -> "Работает, пока не выключите вручную"
+            else -> "Отключится через 60 сек после выключения экрана"
         }
     }
 
@@ -335,16 +364,18 @@ class SettingsFragment : Fragment() {
             scheduleSubscriptionSave()
         }
 
-        binding.adBlockCheckBox.setOnCheckedChangeListener { _, checked ->
+        binding.adBlockCheckBox.setOnCheckedChangeListener { buttonView, checked ->
             if (suppressListeners) return@setOnCheckedChangeListener
+            TunnelUi.hapticTap(buttonView)
             tunnelPrefs().edit()
                 .putBoolean(TunnelVpnService.KEY_ADBLOCK_DNS, checked)
                 .apply()
             promptApplyRestart()
         }
 
-        binding.pinNodeCheckBox.setOnCheckedChangeListener { _, checked ->
+        binding.pinNodeCheckBox.setOnCheckedChangeListener { buttonView, checked ->
             if (suppressListeners) return@setOnCheckedChangeListener
+            TunnelUi.hapticTap(buttonView)
             tunnelPrefs().edit()
                 .putBoolean(TunnelVpnService.KEY_PIN_NODE, checked)
                 .apply()
@@ -643,19 +674,42 @@ class SettingsFragment : Fragment() {
         } else {
             buildBackupJson().toString(2)
         }
-        val input = EditText(requireContext()).apply {
-            setText(prefill)
+        // Поле — в TextInputLayout: рамка, подпись и скругление 14dp как у полей
+        // ввода на экране, а не «голый» EditText у края карточки диалога.
+        val corner = (14 * resources.displayMetrics.density).toInt().toFloat()
+        val input = TextInputLayout(requireContext()).apply {
+            // В material:1.12.0 константа называется BOX_BACKGROUND_OUTLINE (без «D»).
+            boxBackgroundMode = TextInputLayout.BOX_BACKGROUND_OUTLINE
+            hint = "JSON настроек"
+            setBoxCornerRadii(corner, corner, corner, corner)
+        }
+        // JSON удобнее читать моноширинным шрифтом: кавычки и отступы не «плывут».
+        val editor = TextInputEditText(requireContext()).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 12f
             minLines = 6
             maxLines = 12
+            gravity = Gravity.TOP or Gravity.START
             setTextIsSelectable(true)
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            setText(prefill)
         }
+        input.addView(
+            editor,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
         MaterialAlertDialogBuilder(requireContext())
             .setTitle("Вставить JSON")
             // M3-диалог не добавляет отступов кастомному View: без контейнера
-            // EditText прилипал бы к скруглённым краям карточки.
+            // поле прилипало бы к скруглённым краям карточки.
             .setView(dialogContent(input))
             .setPositiveButton("Импортировать") { _, _ ->
-                importBackup(input.text.toString())
+                importBackup(editor.text.toString())
             }
             .setNegativeButton("Отмена", null)
             .show()
@@ -696,9 +750,8 @@ class SettingsFragment : Fragment() {
             val mode = obj.optString("mode", "")
             if (mode.isNotEmpty()) {
                 Prefs.setMode(requireContext(), mode)
-                val v2ray = mode == Prefs.MODE_V2RAYNG
-                binding.rbV2rayNg.isChecked = v2ray
-                binding.rbBuiltin.isChecked = !v2ray
+                // Движок — группа кнопок: выбор выставляется через check(id) в sync.
+                syncModeButtons()
             }
             // Старый бэкап без split_mode — безопасный include.
             Prefs.setSplitMode(

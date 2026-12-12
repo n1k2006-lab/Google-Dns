@@ -1,29 +1,67 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Диалог выбора приложений: RecyclerView с иконками + чипы-пресеты.
-     Иконки грузятся в фоне, поэтому на время загрузки виден ProgressBar. -->
+<!-- Выбор приложений — нативная нижняя шторка: drag handle, шапка с «Готово»,
+     поиск, пресеты в одну строку и RecyclerView с иконками приложений.
+     Цвета — только из темы (?attr/...): в ночном режиме «белых пятен» нет. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:orientation="vertical"
-    android:padding="16dp">
+    android:orientation="vertical">
 
-    <TextView
+    <com.google.android.material.bottomsheet.BottomSheetDragHandleView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content" />
+
+    <!-- Шапка в одну строку: заголовок и «Готово» справа, без лишней высоты. -->
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="Приложения для туннеля"
-        android:textSize="18sp"
-        android:textStyle="bold" />
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="20dp"
+        android:paddingTop="4dp"
+        android:paddingEnd="12dp">
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Приложения в туннеле"
+            android:textColor="?attr/colorOnSurface"
+            android:textSize="18sp"
+            android:textStyle="bold" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/appsDone"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:minHeight="40dp"
+            android:minWidth="0dp"
+            android:text="Готово"
+            app:cornerRadius="14dp" />
+    </LinearLayout>
 
     <TextView
         android:id="@+id/pickerHint"
-        style="@style/CardHint"
-        android:text="Выбрано приложений: 0" />
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:paddingStart="20dp"
+        android:paddingEnd="20dp"
+        android:text="Выбрано приложений: 0"
+        android:textColor="?attr/colorOnSurfaceVariant"
+        android:textSize="12sp" />
 
+    <!-- Пресеты: одна строка с горизонтальным скроллом — не съедают высоту списка. -->
     <HorizontalScrollView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
+        android:clipToPadding="false"
+        android:paddingStart="20dp"
+        android:paddingEnd="20dp"
         android:scrollbars="none">
 
         <com.google.android.material.chip.ChipGroup
@@ -67,8 +105,15 @@
         style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:layout_marginStart="20dp"
         android:layout_marginTop="8dp"
-        android:hint="Поиск по названию или пакету">
+        android:layout_marginEnd="20dp"
+        android:hint="Поиск по имени или пакету"
+        app:boxCornerRadiusBottomEnd="14dp"
+        app:boxCornerRadiusBottomStart="14dp"
+        app:boxCornerRadiusTopEnd="14dp"
+        app:boxCornerRadiusTopStart="14dp"
+        app:endIconMode="clear_text">
 
         <com.google.android.material.textfield.TextInputEditText
             android:id="@+id/appSearch"
@@ -90,7 +135,11 @@
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:clipToPadding="false"
-            android:paddingBottom="8dp" />
+            android:nestedScrollingEnabled="true"
+            android:paddingStart="16dp"
+            android:paddingTop="2dp"
+            android:paddingEnd="16dp"
+            android:paddingBottom="16dp" />
 
         <ProgressBar
             android:id="@+id/appsProgress"
@@ -106,13 +155,7 @@
             android:layout_gravity="center"
             android:gravity="center"
             android:text="Ничего не найдено"
+            android:textColor="?attr/colorOnSurfaceVariant"
             android:visibility="gone" />
     </FrameLayout>
-
-    <com.google.android.material.button.MaterialButton
-        android:id="@+id/appsDone"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
-        android:text="Готово" />
 </LinearLayout>
