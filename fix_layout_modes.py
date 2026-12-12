@@ -31,6 +31,13 @@ split_mode_path = f"{BASE}/SplitMode.kt"
 
 main_code = read_text(main_path)
 service = read_text(service_path)
+# Уведомления и мост с libbox вынесены из сервиса: проверки шторки и TUN смотрят
+# в новые файлы, а не ослабляются. `tunnel_code` — всё «ядро туннеля» целиком.
+notifications_path = f"{BASE}/TunnelNotificationController.kt"
+platform_adapter_path = f"{BASE}/LibboxPlatformAdapter.kt"
+notifications_code = read_text(notifications_path)
+platform_adapter_code = read_text(platform_adapter_path)
+tunnel_code = "\n".join((service, notifications_code, platform_adapter_code))
 home_code = read_text(home_path)
 servers_code = read_text(servers_path)
 settings_code = read_text(settings_path)
@@ -329,12 +336,18 @@ assert "fun setSplitMode(" in prefs_code, "Prefs не сохраняет реж�
 assert "object SplitMode" in split_mode_code, "Нет нормализации режима SplitMode"
 assert 'const val INCLUDE = "include"' in split_mode_code, "Режим include потерян"
 assert 'const val EXCLUDE = "exclude"' in split_mode_code, "Режим exclude потерян"
-assert "builder.addAllowedApplication(pkg)" in service, "include-режим должен разрешать пакеты"
-assert "builder.addDisallowedApplication(pkg)" in service, \
+assert "builder.addAllowedApplication(pkg)" in tunnel_code, "include-режим должен разрешать пакеты"
+assert "builder.addDisallowedApplication(pkg)" in tunnel_code, \
     "exclude-режим должен запрещать пакеты"
-assert "builder.addDisallowedApplication(packageName)" in service, \
+assert "builder.addDisallowedApplication(vpnService.packageName)" in tunnel_code, \
     "Свой процесс обязан исключаться из exclude-туннеля (иначе VPN зациклится)"
 assert "private fun isExcludeSplitMode()" in service, "Сервис не читает режим split"
+assert "fun createPlatformProxy(" in platform_adapter_code, \
+    "Мост с libbox (PlatformInterface) должен жить в LibboxPlatformAdapter"
+assert "fun detachTunLocked(" in platform_adapter_code, \
+    "Дескриптор TUN закрывается только через LibboxPlatformAdapter"
+assert "fun registerNetworkMonitor(" in platform_adapter_code, \
+    "Единый NetworkCallback физических сетей — в LibboxPlatformAdapter"
 
 # --- Выбор приложений: RecyclerView, иконки в фоне, пресеты ---
 assert "RecyclerView" in picker_layout_new, "Список приложений должен быть RecyclerView"
@@ -398,21 +411,31 @@ assert "fun switchToNextServer(manual: Boolean)" in service, \
 # адаптер не привязывается и список остаётся пустым. Поэтому строки фиксированные
 # (serverRow0..serverRow4), а содержимое ставится через setTextViewText/setOnClickPendingIntent.
 assert "ACTION_PICK_SERVER" in service, "В TunnelVpnService нет ACTION_PICK_SERVER"
-assert "private fun showServerPickerNotification()" in service, \
-    "Не найден showServerPickerNotification"
-assert "showServerPickerNotification()" in service, "showServerPickerNotification не вызывается"
-assert "Выбрать сервер" in service, "Кнопка «Выбрать сервер» не добавлена в уведомление"
-assert "setOnClickPendingIntent" in service, "Строки списка в шторке не кликабельны"
-assert "setRemoteAdapter" not in service, "Адаптерный список в уведомлении не работает — не использовать"
-assert "setPendingIntentTemplate" not in service, "PendingIntent-шаблон нужен только адаптерам"
+assert "fun showServerPicker(" in notifications_code, \
+    "Не найден showServerPicker в TunnelNotificationController"
+assert "notifications.showServerPicker(" in service, \
+    "Действие «Выбрать сервер» не открывает список серверов"
+assert "Выбрать сервер" in notifications_code, \
+    "Кнопка «Выбрать сервер» не добавлена в уведомление"
+assert "setOnClickPendingIntent" in notifications_code, "Строки списка в шторке не кликабельны"
+assert "setRemoteAdapter" not in notifications_code, \
+    "Адаптерный список в уведомлении не работает — не использовать"
+assert "setPendingIntentTemplate" not in notifications_code, \
+    "PendingIntent-шаблон нужен только адаптерам"
 assert "ACTION_PICKER_PAGE" in service, "Нет листания страницами списка в шторке"
-assert "serverPagePrev" in service and "serverPageNext" in service, \
+assert "serverPagePrev" in notifications_code and "serverPageNext" in notifications_code, \
     "Нет кнопок листания страниц"
 # Шторка должна показывать то же, что экран: пинг, метки ✅/🚫/❔/⛔, сводку и проверку Gemini.
-assert "serverPickerCheck" in service and \
+assert "serverPickerCheck" in notifications_code and \
     "serverPickerCheck" in read_text("app/src/main/res/layout/notification_server_picker.xml"), \
     "В списке серверов в шторке нет кнопки «Проверить Gemini»"
-assert "pickerCheckIntent" in service, "Кнопка в шторке не запускает проверку Gemini"
+assert "pickerCheckIntent" in notifications_code, "Кнопка в шторке не запускает проверку Gemini"
+assert "fun updateStats(" in notifications_code, \
+    "Скорость и пинг в шторке обновляет TunnelNotificationController"
+assert "fun setStarredPrefix(" in notifications_code, \
+    "Пометка ★ в шторке живёт в TunnelNotificationController"
+assert "fun cancelServerPicker(" in notifications_code, \
+    "Список серверов в шторке закрывается через TunnelNotificationController"
 assert "server_picker_summary" in read_text("app/src/main/res/values/strings.xml"), \
     "Нет сводки проверки для шторки"
 assert "verificationSummary" in service, "В строке уведомления нет сводки проверок"
@@ -497,6 +520,8 @@ for path in (
     "ProbeBudget.kt",
     "NodeId.kt",
     "NodeSelection.kt",
+    "TunnelNotificationController.kt",
+    "LibboxPlatformAdapter.kt",
 ):
     assert os.path.exists(f"{BASE}/{path}"), f"Нет {path}"
 for path in (
@@ -512,6 +537,8 @@ for path in (
     "SubscriptionParserTest.kt",
     "SplitModeTest.kt",
     "AppPresetsTest.kt",
+    "TunnelNotificationControllerTest.kt",
+    "LibboxPlatformAdapterTest.kt",
 ):
     assert os.path.exists(f"app/src/test/java/com/example/googleautotunnel/{path}"), \
         f"Нет тестов {path}"
@@ -551,7 +578,7 @@ assert "sameSourceList" in read_text(f"{BASE}/SubscriptionParser.kt"), \
 
 # --- Имя узла в Clash API кодируется как сегмент пути (пробел = %20, не '+') ---
 for path in (main_path, service_path, home_path, servers_path, settings_path,
-             adapter_path, helper_path):
+             adapter_path, helper_path, notifications_path, platform_adapter_path):
     assert "URLEncoder.encode(" not in read_text(path), \
         f"{path}: используйте ClashApiPath.encodeSegment вместо URLEncoder.encode"
 client_code = read_text(f"{BASE}/ClashApiClient.kt")
@@ -606,7 +633,7 @@ assert 'opt("favorite_node")' in settings_code or '"favorite_node"' in settings_
     "Импорт JSON должен понимать старый ключ favorite_node"
 assert "ACTION_SWITCH_SERVER" in server_ui_code, \
     "После скрытия текущего узла туннель не переключается"
-assert "ServerPickerModel.HIDDEN_BADGE" in service or "HIDDEN_BADGE" in service, \
+assert "ServerPickerModel.HIDDEN_BADGE" in notifications_code, \
     "В шторке нет метки «🙈 скрыт»"
 assert "HIDDEN_BADGE = \"🙈 скрыт\"" in read_text(f"{BASE}/ServerPickerModel.kt"), \
     "Метка скрытого узла должна быть «🙈 скрыт»"

@@ -1,0 +1,453 @@
+package com.example.googleautotunnel
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.VpnService
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import io.nekohasekai.libbox.PlatformInterface
+import java.lang.reflect.Method
+import java.lang.reflect.Proxy
+import java.net.NetworkInterface
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Мост между Android `VpnService` и ядром `libbox`:
+ *  - реализует `PlatformInterface` (`protect(fd)`, `openTun`, UID/пакеты, логи);
+ *  - отслеживает физические сети одним `NetworkCallback` с приоритетом
+ *    `VALIDATED → Ethernet → Wi-Fi → остальные` и передаёт лучший интерфейс в `libbox`;
+ *  - владеет `tunInterface` под общим [resourceLock] сервиса, чтобы `stopTunnel()`
+ *    никогда не терял дескриптор TUN.
+ *
+ * Логика вынесена из `TunnelVpnService`, потому что сам сервис на JVM не протестируешь
+ * (Android API + libbox): приоритет сетей — чистая функция и покрыт unit-тестами
+ * ([LibboxPlatformAdapterTest]).
+ */
+class LibboxPlatformAdapter(
+    private val vpnService: VpnService,
+    private val resourceLock: Any,
+    private val createTunBuilder: () -> VpnService.Builder,
+    private val isRunning: () -> Boolean,
+    private val isAdBlockDnsEnabled: () -> Boolean,
+    private val isExcludeSplitMode: () -> Boolean,
+    private val onActiveNetworkChanged: (previousId: String, newId: String) -> Unit
+) {
+
+    companion object {
+        private const val TAG = "LibboxPlatformAdapter"
+
+        /**
+         * Приоритет физической сети для `updateDefaultInterface` (чем больше — тем лучше):
+         * проверенный выход в интернет важнее непроверенного, провод/Wi-Fi важнее мобильной
+         * сети. Без этого при одновременном Wi-Fi и 4G libbox мог получить мобильный
+         * интерфейс. Чистая функция — покрыта JVM-тестами.
+         */
+        fun networkPriority(
+            validated: Boolean,
+            ethernet: Boolean,
+            wifi: Boolean
+        ): Int {
+            var score = 0
+            if (validated) score += 100
+            when {
+                ethernet -> score += 20
+                wifi -> score += 10
+            }
+            return score
+        }
+    }
+
+    @Volatile
+    private var tunInterface: ParcelFileDescriptor? = null
+
+    @Volatile
+    private var platformInterfaceListener: Any? = null
+
+    /**
+     * Кэш метода `updateDefaultInterface(String, Int)`: рефлексия на каждый колбэк сети —
+     * лишняя работа в горячем пути смены Wi-Fi ↔ 4G.
+     */
+    @Volatile
+    private var cachedUpdateInterfaceMethod: Method? = null
+
+    private var networkCallbackRegistered = false
+
+    @Volatile
+    private var lastNetworkId: String? = null
+
+    /**
+     * Живые физические сети (не VPN). Один колбэк вместо двух прежних: раньше
+     * `networkCallback` и `platformInterfaceCallback` дублировали друг друга, а
+     * `cm.allNetworks` (deprecated) мог отдать мобильную сеть поверх Wi-Fi.
+     */
+    private val physicalNetworks = ConcurrentHashMap<Network, NetworkCapabilities>()
+
+    /**
+     * Единый колбэк физических сетей: и default interface для libbox, и сброс зависших
+     * соединений при смене Wi-Fi ↔ 4G.
+     */
+    private val physicalNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            networkCapabilitiesOf(network)?.let { physicalNetworks[network] = it }
+            handlePhysicalNetworkChange()
+        }
+
+        override fun onCapabilitiesChanged(
+            network: Network,
+            networkCapabilities: NetworkCapabilities
+        ) {
+            physicalNetworks[network] = networkCapabilities
+            handlePhysicalNetworkChange()
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            // Адрес на том же интерфейсе мог смениться (новый DHCP/NAT): libbox должен
+            // получить актуальный индекс, даже если «лучшая сеть» формально та же.
+            if (network == bestPhysicalNetwork()) notifyDefaultInterface(network)
+        }
+
+        override fun onLost(network: Network) {
+            physicalNetworks.remove(network)
+            // Сеть пропала: передаём libbox оставшуюся и рвём соединения, висевшие на старой.
+            handlePhysicalNetworkChange(forceReset = true)
+        }
+    }
+
+    fun hasTun(): Boolean = synchronized(resourceLock) { tunInterface != null }
+
+    /** Вызывать строго под `synchronized(resourceLock)` при остановке туннеля. */
+    fun detachTunLocked(): ParcelFileDescriptor? {
+        val current = tunInterface
+        tunInterface = null
+        return current
+    }
+
+    fun registerNetworkMonitor() {
+        if (networkCallbackRegistered) return
+        try {
+            val cm = vpnService.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            cm?.registerNetworkCallback(req, physicalNetworkCallback)
+            networkCallbackRegistered = true
+        } catch (e: Exception) {
+            AppLog.w(TAG, "Не удалось подписаться на физические сети", e)
+        }
+    }
+
+    fun unregisterNetworkMonitor() {
+        if (networkCallbackRegistered) {
+            try {
+                val cm = vpnService.getSystemService(Context.CONNECTIVITY_SERVICE)
+                    as? ConnectivityManager
+                cm?.unregisterNetworkCallback(physicalNetworkCallback)
+            } catch (_: Exception) {
+            }
+            networkCallbackRegistered = false
+        }
+        physicalNetworks.clear()
+        lastNetworkId = null
+    }
+
+    fun stopDefaultInterfaceMonitor() {
+        platformInterfaceListener = null
+        cachedUpdateInterfaceMethod = null
+    }
+
+    /**
+     * Есть ли активная физическая сеть с выходом в интернет (не сам VPN).
+     *
+     * При смене Wi-Fi ↔ 4G IP-адрес пропадает на секунды, пинг через туннель падает,
+     * и раньше это выглядело как «сервер умер». Если колбэк только зарегистрировался
+     * и `VALIDATED` ещё не пришёл, считаем сеть живой: лучше пропустить одно
+     * переключение, чем счесть туннель мёртвым.
+     */
+    fun hasPhysicalInternet(): Boolean {
+        val networks = physicalNetworks.values
+        if (networks.any { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) }) {
+            return true
+        }
+        return networks.isNotEmpty()
+    }
+
+    /** Пакеты из настроек, которые реально установлены на устройстве. */
+    fun resolveAllowedPackages(): List<String> {
+        val pm = vpnService.packageManager
+        val result = mutableListOf<String>()
+        for (pkg in Prefs.getTargetPackages(vpnService)) {
+            val installed = try {
+                pm.getApplicationInfo(pkg, 0)
+                true
+            } catch (_: Exception) {
+                false
+            }
+            if (installed) {
+                result.add(pkg)
+            } else {
+                AppLog.w(TAG, "Пакет не найден: $pkg")
+            }
+        }
+        return result
+    }
+
+    fun createPlatformProxy(): PlatformInterface {
+        return Proxy.newProxyInstance(
+            PlatformInterface::class.java.classLoader,
+            arrayOf(PlatformInterface::class.java)
+        ) { _, method, args ->
+            when (method.name) {
+                "autoDetectInterfaceControl" -> {
+                    val fd = (args?.getOrNull(0) as? Number)?.toInt() ?: -1
+                    if (fd >= 0) vpnService.protect(fd)
+                    null
+                }
+                "openTun" -> openTunInterface()
+                "usePlatformAutoDetectInterfaceControl" -> true
+                "usePlatformDefaultInterfaceMonitor" -> true
+                "useProcFS" -> false
+                "underNetworkExtension" -> false
+                "includeAllNetworks" -> false
+                "startDefaultInterfaceMonitor" -> {
+                    startDefaultInterfaceMonitor(args?.getOrNull(0))
+                    null
+                }
+                "closeDefaultInterfaceMonitor" -> {
+                    stopDefaultInterfaceMonitor()
+                    null
+                }
+                // Ниже методы с примитивными возвратами: вернуть из прокси null нельзя,
+                // это даст NPE внутри JNI-вызова libbox.
+                "findConnectionOwner" -> -1
+                "packageNameByUid" ->
+                    packageNameForUid((args?.getOrNull(0) as? Number)?.toInt() ?: -1)
+                "uidByPackageName" -> uidForPackage(args?.getOrNull(0) as? String)
+                "writeLog" -> {
+                    AppLog.i(TunnelVpnService.TAG, "libbox: ${args?.getOrNull(0) ?: ""}")
+                    null
+                }
+                else -> when (method.returnType) {
+                    Boolean::class.javaPrimitiveType -> false
+                    Int::class.javaPrimitiveType -> 0
+                    Long::class.javaPrimitiveType -> 0L
+                    else -> null
+                }
+            }
+        } as PlatformInterface
+    }
+
+    /**
+     * libbox ждёт от платформы актуальный default interface при
+     * usePlatformDefaultInterfaceMonitor = true. Без этих колбэков монитор
+     * остаётся с индексом -1, и sing-box не видит смену сети.
+     */
+    private fun startDefaultInterfaceMonitor(listener: Any?) {
+        if (listener == null) return
+        platformInterfaceListener = listener
+        // Метод ищем один раз: рефлексия на каждый колбэк сети — лишняя работа.
+        cachedUpdateInterfaceMethod = listener.javaClass.methods
+            .firstOrNull { it.name == "updateDefaultInterface" && it.parameterTypes.size == 2 }
+        if (cachedUpdateInterfaceMethod == null) {
+            // Молчать нельзя: при смене API в libbox sing-box перестал бы видеть сеть.
+            AppLog.w(TAG, "Метод updateDefaultInterface(String, Int) не найден в libbox")
+        }
+        // Сразу отдаём текущую лучшую сеть: libbox не должен ждать следующего колбэка.
+        bestPhysicalNetwork()?.let { notifyDefaultInterface(it) }
+    }
+
+    /**
+     * Лучшая физическая сеть: VALIDATED важнее транспорта, Ethernet/Wi-Fi важнее мобильной.
+     * Без этого при одновременном Wi-Fi и 4G libbox мог получить мобильный интерфейс.
+     */
+    private fun bestPhysicalNetwork(): Network? =
+        physicalNetworks.entries
+            .maxByOrNull { (_, caps) ->
+                val validated = Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                networkPriority(
+                    validated = validated,
+                    ethernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
+                    wifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                )
+            }
+            ?.key
+
+    private fun networkCapabilitiesOf(network: Network): NetworkCapabilities? = try {
+        (vpnService.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)
+            ?.getNetworkCapabilities(network)
+    } catch (_: Exception) {
+        null
+    }
+
+    /**
+     * Пересчитывает лучшую физическую сеть. Если она сменилась — отдаём интерфейс libbox
+     * и (когда сеть была и раньше) сбрасываем соединения: старые сокеты висят на
+     * исчезнувшем интерфейсе и выглядят как «сервер умер».
+     */
+    private fun handlePhysicalNetworkChange(forceReset: Boolean = false) {
+        val best = bestPhysicalNetwork() ?: return
+        val newId = best.toString()
+        val previous = lastNetworkId
+        val changed = newId != previous
+        if (!changed && !forceReset) return
+        if (changed) {
+            AppLog.i(TAG, "Физическая сеть: ${previous ?: "—"} -> $newId")
+            lastNetworkId = newId
+        }
+        notifyDefaultInterface(best)
+        if (isRunning() && (changed && previous != null || forceReset)) {
+            onActiveNetworkChanged(previous ?: newId, newId)
+        }
+    }
+
+    private fun notifyDefaultInterface(network: Network) {
+        val listener = platformInterfaceListener ?: return
+        val cm = vpnService.getSystemService(Context.CONNECTIVITY_SERVICE)
+            as? ConnectivityManager ?: return
+        val name = try {
+            cm.getLinkProperties(network)?.interfaceName
+        } catch (_: Exception) {
+            null
+        } ?: return
+        val index = try {
+            NetworkInterface.getByName(name)?.index ?: 0
+        } catch (_: Exception) {
+            0
+        }
+        try {
+            // InterfaceUpdateListener генерируется gomobile: вызываем по имени,
+            // чтобы не зависеть от точного класса в конкретной сборке AAR.
+            val method = cachedUpdateInterfaceMethod ?: listener.javaClass.methods
+                .firstOrNull { it.name == "updateDefaultInterface" && it.parameterTypes.size == 2 }
+                    ?.also { cachedUpdateInterfaceMethod = it }
+            if (method == null) {
+                // Молчать нельзя: при смене API в libbox sing-box перестал бы видеть сеть.
+                AppLog.w(TAG, "Метод updateDefaultInterface(String, Int) не найден в libbox")
+            } else {
+                method.invoke(listener, name, index)
+            }
+        } catch (e: Exception) {
+            AppLog.w(TAG, "Не удалось передать default interface в libbox", e)
+        }
+    }
+
+    private fun packageNameForUid(uid: Int): String? {
+        if (uid < 0) return null
+        return try {
+            vpnService.packageManager.getNameForUid(uid)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun uidForPackage(pkg: String?): Int {
+        if (pkg.isNullOrEmpty()) return -1
+        return try {
+            vpnService.packageManager.getPackageUid(pkg, 0)
+        } catch (_: Exception) {
+            -1
+        }
+    }
+
+    private fun openTunInterface(): Int {
+        // libbox может пересоздать TUN: прежний дескриптор закрываем, иначе утечка fd.
+        // Обмен идёт под общим замком — stopTunnel() не должен «потерять» дескриптор.
+        val previous = synchronized(resourceLock) {
+            val old = tunInterface
+            tunInterface = null
+            old
+        }
+        try {
+            previous?.close()
+        } catch (_: Exception) {
+        }
+
+        // DNS VPN-интерфейса должен совпадать с DNS в конфиге sing-box (patchDnsForAdBlock):
+        // при включённом AdGuard часть запросов иначе уходила бы в обычный резолвер.
+        val dnsAddress = if (isAdBlockDnsEnabled()) {
+            SubscriptionParser.ADGUARD_DNS_ADDRESS
+        } else {
+            SubscriptionParser.DEFAULT_DNS_ADDRESS
+        }
+
+        val builder = createTunBuilder()
+            .setSession("GoogleAutoTunnel")
+            .setMtu(1280)
+            .addAddress("172.19.0.1", 30)
+            .addAddress("fdfe:dcba:9876::1", 126)
+            .addRoute("0.0.0.0", 0)
+            .addRoute("::", 0)
+            .addDnsServer(dnsAddress)
+
+        val targetPackages = resolveAllowedPackages()
+        if (isExcludeSplitMode()) {
+            // exclude: через VPN идёт весь телефон, кроме отмеченных приложений.
+            for (pkg in targetPackages) {
+                if (pkg == vpnService.packageName) continue
+                try {
+                    builder.addDisallowedApplication(pkg)
+                } catch (_: Exception) {
+                    AppLog.w(TAG, "Пакет не найден: $pkg")
+                }
+            }
+            // Свой процесс исключаем всегда: иначе трафик sing-box уходил бы
+            // в собственный TUN и VPN зациклился бы сам на себя.
+            try {
+                builder.addDisallowedApplication(vpnService.packageName)
+            } catch (e: Exception) {
+                AppLog.e(TAG, "Не удалось исключить собственный процесс из туннеля", e)
+            }
+            AppLog.i(
+                TAG,
+                "Split-туннель (exclude): весь телефон, кроме ${targetPackages.size} приложений " +
+                    "и самого VPN"
+            )
+        } else {
+            var allowedCount = 0
+            for (pkg in targetPackages) {
+                try {
+                    builder.addAllowedApplication(pkg)
+                    allowedCount++
+                } catch (_: Exception) {
+                    AppLog.w(TAG, "Пакет не найден: $pkg")
+                }
+            }
+            if (allowedCount == 0) {
+                // Fail-closed: пустой список не должен превращать per-app VPN в глобальный.
+                // Оставлено как защита на случай, если целевые приложения удалили уже после
+                // запуска туннеля (при старте startTunnel() такую ситуацию отклоняет сам).
+                AppLog.e(TAG, "Нет доступных целевых приложений — туннелируем только свой процесс")
+                try {
+                    builder.addAllowedApplication(vpnService.packageName)
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        val established = builder.establish() ?: throw IllegalStateException("Нет VPN-разрешения")
+        // Публикуем дескриптор под общим замком: stopTunnel() должен видеть либо
+        // уже готовый TUN, либо ни одного (тогда закрывать нечего). Если VPN успели
+        // остановить, пока создавался TUN, дескриптор закрываем сами — иначе утечка fd.
+        val accepted = synchronized(resourceLock) {
+            if (!isRunning()) {
+                false
+            } else {
+                tunInterface = established
+                true
+            }
+        }
+        if (!accepted) {
+            try {
+                established.close()
+            } catch (_: Exception) {
+            }
+            throw IllegalStateException("Туннель остановлен во время создания TUN")
+        }
+        return established.fd
+    }
+}
