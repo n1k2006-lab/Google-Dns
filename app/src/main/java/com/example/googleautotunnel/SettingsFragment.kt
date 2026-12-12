@@ -34,6 +34,13 @@ class SettingsFragment : Fragment() {
     companion object {
         /** Пауза в наборе подписки: prefs не пишутся на каждый символ. */
         private const val SUBSCRIPTION_SAVE_DELAY_MS = 400L
+
+        /** Имя файла бэкапа по умолчанию для `CreateDocument`. */
+        private const val BACKUP_FILE_NAME = "google-auto-tunnel-backup.json"
+
+        /** Файловые менеджеры метят `.json` по-разному — принимаем все частые типы. */
+        private val BACKUP_MIME_TYPES =
+            arrayOf("application/json", "text/plain", "application/octet-stream")
     }
 
     private var _binding: FragmentSettingsBinding? = null
@@ -48,6 +55,20 @@ class SettingsFragment : Fragment() {
     ) {
         updatePermissionsStatus()
         toast("Статус VPN-разрешения обновлён")
+    }
+
+    /** «Экспорт в файл»: системный диалог сохранения, имя по умолчанию — [BACKUP_FILE_NAME]. */
+    private val exportBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) writeBackupFile(uri)
+    }
+
+    /** «Импорт из файла»: JSON, выбранный в системном проводнике. */
+    private val importBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) readBackupFile(uri)
     }
 
     override fun onCreateView(
@@ -265,14 +286,7 @@ class SettingsFragment : Fragment() {
 
     /** «Вставить из буфера»: дописывает подписку/ключ без дублей и сразу сохраняет. */
     private fun pasteFromClipboard() {
-        val clipboard = requireContext()
-            .getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        val clip = clipboard?.primaryClip
-        val text = if (clip != null && clip.itemCount > 0) {
-            clip.getItemAt(0).coerceToText(requireContext()).toString()
-        } else {
-            ""
-        }
+        val text = clipboardText()
         val sources = SubscriptionParser.extractSources(text)
         if (sources.isEmpty()) {
             toast("В буфере нет ссылки или ключа")
@@ -394,13 +408,41 @@ class SettingsFragment : Fragment() {
         AppPickerDialogFragment().show(parentFragmentManager, AppPickerDialogFragment.TAG)
     }
 
-    /** Экспорт / импорт настроек: JSON со всеми наборами узлов и режимами. */
+    /**
+     * Экспорт / импорт настроек: файл `.json` (CreateDocument/OpenDocument) либо
+     * текст — «Копировать / Вставить» удобно перекинуть через мессенджер.
+     */
     private fun showBackupDialog() {
+        val items = arrayOf(
+            "Экспорт в файл (.json)",
+            "Импорт из файла (.json)",
+            "Копировать текстом",
+            "Вставить текстом"
+        )
+        android.app.AlertDialog.Builder(requireContext())
+            .setTitle("Экспорт / Импорт (JSON)")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> exportBackupLauncher.launch(BACKUP_FILE_NAME)
+                    1 -> importBackupLauncher.launch(BACKUP_MIME_TYPES)
+                    2 -> copyBackupToClipboard()
+                    else -> showPasteBackupDialog()
+                }
+            }
+            .setNegativeButton("Закрыть", null)
+            .show()
+    }
+
+    /**
+     * Все настройки одним JSON-объектом: подписки, движок, Split Tunneling, наборы
+     * узлов, автоотключение (режим + задержка) и опции. И файл, и буфер обмена
+     * собираются отсюда, поэтому состав бэкапа не может разойтись.
+     */
+    private fun buildBackupJson(): org.json.JSONObject {
         val prefs = tunnelPrefs()
         val favorites = TunnelUi.loadFavoriteNodes(requireContext())
         val blacklisted = TunnelUi.loadBlacklistedNodes(requireContext())
-
-        val exportObj = org.json.JSONObject().apply {
+        return org.json.JSONObject().apply {
             put("packages", Prefs.getTargetPackages(requireContext()).joinToString("\n"))
             put("proxy_uri", Prefs.getProxyUri(requireContext()))
             put("mode", Prefs.getMode(requireContext()))
@@ -425,34 +467,98 @@ class SettingsFragment : Fragment() {
                     ) ?: TunnelVpnService.MODE_SCREEN_OFF
                 )
             )
+            // Задержка автоотключения (5/15/30/60 сек) — новая настройка, тоже в бэкап.
+            put("monitor_stop_delay_sec", Prefs.getMonitorStopDelaySec(requireContext()))
         }
+    }
 
+    /** Сохранение в файл, выбранный в `CreateDocument` (имя по умолчанию — [BACKUP_FILE_NAME]). */
+    private fun writeBackupFile(uri: Uri) {
+        try {
+            val text = buildBackupJson().toString(2)
+            val output = requireContext().contentResolver.openOutputStream(uri)
+                ?: throw IllegalStateException("пустой поток")
+            output.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+            toast("Настройки сохранены в файл")
+        } catch (e: Exception) {
+            toast("Не удалось сохранить файл: ${e.message}")
+        }
+    }
+
+    /** Чтение JSON из файла, выбранного в `OpenDocument`. */
+    private fun readBackupFile(uri: Uri) {
+        try {
+            val text = requireContext().contentResolver.openInputStream(uri)
+                ?.bufferedReader(Charsets.UTF_8)
+                ?.use { it.readText() }
+                .orEmpty()
+            if (text.isBlank()) {
+                toast("Файл пуст")
+                return
+            }
+            importBackup(text)
+        } catch (e: Exception) {
+            toast("Не удалось прочитать файл: ${e.message}")
+        }
+    }
+
+    private fun copyBackupToClipboard() {
+        val clipboard = requireContext()
+            .getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        if (clipboard == null) {
+            toast("Буфер обмена недоступен")
+            return
+        }
+        clipboard.setPrimaryClip(
+            android.content.ClipData.newPlainText("vpn_backup", buildBackupJson().toString(2))
+        )
+        toast("Настройки скопированы")
+    }
+
+    /**
+     * «Вставить текстом»: конфиг из мессенджера вставляется в поле и импортируется —
+     * настройки можно перекинуть между устройствами без файловых менеджеров.
+     */
+    private fun showPasteBackupDialog() {
+        val fromClipboard = clipboardText()
+        // В буфере обычно уже лежит нужный JSON: не заставляем стирать свой экспорт.
+        val prefill = if (fromClipboard.trimStart().startsWith("{")) {
+            fromClipboard
+        } else {
+            buildBackupJson().toString(2)
+        }
         val input = android.widget.EditText(requireContext()).apply {
-            setText(exportObj.toString(2))
+            setText(prefill)
             minLines = 6
             maxLines = 12
+            setTextIsSelectable(true)
         }
-
         android.app.AlertDialog.Builder(requireContext())
-            .setTitle("Экспорт / Импорт (JSON)")
+            .setTitle("Вставить JSON")
             .setView(input)
-            .setNeutralButton("Копировать") { _, _ ->
-                val cm = requireContext()
-                    .getSystemService(android.content.Context.CLIPBOARD_SERVICE)
-                    as android.content.ClipboardManager
-                cm.setPrimaryClip(
-                    android.content.ClipData.newPlainText("vpn_backup", input.text.toString())
-                )
-                toast("Настройки скопированы")
-            }
             .setPositiveButton("Импортировать") { _, _ ->
                 importBackup(input.text.toString())
             }
-            .setNegativeButton("Закрыть", null)
+            .setNegativeButton("Отмена", null)
             .show()
     }
 
+    /** Текст из буфера обмена или пустая строка, если буфер недоступен. */
+    private fun clipboardText(): String {
+        val clipboard = requireContext()
+            .getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            ?: return ""
+        val clip = clipboard.primaryClip ?: return ""
+        if (clip.itemCount == 0) return ""
+        return clip.getItemAt(0).coerceToText(requireContext()).toString()
+    }
+
     private fun importBackup(raw: String) {
+        // Файл могли выбрать, пока экран пересоздавался (поворот/возврат из проводника).
+        if (_binding == null || !isAdded) {
+            toast("Экран настроек закрыт — откройте его снова и повторите импорт")
+            return
+        }
         try {
             val obj = org.json.JSONObject(raw)
             val prefs = tunnelPrefs()
@@ -497,6 +603,18 @@ class SettingsFragment : Fragment() {
             val stopMode = TunnelUi.normalizeStopMode(
                 obj.optString("stop_mode", TunnelVpnService.MODE_SCREEN_OFF)
             )
+            // Задержка автоотключения: бэкап старой версии её не содержит — тогда
+            // оставляем текущее значение, а не сбрасываем на 30 секунд.
+            val monitorDelaySec = if (obj.has("monitor_stop_delay_sec")) {
+                Prefs.normalizeMonitorStopDelaySec(
+                    obj.optInt(
+                        "monitor_stop_delay_sec",
+                        Prefs.DEFAULT_MONITOR_STOP_DELAY_SEC
+                    )
+                )
+            } else {
+                Prefs.getMonitorStopDelaySec(requireContext())
+            }
             prefs.edit()
                 .putString(
                     TunnelVpnService.KEY_FAVORITE_NODES,
@@ -511,6 +629,7 @@ class SettingsFragment : Fragment() {
                 .putBoolean(TunnelVpnService.KEY_PIN_NODE, pinNode)
                 .putString(TunnelVpnService.KEY_STOP_MODE, stopMode)
                 .apply()
+            Prefs.setMonitorStopDelaySec(requireContext(), monitorDelaySec)
             binding.adBlockCheckBox.isChecked = adBlock
             binding.pinNodeCheckBox.isChecked = pinNode
             // Перерисовываем переключатель из prefs: setChecked сам по себе не сработает,

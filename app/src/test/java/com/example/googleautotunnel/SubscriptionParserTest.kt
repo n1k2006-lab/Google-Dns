@@ -624,4 +624,275 @@ class SubscriptionParserTest {
         assertEquals(1, SubscriptionParser.countNewSources(existing, "https://c.example/sub3"))
         assertEquals(0, SubscriptionParser.countNewSources(existing, " "))
     }
+
+    // --- trojan:// ---
+
+    @Test
+    fun parsesTrojanTcpWithTlsAndUtls() {
+        val raw = "trojan://s3cret%40pass@trojan.example.com:443" +
+            "?sni=cdn.example.com&fp=firefox#DE-1 Frankfurt"
+
+        val result = SubscriptionParser.fetchAndBuildConfig(raw)
+        val proxy = node(2, result.configJson)
+
+        assertEquals("trojan", proxy.getString("type"))
+        assertEquals("trojan.example.com", proxy.getString("server"))
+        assertEquals(443L, proxy.getInt("server_port").toLong())
+        // Пароль декодируется по RFC 3986: «+» не превращается в пробел.
+        assertEquals("s3cret@pass", proxy.getString("password"))
+        val tls = proxy.getJSONObject("tls")
+        assertTrue(tls.getBoolean("enabled"))
+        assertEquals("cdn.example.com", tls.getString("server_name"))
+        assertEquals("firefox", tls.getJSONObject("utls").getString("fingerprint"))
+        // tcp-транспорту блок transport не нужен: sing-box сам ходит по TCP.
+        assertFalse(proxy.has("transport"))
+        assertTrue(stableTag.matches(proxy.getString("tag")))
+        assertEquals(1, tagsWithCode(result, "DE").size)
+    }
+
+    @Test
+    fun parsesTrojanWebSocket() {
+        val raw = "trojan://secret@ws.example.com:8443?sni=edge.example.com" +
+            "&type=ws&path=%2Ftrojan&host=cdn.example.com#NL-1 Amsterdam"
+
+        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+
+        assertEquals(8443L, proxy.getInt("server_port").toLong())
+        val transport = proxy.getJSONObject("transport")
+        assertEquals("ws", transport.getString("type"))
+        assertEquals("/trojan", transport.getString("path"))
+        assertEquals("cdn.example.com", transport.getJSONObject("headers").getString("Host"))
+        assertEquals("edge.example.com", proxy.getJSONObject("tls").getString("server_name"))
+    }
+
+    @Test
+    fun parsesTrojanGrpc() {
+        val raw = "trojan://secret@grpc.example.com:443?sni=grpc.example.com" +
+            "&type=grpc&serviceName=trojan-grpc#PL-2 Warsaw"
+
+        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+
+        val transport = proxy.getJSONObject("transport")
+        assertEquals("grpc", transport.getString("type"))
+        assertEquals("trojan-grpc", transport.getString("service_name"))
+        assertEquals("grpc.example.com", proxy.getJSONObject("tls").getString("server_name"))
+    }
+
+    @Test
+    fun trojanKeepsPlusInPasswordAndFallsBackToChrome() {
+        val raw = "trojan://pa%2Bss+word@example.com:443#FI-1 Helsinki"
+
+        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+
+        assertEquals("pa+ss+word", proxy.getString("password"))
+        // sni в ссылке нет — TLS-имя берётся из адреса узла.
+        assertEquals("example.com", proxy.getJSONObject("tls").getString("server_name"))
+        assertEquals(
+            "chrome",
+            proxy.getJSONObject("tls").getJSONObject("utls").getString("fingerprint")
+        )
+    }
+
+    @Test
+    fun skipsTrojanWithoutPassword() {
+        val broken = "trojan://@example.com:443#DE-4 Berlin"
+        val valid = "trojan://pass@example.com:8443#DE-5 Berlin"
+
+        val result = SubscriptionParser.fetchAndBuildConfig(
+            listOf(broken, valid).joinToString("\n")
+        )
+
+        // Битый ключ пропускается, валидный узел остаётся.
+        assertEquals(1L, result.nodeCount.toLong())
+        assertEquals(1, tagsWithCode(result, "DE").size)
+    }
+
+    // --- ss:// (Shadowsocks) ---
+
+    /** `ss://`-креды в base64 — так их пишут панели: `base64(method:password)`. */
+    private fun ssBase64(value: String): String =
+        Base64.getEncoder().encodeToString(value.toByteArray(Charsets.UTF_8))
+
+    @Test
+    fun parsesShadowsocksWithBase64UserInfo() {
+        // SIP002: ss://base64(method:password)@host:port#remark
+        val raw = "ss://${ssBase64("aes-256-gcm:pa55word")}@ss.example.com:8388#DE-2 Berlin"
+
+        val result = SubscriptionParser.fetchAndBuildConfig(raw)
+        val proxy = node(2, result.configJson)
+
+        assertEquals("shadowsocks", proxy.getString("type"))
+        assertEquals("ss.example.com", proxy.getString("server"))
+        assertEquals(8388L, proxy.getInt("server_port").toLong())
+        assertEquals("aes-256-gcm", proxy.getString("method"))
+        assertEquals("pa55word", proxy.getString("password"))
+        // Shadowsocks без TLS: полей tls/transport быть не должно.
+        assertFalse(proxy.has("tls"))
+        assertFalse(proxy.has("transport"))
+        assertTrue(stableTag.matches(proxy.getString("tag")))
+        assertEquals(1, tagsWithCode(result, "DE").size)
+    }
+
+    @Test
+    fun parsesShadowsocksLegacyWholeBase64Form() {
+        // Старый формат: ss://base64(method:password@host:port)#remark
+        val raw = "ss://${ssBase64("chacha20-ietf-poly1305:s3cret@legacy.example.com:8443")}#NL-2"
+
+        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+
+        assertEquals("shadowsocks", proxy.getString("type"))
+        assertEquals("chacha20-ietf-poly1305", proxy.getString("method"))
+        assertEquals("s3cret", proxy.getString("password"))
+        assertEquals("legacy.example.com", proxy.getString("server"))
+        assertEquals(8443L, proxy.getInt("server_port").toLong())
+    }
+
+    @Test
+    fun accepts2022ShadowsocksMethodWithValidKey() {
+        val key = Base64.getEncoder().encodeToString(ByteArray(32) { 7 })
+        val raw =
+            "ss://${ssBase64("2022-blake3-aes-256-gcm:$key")}@ss.example.com:443#SE-2 Stockholm"
+
+        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+
+        assertEquals("2022-blake3-aes-256-gcm", proxy.getString("method"))
+        assertEquals(key, proxy.getString("password"))
+    }
+
+    @Test
+    fun dropsShadowsocksWithUnknownCipher() {
+        // rc4-md5 в sing-box v1.10.7 нет: такой узел сломал бы весь конфиг libbox.
+        val raw = "ss://${ssBase64("rc4-md5:pass")}@bad.example.com:8388#DE-9 Berlin"
+
+        try {
+            SubscriptionParser.fetchAndBuildConfig(raw)
+            fail("Ожидалось IllegalStateException: неизвестный шифр не должен попасть в конфиг")
+        } catch (e: IllegalStateException) {
+            // Разбор подписки не падает — просто не остаётся ни одного узла.
+        }
+    }
+
+    @Test
+    fun drops2022CipherWithBrokenKey() {
+        // Пароль 2022-метода обязан быть base64-PSK нужной длины (16 байт для aes-128).
+        val raw = "ss://${ssBase64("2022-blake3-aes-128-gcm:plain-password")}" +
+            "@bad.example.com:443#DE-8"
+
+        try {
+            SubscriptionParser.fetchAndBuildConfig(raw)
+            fail("Ожидалось IllegalStateException: битый PSK нельзя пускать в конфиг")
+        } catch (e: IllegalStateException) {
+        }
+    }
+
+    // --- hysteria2:// и hy2:// ---
+
+    @Test
+    fun parsesHysteria2WithObfs() {
+        val raw = "hysteria2://hpass@hy.example.com:443?sni=hy.example.com" +
+            "&obfs=salamander&obfs-password=obfspass&insecure=1#DE-3 Berlin"
+
+        val result = SubscriptionParser.fetchAndBuildConfig(raw)
+        val proxy = node(2, result.configJson)
+
+        assertEquals("hysteria2", proxy.getString("type"))
+        assertEquals("hy.example.com", proxy.getString("server"))
+        assertEquals(443L, proxy.getInt("server_port").toLong())
+        assertEquals("hpass", proxy.getString("password"))
+        val tls = proxy.getJSONObject("tls")
+        assertTrue(tls.getBoolean("enabled"))
+        assertEquals("hy.example.com", tls.getString("server_name"))
+        assertTrue("insecure=1 — самоподписанный сертификат", tls.getBoolean("insecure"))
+        assertEquals("h3", tls.getJSONArray("alpn").getString(0))
+        val obfs = proxy.getJSONObject("obfs")
+        assertEquals("salamander", obfs.getString("type"))
+        assertEquals("obfspass", obfs.getString("password"))
+        // У hysteria2 нет v2ray-транспорта: QUIC уже транспорт.
+        assertFalse(proxy.has("transport"))
+        assertTrue(stableTag.matches(proxy.getString("tag")))
+        assertEquals(1, tagsWithCode(result, "DE").size)
+    }
+
+    @Test
+    fun parsesHy2AliasWithoutObfs() {
+        val raw = "hy2://pa%2Bss@alias.example.com:8443?sni=edge.example.com#PL-4 Warsaw"
+
+        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+
+        assertEquals("hysteria2", proxy.getString("type"))
+        assertEquals("alias.example.com", proxy.getString("server"))
+        assertEquals(8443L, proxy.getInt("server_port").toLong())
+        assertEquals("pa+ss", proxy.getString("password"))
+        val tls = proxy.getJSONObject("tls")
+        assertEquals("edge.example.com", tls.getString("server_name"))
+        assertFalse("без insecure=1 сертификат проверяется", tls.has("insecure"))
+        assertFalse(proxy.has("obfs"))
+    }
+
+    @Test
+    fun ignoresUnknownObfsAndObfsWithoutPassword() {
+        val gecko = "hysteria2://pass@a.example.com:443?obfs=gecko&obfs-password=x#DE-6 Berlin"
+        val geckoProxy = node(2, SubscriptionParser.fetchAndBuildConfig(gecko).configJson)
+        // sing-box v1.10.7 знает только salamander — иначе конфиг не соберётся.
+        assertFalse(geckoProxy.has("obfs"))
+
+        val noPassword = "hysteria2://pass@b.example.com:443?obfs=salamander#DE-7 Berlin"
+        val noPasswordProxy = node(2, SubscriptionParser.fetchAndBuildConfig(noPassword).configJson)
+        assertFalse("obfs без пароля sing-box отвергает целиком", noPasswordProxy.has("obfs"))
+    }
+
+    // --- Смешанная подписка и дедупликация ---
+
+    @Test
+    fun decodesMixedBase64SubscriptionWithAllProtocols() {
+        val plain = listOf(
+            uri("type=tcp&security=tls&sni=example.com", remark = "DE-1 Berlin", port = 24001),
+            "trojan://tpass@trojan.example.com:443?sni=trojan.example.com#NL-1 Amsterdam",
+            "ss://${ssBase64("aes-256-gcm:spass")}@ss.example.com:8388#PL-1 Warsaw",
+            "hysteria2://hpass@hy.example.com:443?sni=hy.example.com#FI-1 Helsinki"
+        ).joinToString("\n")
+        val encoded = Base64.getEncoder().encodeToString(plain.toByteArray(Charsets.UTF_8))
+
+        val result = SubscriptionParser.fetchAndBuildConfig(encoded)
+
+        assertEquals(4L, result.nodeCount.toLong())
+        assertStableTags(result)
+        val types = (0 until 4).map { node(it + 2, result.configJson).getString("type") }
+        assertEquals(listOf("vless", "trojan", "shadowsocks", "hysteria2"), types)
+    }
+
+    @Test
+    fun deduplicatesServersOfEveryProtocol() {
+        val trojan = "trojan://tpass@dedup.example.com:443?sni=dedup.example.com#DE-1"
+        val trojanMirror = "trojan://tpass@dedup.example.com:443?sni=dedup.example.com#🇩🇪 Berlin"
+        val ss = "ss://${ssBase64("aes-256-gcm:spass")}@dedup.example.com:8388#DE-2"
+        val ssMirror = "ss://${ssBase64("aes-256-gcm:spass")}@dedup.example.com:8388#DE-3"
+        val hy = "hy2://hpass@dedup.example.com:443#DE-4"
+        val hyMirror = "hysteria2://hpass@dedup.example.com:443#DE-5"
+
+        val result = SubscriptionParser.fetchAndBuildConfig(
+            listOf(trojan, trojanMirror, ss, ssMirror, hy, hyMirror).joinToString("\n")
+        )
+
+        // Тот же сервер того же протокола — один узел, три протокола — три узла.
+        assertEquals(3L, result.nodeCount.toLong())
+        assertEquals(3, result.nodeTags.toSet().size)
+        assertStableTags(result)
+    }
+
+    @Test
+    fun dropsBlockedRegionsForEveryProtocol() {
+        val ruTrojan = "trojan://pass@ru.example.com:443?sni=ru.example.com#🇷🇺 Moscow"
+        val cnSs = "ss://${ssBase64("aes-128-gcm:pass")}@cn.example.com:8388#CN-1 Shanghai"
+        val deHy = "hysteria2://pass@de.example.com:443#🇩🇪 Frankfurt"
+
+        val result = SubscriptionParser.fetchAndBuildConfig(
+            listOf(ruTrojan, cnSs, deHy).joinToString("\n")
+        )
+
+        assertEquals(1L, result.nodeCount.toLong())
+        assertEquals(1, tagsWithCode(result, "DE").size)
+        assertFalse(result.configJson.contains("\"RU-"))
+        assertFalse(result.configJson.contains("\"CN-"))
+    }
 }
