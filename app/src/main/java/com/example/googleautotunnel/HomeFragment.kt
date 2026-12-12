@@ -1,17 +1,26 @@
 package com.example.googleautotunnel
 
+import android.animation.AnimatorSet
+import android.animation.ArgbEvaluator
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.net.VpnService
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Property
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.ColorUtils
+import androidx.core.view.ViewCompat
 import androidx.core.view.isVisible
+import androidx.core.widget.ImageViewCompat
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -24,8 +33,14 @@ import kotlinx.coroutines.launch
  *
  * Карточка требований полностью скрывается, когда выданы и VPN-разрешение, и
  * Спецвозможности; если чего-то не хватает, внутри остаются только нужные кнопки.
+ *
+ * Hero-карточка (круг с иконкой питания + крупная фаза) плавно перекрашивается при
+ * смене фазы: цвета идут через ValueAnimator/ArgbEvaluator, а в фазе STARTING круг
+ * мягко пульсирует. Тики скорости каждые 3 секунды приходят с той же фазой, поэтому
+ * аниматоры не перезапускаются, пока фаза действительно не изменится.
+ *
  * Карточка соединения подписана на [TunnelState.state] и перерисовывается событием:
- * флаг и тег узла, вердикт Gemini, пинг, живая скорость и прогресс скана.
+ * флаг и тег узла, плашка-бейдж Gemini, пинг, живая скорость и прогресс скана.
  */
 class HomeFragment : Fragment() {
 
@@ -34,6 +49,21 @@ class HomeFragment : Fragment() {
 
     /** Разрешение запросили тапом по большой карточке — после выдачи сразу включаем VPN. */
     private var startAfterPermission = false
+
+    /** Фаза, для которой уже выставлены цвета и запущена пульсация (null — ещё не рисовали). */
+    private var lastRenderedPhase: TunnelState.Phase? = null
+
+    /** Текущий (возможно промежуточный) цвет карточки: стартовая точка следующей анимации. */
+    private var currentCardBgColor: Int? = null
+
+    /** Текущий цвет текста/иконок Hero-карточки. */
+    private var currentContentColor: Int? = null
+
+    /** Анимация смены фазы: отменяется при новом переходе и в onDestroyView. */
+    private var colorAnimator: ValueAnimator? = null
+
+    /** Пульсация круга с иконкой питания в фазе STARTING. */
+    private var pulseAnimator: AnimatorSet? = null
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -104,6 +134,14 @@ class HomeFragment : Fragment() {
 
     override fun onDestroyView() {
         super.onDestroyView()
+        // Аниматоры держат ссылки на view: без отмены и обнуления они переживут экран.
+        colorAnimator?.cancel()
+        pulseAnimator?.cancel()
+        colorAnimator = null
+        pulseAnimator = null
+        lastRenderedPhase = null
+        currentCardBgColor = null
+        currentContentColor = null
         _binding = null
     }
 
@@ -171,22 +209,28 @@ class HomeFragment : Fragment() {
             TunnelVpnService.isReady
         )
 
-        val containerColor = when (phase) {
-            TunnelState.Phase.RUNNING -> R.color.state_running_container
-            TunnelState.Phase.STARTING -> R.color.state_starting_container
-            TunnelState.Phase.STOPPED -> R.color.state_stopped_container
+        renderHero(phase)
+        renderConnection(snapshot, phase)
+        renderScan(snapshot)
+        binding.quickActions.isVisible = phase == TunnelState.Phase.RUNNING
+    }
+
+    /**
+     * Hero-карточка: цвета, подписи и пульсация фазы.
+     *
+     * Пока фаза та же (например, тик скорости раз в 3 секунды), аниматоры не трогаем —
+     * иначе карточка дёргалась бы на каждом обновлении снимка.
+     */
+    private fun renderHero(phase: TunnelState.Phase) {
+        if (lastRenderedPhase == phase) return
+        val targetBg = ContextCompat.getColor(requireContext(), heroContainerColor(phase))
+        val targetContent = ContextCompat.getColor(requireContext(), heroContentColor(phase))
+        if (lastRenderedPhase == null) {
+            // Первая отрисовка: цвета ставим мгновенно, без мигания из «пустого» состояния.
+            applyHeroColors(targetBg, targetContent)
+        } else {
+            animateHeroColors(targetBg, targetContent)
         }
-        val contentColor = when (phase) {
-            TunnelState.Phase.RUNNING -> R.color.state_running
-            TunnelState.Phase.STARTING -> R.color.state_starting
-            TunnelState.Phase.STOPPED -> R.color.state_stopped
-        }
-        binding.vpnToggleCard.setCardBackgroundColor(
-            ContextCompat.getColor(requireContext(), containerColor)
-        )
-        val content = ContextCompat.getColor(requireContext(), contentColor)
-        binding.vpnStateTitle.setTextColor(content)
-        binding.vpnStateSubtitle.setTextColor(content)
         binding.vpnStateTitle.text = when (phase) {
             TunnelState.Phase.RUNNING -> "Активен"
             TunnelState.Phase.STARTING -> "Подключение"
@@ -198,8 +242,99 @@ class HomeFragment : Fragment() {
             TunnelState.Phase.STOPPED -> "Нажмите, чтобы включить туннель"
         }
         binding.vpnProgress.isVisible = phase == TunnelState.Phase.STARTING
+        updatePulse(phase)
+        lastRenderedPhase = phase
+    }
 
-        // Карточка соединения: флаг + тег узла, Gemini, пинг, живая скорость.
+    private fun heroContainerColor(phase: TunnelState.Phase): Int = when (phase) {
+        TunnelState.Phase.RUNNING -> R.color.state_running_container
+        TunnelState.Phase.STARTING -> R.color.state_starting_container
+        TunnelState.Phase.STOPPED -> R.color.state_stopped_container
+    }
+
+    private fun heroContentColor(phase: TunnelState.Phase): Int = when (phase) {
+        TunnelState.Phase.RUNNING -> R.color.state_running
+        TunnelState.Phase.STARTING -> R.color.state_starting
+        TunnelState.Phase.STOPPED -> R.color.state_stopped
+    }
+
+    /**
+     * Единая точка применения палитры Hero-карточки: и мгновенный старт, и кадры
+     * анимации идут сюда, поэтому текущий цвет всегда известен следующему переходу.
+     */
+    private fun applyHeroColors(bgColor: Int, contentColor: Int) {
+        binding.vpnToggleCard.setCardBackgroundColor(bgColor)
+        binding.vpnStateTitle.setTextColor(contentColor)
+        binding.vpnStateSubtitle.setTextColor(contentColor)
+        ImageViewCompat.setImageTintList(binding.vpnPowerIcon, ColorStateList.valueOf(contentColor))
+        // Круг под иконкой — полупрозрачный оттенок того же цвета, а не отдельная краска.
+        ViewCompat.setBackgroundTintList(
+            binding.vpnIconContainer,
+            ColorStateList.valueOf(ColorUtils.setAlphaComponent(contentColor, ICON_BADGE_ALPHA))
+        )
+        currentCardBgColor = bgColor
+        currentContentColor = contentColor
+    }
+
+    /** Плавная смена фазы: отменяем прошлую анимацию, чтобы не спорить за один и тот же цвет. */
+    private fun animateHeroColors(targetBg: Int, targetContent: Int) {
+        colorAnimator?.cancel()
+        val fromBg = currentCardBgColor ?: targetBg
+        val fromContent = currentContentColor ?: targetContent
+        val evaluator = ArgbEvaluator()
+        colorAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = COLOR_ANIMATION_MS
+            addUpdateListener { animation ->
+                val fraction = animation.animatedFraction
+                applyHeroColors(
+                    evaluator.evaluate(fraction, fromBg, targetBg) as Int,
+                    evaluator.evaluate(fraction, fromContent, targetContent) as Int
+                )
+            }
+            start()
+        }
+    }
+
+    /**
+     * Пульсация круга с иконкой питания: только в фазе STARTING и только один раз —
+     * повторный запуск на том же STARTING сбросил бы анимацию в начало.
+     */
+    private fun updatePulse(phase: TunnelState.Phase) {
+        val container = binding.vpnIconContainer
+        if (phase == TunnelState.Phase.STARTING) {
+            if (pulseAnimator == null) {
+                pulseAnimator = AnimatorSet().apply {
+                    playTogether(
+                        pulse(container, View.SCALE_X, 1f, 1.07f),
+                        pulse(container, View.SCALE_Y, 1f, 1.07f),
+                        pulse(container, View.ALPHA, 1f, 0.55f)
+                    )
+                    start()
+                }
+            }
+        } else {
+            pulseAnimator?.cancel()
+            pulseAnimator = null
+            container.scaleX = 1f
+            container.scaleY = 1f
+            container.alpha = 1f
+        }
+    }
+
+    /** Одно «плечо» пульсации: 750 мс туда-обратно, бесконечно. */
+    private fun pulse(
+        target: View,
+        property: Property<View, Float>,
+        from: Float,
+        to: Float
+    ): ObjectAnimator = ObjectAnimator.ofFloat(target, property, from, to).apply {
+        duration = PULSE_ANIMATION_MS
+        repeatCount = ValueAnimator.INFINITE
+        repeatMode = ValueAnimator.REVERSE
+    }
+
+    /** Карточка соединения: флаг + тег узла, плашка Gemini, пинг и живой трафик. */
+    private fun renderConnection(snapshot: TunnelState.Snapshot, phase: TunnelState.Phase) {
         binding.connFlag.text = TunnelState.flag(snapshot)
         val country = TunnelUi.countryNameOfTag(snapshot.currentNode)
         binding.connNode.text = when {
@@ -207,47 +342,88 @@ class HomeFragment : Fragment() {
             country.isEmpty() -> snapshot.currentNode
             else -> "$country · ${snapshot.currentNode}"
         }
-        binding.connGemini.text = geminiText(snapshot, phase)
-        binding.connPing.text =
-            if (snapshot.pingMs > 0) "Пинг: ${snapshot.pingMs} мс" else "Пинг: —"
+        renderGeminiPill(snapshot, phase)
+        // Подпись «Пинг» уже вынесена в заголовок плитки: здесь только значение.
+        binding.connPing.text = if (snapshot.pingMs > 0) "${snapshot.pingMs} мс" else "—"
         binding.connPing.setTextColor(
             ContextCompat.getColor(requireContext(), TunnelUi.pingColor(snapshot.pingMs))
         )
-        binding.connSpeed.text = "↓ ${TunnelState.formatSpeed(snapshot.rxBytesPerSec)}" +
-            " · ↑ ${TunnelState.formatSpeed(snapshot.txBytesPerSec)}"
-
-        // Прогресс полного прохода Gemini — прямо на главном экране.
-        binding.scanBox.isVisible = snapshot.scanActive
-        if (snapshot.scanActive) {
-            binding.scanText.text =
-                "Проверяю Gemini: ${snapshot.scanChecked}/${snapshot.scanTotal}" +
-                    " · ✅ ${snapshot.scanOk}"
-            // Индикатор всегда determinate: переключение indeterminate у видимого
-            // прогресс-бара не поддерживается и могло бы уронить экран.
-            binding.scanBar.progress = if (snapshot.scanTotal > 0) {
-                (snapshot.scanChecked * 100 / snapshot.scanTotal).coerceIn(0, 100)
-            } else {
-                0
-            }
-        }
-
-        binding.quickActions.isVisible = phase == TunnelState.Phase.RUNNING
+        binding.connSpeed.text = "↓ ${TunnelState.formatSpeed(snapshot.rxBytesPerSec)}\n" +
+            "↑ ${TunnelState.formatSpeed(snapshot.txBytesPerSec)}"
     }
 
-    private fun geminiText(
-        snapshot: TunnelState.Snapshot,
-        phase: TunnelState.Phase
-    ): String {
-        if (phase == TunnelState.Phase.STOPPED) return "❔ ещё не проверено"
-        return when (snapshot.geminiStatus) {
-            GeminiRegions.Status.OK ->
-                if (snapshot.pageVerified) "✅ Проверено страницей" else "✅ Gemini доступен"
-            GeminiRegions.Status.UNSUPPORTED -> "🚫 Gemini недоступен в этом регионе"
-            GeminiRegions.Status.UNKNOWN -> "❔ ещё не проверено"
+    /**
+     * Pill-бейдж Gemini: текст без эмодзи (их заменяет иконка [binding.connGeminiIcon]),
+     * заливка и цвет текста — из палитры состояний.
+     */
+    private fun renderGeminiPill(snapshot: TunnelState.Snapshot, phase: TunnelState.Phase) {
+        val text: String
+        val iconRes: Int
+        val containerRes: Int
+        val contentRes: Int
+        when {
+            phase == TunnelState.Phase.STOPPED -> {
+                text = "Не проверено"
+                iconRes = R.drawable.ic_help_outline
+                containerRes = R.color.state_stopped_container
+                contentRes = R.color.state_stopped
+            }
+            snapshot.geminiStatus == GeminiRegions.Status.OK -> {
+                text = if (snapshot.pageVerified) "Gemini подтверждён" else "Gemini доступен"
+                iconRes = R.drawable.ic_check_circle
+                containerRes = R.color.state_running_container
+                contentRes = R.color.state_running
+            }
+            snapshot.geminiStatus == GeminiRegions.Status.UNSUPPORTED -> {
+                text = "Gemini недоступен"
+                iconRes = R.drawable.ic_block
+                containerRes = R.color.state_blocked_container
+                contentRes = R.color.state_blocked
+            }
+            else -> {
+                text = "Ещё не проверено"
+                iconRes = R.drawable.ic_help_outline
+                containerRes = R.color.state_stopped_container
+                contentRes = R.color.state_stopped
+            }
+        }
+        val container = ContextCompat.getColor(requireContext(), containerRes)
+        val content = ContextCompat.getColor(requireContext(), contentRes)
+        binding.connGeminiPill.backgroundTintList = ColorStateList.valueOf(container)
+        binding.connGeminiIcon.setImageResource(iconRes)
+        ImageViewCompat.setImageTintList(binding.connGeminiIcon, ColorStateList.valueOf(content))
+        binding.connGemini.setTextColor(content)
+        binding.connGemini.text = text
+    }
+
+    /** Прогресс полного прохода Gemini — прямо на главном экране, внутри карточки. */
+    private fun renderScan(snapshot: TunnelState.Snapshot) {
+        binding.scanBox.isVisible = snapshot.scanActive
+        if (!snapshot.scanActive) return
+        binding.scanText.text =
+            "Проверяю Gemini: ${snapshot.scanChecked}/${snapshot.scanTotal}" +
+                " · ✅ ${snapshot.scanOk}"
+        // Индикатор всегда determinate: переключение indeterminate у видимого
+        // прогресс-бара не поддерживается и могло бы уронить экран.
+        binding.scanBar.progress = if (snapshot.scanTotal > 0) {
+            (snapshot.scanChecked * 100 / snapshot.scanTotal).coerceIn(0, 100)
+        } else {
+            0
         }
     }
 
     private fun toast(text: String) {
         Toast.makeText(requireContext(), text, Toast.LENGTH_SHORT).show()
+    }
+
+    private companion object {
+        /** Плавная смена цвета Hero-карточки при переходе фазы. */
+        const val COLOR_ANIMATION_MS = 260L
+
+        /** Одно «плечо» пульсации круга с иконкой питания. */
+        const val PULSE_ANIMATION_MS = 750L
+
+        /** Прозрачность заливки круга под иконкой: 34/255 ≈ 13 % от цвета фазы. */
+        const val ICON_BADGE_ALPHA = 34
     }
 }

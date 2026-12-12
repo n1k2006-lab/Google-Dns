@@ -261,12 +261,16 @@ for view_id in (
     "setupAccessibilityButton",
     "setupVpnPermissionButton",
     "vpnToggleCard",
+    "vpnIconContainer",
+    "vpnPowerIcon",
     "vpnProgress",
     "vpnStateTitle",
     "vpnStateSubtitle",
     "connectionCard",
     "connFlag",
     "connNode",
+    "connGeminiPill",
+    "connGeminiIcon",
     "connGemini",
     "connPing",
     "connSpeed",
@@ -280,8 +284,59 @@ for view_id in (
 ):
     assert f"@+id/{view_id}" in home_layout, f"В fragment_home.xml нет {view_id}"
 assert "Требуется настройка" in home_layout, "Нет карточки «Требуется настройка»"
-for label in ("Сменить сервер", "✅ Доверять", "Открыть Gemini"):
-    assert label in home_layout, f"Нет быстрого действия «{label}»"
+# Hero-карточка: круг с иконкой питания (иконка тонируется цветом фазы из кода),
+# поверх него кольцо ожидания, справа — фаза и подсказка.
+assert "@drawable/ic_power" in home_layout, "В Hero-карточке нет иконки питания ic_power"
+assert "@drawable/bg_circle_badge" in home_layout, \
+    "Под иконкой питания должен быть круглый фон bg_circle_badge"
+assert 'app:cardCornerRadius="24dp"' in home_layout, \
+    "Hero-карточка должна быть скруглена на 24dp"
+assert 'app:cardCornerRadius="20dp"' in home_layout and \
+    'app:cardBackgroundColor="?attr/colorSurfaceContainer"' in home_layout and \
+    'app:strokeColor="?attr/colorOutlineVariant"' in home_layout, \
+    "Карточка соединения: скругление 20dp, фон colorSurfaceContainer и обводка colorOutlineVariant"
+# Pill-бейдж Gemini: заливка и свёрнутый текст приходят из кода, фон — bg_pill.
+assert "@drawable/bg_pill" in home_layout, "У плашки Gemini нет фона bg_pill"
+assert "@drawable/ic_help_outline" in home_layout, \
+    "У плашки Gemini нет иконки статуса ic_help_outline"
+# Быстрые действия — три равные TonalButton с иконкой над подписью: эмодзи из подписей
+# убраны, смысл несут векторные иконки.
+for label, icon in (
+    ("Серверы", "@drawable/ic_tab_servers"),
+    ("Доверять", "@drawable/ic_verified_user"),
+    ("Gemini", "@drawable/ic_sparkle"),
+):
+    assert f'android:text="{label}"' in home_layout, f"Нет быстрого действия «{label}»"
+    assert f'app:icon="{icon}"' in home_layout, \
+        f"У быстрого действия «{label}» нет иконки {icon}"
+assert 'style="@style/Widget.Material3.Button.TonalButton"' in home_layout, \
+    "Быстрые действия должны быть TonalButton"
+assert 'app:iconGravity="top"' in home_layout, \
+    "Иконка быстрых действий должна стоять над подписью"
+
+# Иконки главного экрана: 24×24dp, цвет — только tint/iconTint из layout и кода,
+# поэтому внутри векторов стоит нейтральный android:fillColor="#FF000000".
+for icon_name in (
+    "ic_power",
+    "ic_check_circle",
+    "ic_block",
+    "ic_help_outline",
+    "ic_verified_user",
+    "ic_sparkle",
+):
+    icon_path = f"app/src/main/res/drawable/{icon_name}.xml"
+    assert os.path.exists(icon_path), f"Нет иконки {icon_name}.xml"
+    icon_code = read_text(icon_path)
+    assert 'android:width="24dp"' in icon_code and 'android:height="24dp"' in icon_code, \
+        f"{icon_name}.xml должен быть 24×24dp"
+    assert 'android:fillColor="#FF000000"' in icon_code, \
+        f"{icon_name}.xml: цвет задаётся tint'ом, внутри вектора — #FF000000"
+for shape_name in ("bg_pill", "bg_circle_badge"):
+    shape_path = f"app/src/main/res/drawable/{shape_name}.xml"
+    assert os.path.exists(shape_path), f"Нет фона {shape_name}.xml"
+    shape_code = read_text(shape_path)
+    assert "@android:color/white" in shape_code, \
+        f"{shape_name}.xml заливается через backgroundTintList и должен оставаться белым"
 assert "setupCard.isVisible" in home_code, \
     "Карточка требований должна скрываться целиком, когда всё выдано"
 assert "setupAccessibilityButton.isVisible" in home_code and \
@@ -300,6 +355,46 @@ assert "quickActions.isVisible" in home_code, \
 assert "TunnelUi.sendServiceAction" in home_code, "Кнопка Вкл/Выкл не управляет сервисом"
 for state_title in ("Выключен", "Подключение", "Активен"):
     assert state_title in home_code, f"Нет состояния «{state_title}»"
+
+# Pill-бейдж Gemini: эмодзи заменены иконками, текст короткий и однозначный.
+for pill_text in ("Не проверено", "Gemini доступен", "Gemini подтверждён", "Gemini недоступен"):
+    assert pill_text in home_code, f"Плашка Gemini не умеет показывать «{pill_text}»"
+for pill_icon in ("R.drawable.ic_help_outline", "R.drawable.ic_check_circle", "R.drawable.ic_block"):
+    assert pill_icon in home_code, f"Плашка Gemini не использует {pill_icon}"
+assert "state_blocked_container" in home_code and "state_blocked" in home_code, \
+    "Недоступный регион должен окрашиваться парой state_blocked_container / state_blocked"
+assert "🚫" not in home_code and "❔" not in home_code, \
+    "Эмодзи в плашке Gemini заменены векторными иконками"
+
+# Hero-карточка: плавная смена фазы, пульсация при STARTING и никаких перезапусков
+# аниматоров на тиках скорости (они приходят с той же фазой).
+assert "private var lastRenderedPhase: TunnelState.Phase? = null" in home_code, \
+    "Нет lastRenderedPhase: цвета пересчитывались бы на каждом тике скорости"
+assert "if (lastRenderedPhase == phase) return" in home_code, \
+    "Рендер Hero-карточки обязан пропускать неизменившуюся фазу"
+assert "ValueAnimator.ofFloat(0f, 1f)" in home_code and "ArgbEvaluator" in home_code, \
+    "Смена цвета Hero-карточки должна идти через ValueAnimator + ArgbEvaluator"
+assert "colorAnimator?.cancel()" in home_code, \
+    "Предыдущая анимация цвета должна отменяться"
+assert "COLOR_ANIMATION_MS = 260L" in home_code, "Длительность перекраски — 260 мс"
+assert "ColorUtils.setAlphaComponent(contentColor, ICON_BADGE_ALPHA)" in home_code, \
+    "Круг под иконкой питания должен быть полупрозрачным оттенком цвета фазы"
+assert "ImageViewCompat.setImageTintList(binding.vpnPowerIcon" in home_code, \
+    "Иконка питания должна краситься цветом фазы"
+assert "AnimatorSet" in home_code and "repeatMode = ValueAnimator.REVERSE" in home_code, \
+    "Пульсация в фазе STARTING должна идти через AnimatorSet с REPEAT_REVERSE"
+assert "PULSE_ANIMATION_MS = 750L" in home_code, "Длительность пульсации — 750 мс"
+destroy_body = home_code.split("override fun onDestroyView()")[1][:700]
+for cleanup in (
+    "colorAnimator?.cancel()",
+    "pulseAnimator?.cancel()",
+    "colorAnimator = null",
+    "pulseAnimator = null",
+    "lastRenderedPhase = null",
+    "currentCardBgColor = null",
+    "currentContentColor = null",
+):
+    assert cleanup in destroy_body, f"onDestroyView не сбрасывает «{cleanup}»"
 
 # --- Настройки: id полей, подсказка подписок, логи ---
 for view_id in (
@@ -826,8 +921,12 @@ assert not missing_night_colors, \
 for night_value in (
     "#7CE8A6", "#143524", "#FFD166", "#3B2B0D", "#B4BCC8", "#262A30",
     "#6EE7A8", "#FBBF24", "#F87171",
+    # Заблокированный регион: pill-бейдж Gemini «недоступен».
+    "#3B181C", "#FCA5A5",
 ):
     assert night_value in night_colors_xml, f"В тёмной палитре нет {night_value}"
+for light_value in ("#FDE8E8", "#B91C1C"):
+    assert light_value in colors_xml, f"В светлой палитре нет {light_value}"
 
 themes_xml = read_text("app/src/main/res/values/themes.xml")
 assert "Theme.Material3.DayNight.NoActionBar" in themes_xml, \

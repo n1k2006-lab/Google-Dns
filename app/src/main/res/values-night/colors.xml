@@ -10,6 +10,9 @@
     <color name="state_starting_container">#3B2B0D</color>
     <color name="state_stopped">#B4BCC8</color>
     <color name="state_stopped_container">#262A30</color>
+    <!-- Заблокированный регион: pill-бейдж Gemini «недоступен». -->
+    <color name="state_blocked_container">#3B181C</color>
+    <color name="state_blocked">#FCA5A5</color>
 
     <!-- Пинг узла в списке серверов. -->
     <color name="ping_fast">#6EE7A8</color>

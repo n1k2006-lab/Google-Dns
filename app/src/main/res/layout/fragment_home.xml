@@ -68,7 +68,9 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Главная кнопка Вкл/Выкл VPN: цвет карточки = состояние туннеля. -->
+        <!-- Hero-блок подключения: цвет карточки = состояние туннеля.
+             Круглая плашка слева — иконка питания + пульсация при подключении,
+             справа — крупная фаза и подсказка. Цвета приходят из кода (renderHero). -->
         <com.google.android.material.card.MaterialCardView
             android:id="@+id/vpnToggleCard"
             android:layout_width="match_parent"
@@ -77,53 +79,84 @@
             android:clickable="true"
             android:focusable="true"
             app:cardBackgroundColor="@color/state_stopped_container"
-            app:cardCornerRadius="20dp"
-            app:cardElevation="2dp">
+            app:cardCornerRadius="24dp"
+            app:cardElevation="2dp"
+            app:strokeWidth="0dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:gravity="center_horizontal"
-                android:orientation="vertical"
-                android:padding="24dp">
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:padding="20dp">
 
-                <com.google.android.material.progressindicator.CircularProgressIndicator
-                    android:id="@+id/vpnProgress"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:indeterminate="true"
-                    android:visibility="gone"
-                    app:indicatorSize="28dp"
-                    app:trackThickness="3dp" />
+                <FrameLayout
+                    android:id="@+id/vpnIconContainer"
+                    android:layout_width="56dp"
+                    android:layout_height="56dp"
+                    android:background="@drawable/bg_circle_badge">
 
-                <TextView
-                    android:id="@+id/vpnStateTitle"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="Выключен"
-                    android:textColor="@color/state_stopped"
-                    android:textSize="28sp"
-                    android:textStyle="bold" />
+                    <ImageView
+                        android:id="@+id/vpnPowerIcon"
+                        android:layout_width="28dp"
+                        android:layout_height="28dp"
+                        android:layout_gravity="center"
+                        android:importantForAccessibility="no"
+                        android:src="@drawable/ic_power"
+                        app:tint="@color/state_stopped" />
 
-                <TextView
-                    android:id="@+id/vpnStateSubtitle"
-                    android:layout_width="wrap_content"
+                    <!-- Кольцо ожидания поверх плашки: видимо только в фазе STARTING. -->
+                    <com.google.android.material.progressindicator.CircularProgressIndicator
+                        android:id="@+id/vpnProgress"
+                        android:layout_width="56dp"
+                        android:layout_height="56dp"
+                        android:layout_gravity="center"
+                        android:indeterminate="true"
+                        android:visibility="gone"
+                        app:indicatorSize="52dp"
+                        app:trackThickness="3dp" />
+                </FrameLayout>
+
+                <LinearLayout
+                    android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:gravity="center"
-                    android:text="Нажмите, чтобы включить туннель"
-                    android:textColor="@color/state_stopped"
-                    android:textSize="13sp" />
+                    android:layout_marginStart="16dp"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:id="@+id/vpnStateTitle"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Выключен"
+                        android:textColor="@color/state_stopped"
+                        android:textSize="22sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/vpnStateSubtitle"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:alpha="0.88"
+                        android:text="Нажмите, чтобы включить туннель"
+                        android:textColor="@color/state_stopped"
+                        android:textSize="13sp" />
+                </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
-        <!-- Живая карточка соединения: узел, Gemini, пинг и скорость. -->
+
+        <!-- Живая карточка соединения: узел, бейдж Gemini, пинг и трафик. -->
         <com.google.android.material.card.MaterialCardView
             android:id="@+id/connectionCard"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            app:cardCornerRadius="16dp"
-            app:cardElevation="1dp">
+            app:cardBackgroundColor="?attr/colorSurfaceContainer"
+            app:cardCornerRadius="20dp"
+            app:cardElevation="0dp"
+            app:strokeColor="?attr/colorOutlineVariant"
+            app:strokeWidth="1dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -131,14 +164,9 @@
                 android:orientation="vertical"
                 android:padding="16dp">
 
-                <TextView
-                    style="@style/CardTitle"
-                    android:text="Соединение" />
-
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
                     android:gravity="center_vertical"
                     android:orientation="horizontal">
 
@@ -147,110 +175,237 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="🌍"
-                        android:textSize="30sp" />
+                        android:textSize="28sp" />
 
-                    <LinearLayout
+                    <TextView
+                        android:id="@+id/connNode"
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_marginStart="12dp"
                         android:layout_weight="1"
-                        android:orientation="vertical">
-
-                        <TextView
-                            android:id="@+id/connNode"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:ellipsize="end"
-                            android:maxLines="1"
-                            android:text="Узел не выбран"
-                            android:textSize="15sp"
-                            android:textStyle="bold" />
-
-                        <TextView
-                            android:id="@+id/connGemini"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:text="❔ ещё не проверено"
-                            android:textSize="13sp" />
-                    </LinearLayout>
+                        android:ellipsize="end"
+                        android:maxLines="2"
+                        android:text="Узел не выбран"
+                        android:textSize="16sp"
+                        android:textStyle="bold" />
                 </LinearLayout>
 
+                <!-- Pill-бейдж Gemini: заливка и цвет текста приходят из кода,
+                     эмодзи заменены векторной иконкой connGeminiIcon. -->
+                <LinearLayout
+                    android:id="@+id/connGeminiPill"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:background="@drawable/bg_pill"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="12dp"
+                    android:paddingVertical="6dp">
+
+                    <ImageView
+                        android:id="@+id/connGeminiIcon"
+                        android:layout_width="16dp"
+                        android:layout_height="16dp"
+                        android:layout_marginEnd="6dp"
+                        android:importantForAccessibility="no"
+                        android:src="@drawable/ic_help_outline"
+                        app:tint="@color/state_stopped" />
+
+                    <TextView
+                        android:id="@+id/connGemini"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Ещё не проверено"
+                        android:textColor="@color/state_stopped"
+                        android:textSize="13sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <!-- Две симметричные плитки-метрики: пинг узла и живой трафик. -->
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
+                    android:layout_marginTop="14dp"
+                    android:baselineAligned="false"
                     android:orientation="horizontal">
 
-                    <TextView
-                        android:id="@+id/connPing"
+                    <com.google.android.material.card.MaterialCardView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="10dp"
+                        android:layout_weight="1"
+                        app:cardBackgroundColor="?attr/colorSurfaceContainerHigh"
+                        app:cardCornerRadius="14dp"
+                        app:cardElevation="0dp"
+                        app:strokeWidth="0dp">
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:padding="12dp">
+
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="Пинг"
+                                android:textColor="?attr/colorOnSurfaceVariant"
+                                android:textSize="11sp" />
+
+                            <TextView
+                                android:id="@+id/connPing"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="4dp"
+                                android:fontFeatureSettings="tnum"
+                                android:text="—"
+                                android:textSize="18sp"
+                                android:textStyle="bold" />
+                        </LinearLayout>
+                    </com.google.android.material.card.MaterialCardView>
+
+                    <com.google.android.material.card.MaterialCardView
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:fontFeatureSettings="tnum"
-                        android:text="Пинг: —"
-                        android:textSize="13sp" />
+                        app:cardBackgroundColor="?attr/colorSurfaceContainerHigh"
+                        app:cardCornerRadius="14dp"
+                        app:cardElevation="0dp"
+                        app:strokeWidth="0dp">
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:padding="12dp">
+
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="Скорость"
+                                android:textColor="?attr/colorOnSurfaceVariant"
+                                android:textSize="11sp" />
+
+                            <TextView
+                                android:id="@+id/connSpeed"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="4dp"
+                                android:fontFeatureSettings="tnum"
+                                android:lineSpacingExtra="2dp"
+                                android:text="↓ —"
+                                android:textSize="13sp"
+                                android:textStyle="bold" />
+                        </LinearLayout>
+                    </com.google.android.material.card.MaterialCardView>
+                </LinearLayout>
+
+                <!-- Компактный прогресс скана Gemini: visible только при scanActive. -->
+                <LinearLayout
+                    android:id="@+id/scanBox"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="14dp"
+                    android:orientation="vertical"
+                    android:visibility="gone">
 
                     <TextView
-                        android:id="@+id/connSpeed"
-                        android:layout_width="wrap_content"
+                        android:id="@+id/scanText"
+                        android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:fontFeatureSettings="tnum"
-                        android:text="↓ — · ↑ —"
-                        android:textSize="13sp" />
+                        android:text="Проверяю Gemini: 0/0"
+                        android:textSize="12sp" />
+
+                    <com.google.android.material.progressindicator.LinearProgressIndicator
+                        android:id="@+id/scanBar"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:indeterminate="false"
+                        android:max="100"
+                        app:trackCornerRadius="4dp"
+                        app:trackThickness="6dp" />
                 </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Компактный прогресс скана Gemini: visible только при scanActive. -->
-        <LinearLayout
-            android:id="@+id/scanBox"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:orientation="vertical"
-            android:visibility="gone">
-
-            <TextView
-                android:id="@+id/scanText"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:fontFeatureSettings="tnum"
-                android:text="Проверяю Gemini: 0/0"
-                android:textSize="12sp" />
-
-            <com.google.android.material.progressindicator.LinearProgressIndicator
-                android:id="@+id/scanBar"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:indeterminate="false"
-                android:max="100"
-                app:trackThickness="6dp" />
-        </LinearLayout>
-
-        <!-- Быстрые действия: нужны только при активном VPN. -->
+        <!-- Быстрые действия: три равные колонки, иконка над подписью.
+             Видимы только при активном VPN. -->
         <LinearLayout
             android:id="@+id/quickActions"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
+            android:baselineAligned="false"
             android:orientation="horizontal"
             android:visibility="gone">
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/quickSwitchServer"
-                style="@style/QuickAction"
-                android:text="Сменить сервер" />
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="8dp"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:insetBottom="0dp"
+                android:insetTop="0dp"
+                android:maxLines="1"
+                android:minWidth="0dp"
+                android:paddingHorizontal="6dp"
+                android:paddingVertical="12dp"
+                android:text="Серверы"
+                android:textSize="12sp"
+                app:cornerRadius="16dp"
+                app:icon="@drawable/ic_tab_servers"
+                app:iconGravity="top"
+                app:iconPadding="6dp"
+                app:iconSize="20dp" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/quickTrust"
-                style="@style/QuickAction"
-                android:text="✅ Доверять" />
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="8dp"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:insetBottom="0dp"
+                android:insetTop="0dp"
+                android:maxLines="1"
+                android:minWidth="0dp"
+                android:paddingHorizontal="6dp"
+                android:paddingVertical="12dp"
+                android:text="Доверять"
+                android:textSize="12sp"
+                app:cornerRadius="16dp"
+                app:icon="@drawable/ic_verified_user"
+                app:iconGravity="top"
+                app:iconPadding="6dp"
+                app:iconSize="20dp" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/quickOpenGemini"
-                style="@style/QuickAction"
-                android:text="Открыть Gemini" />
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:insetBottom="0dp"
+                android:insetTop="0dp"
+                android:maxLines="1"
+                android:minWidth="0dp"
+                android:paddingHorizontal="6dp"
+                android:paddingVertical="12dp"
+                android:text="Gemini"
+                android:textSize="12sp"
+                app:cornerRadius="16dp"
+                app:icon="@drawable/ic_sparkle"
+                app:iconGravity="top"
+                app:iconPadding="6dp"
+                app:iconSize="20dp" />
         </LinearLayout>
     </LinearLayout>
 </androidx.core.widget.NestedScrollView>
