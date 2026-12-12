@@ -14,9 +14,6 @@ import android.view.accessibility.AccessibilityManager
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 
 /**
  * Общие действия экранов приложения (главная, серверы, настройки).
@@ -31,7 +28,7 @@ import java.util.concurrent.TimeUnit
 object TunnelUi {
 
     /** Локальный Clash API, который поднимает sing-box внутри туннеля. */
-    const val CLASH_API = "http://127.0.0.1:9090"
+    const val CLASH_API = ClashApiClient.DEFAULT_BASE_URL
 
     /** Метка узла, который не ответил на пинг: он всё равно не подключится. */
     const val DEAD_BADGE = "⛔ не отвечает"
@@ -182,55 +179,16 @@ object TunnelUi {
         context: Context,
         onResult: (servers: List<ServerPickerModel.Server>, current: String, error: String?) -> Unit
     ) {
-        val appContext = context.applicationContext
-        val secret = Prefs.getClashSecret(appContext)
+        val client = ClashApiClient.forContext(context)
         val handler = Handler(Looper.getMainLooper())
         Thread {
-            val loaded = mutableListOf<ServerPickerModel.Server>()
-            var current = ""
-            var error: String? = null
-            try {
-                // Proxy.NO_PROXY: системный прокси не должен перехватывать 127.0.0.1:9090.
-                val conn = (java.net.URL("$CLASH_API/proxies")
-                    .openConnection(java.net.Proxy.NO_PROXY)
-                    as java.net.HttpURLConnection).apply {
-                    connectTimeout = 2500
-                    readTimeout = 2500
-                    requestMethod = "GET"
-                    setRequestProperty("Authorization", "Bearer $secret")
-                }
-                if (conn.responseCode in 200..299) {
-                    val body = conn.inputStream.bufferedReader().use { it.readText() }
-                    val proxies = org.json.JSONObject(body).optJSONObject("proxies")
-                    val group = proxies?.optJSONObject("proxy")
-                    val all = group?.optJSONArray("all")
-                    if (group != null && all != null) {
-                        current = group.optString("now", "")
-                        if (current == "auto") {
-                            current = proxies?.optJSONObject("auto")?.optString("now", "") ?: ""
-                        }
-                        for (index in 0 until all.length()) {
-                            val name = all.optString(index, "")
-                            if (name.isEmpty() || name == "auto") continue
-                            val nodeObj = proxies?.optJSONObject(name)
-                            val delay = nodeObj?.optJSONArray("history")?.let { history ->
-                                if (history.length() == 0) -1
-                                else history.optJSONObject(history.length() - 1)
-                                    ?.optInt("delay", 0) ?: 0
-                            } ?: -1
-                            loaded.add(
-                                ServerPickerModel.Server(name, nodeLabel(name), delay)
-                            )
-                        }
-                    }
-                } else {
-                    error = "Clash API ответил ${conn.responseCode}"
-                }
-                conn.disconnect()
-            } catch (e: Exception) {
-                error = e.message ?: e::class.java.simpleName
+            val result = client.fetchProxiesResult(timeoutMs = 2_500)
+            val (loaded, current) = if (result.proxies != null) {
+                ClashApiClient.extractServers(result.proxies, ::nodeLabel)
+            } else {
+                emptyList<ServerPickerModel.Server>() to ""
             }
-            handler.post { onResult(loaded, current, error) }
+            handler.post { onResult(loaded, current, result.error) }
         }.start()
     }
 
@@ -238,60 +196,18 @@ object TunnelUi {
      * Параллельно (по 5) спрашивает `/proxies/{name}/delay` у Clash API:
      * значения из истории urltest могут быть трёхминутной давности.
      */
-    fun pingAllNodes(context: Context, names: List<String>): Map<String, Int> {
-        val delays = ConcurrentHashMap<String, Int>()
-        if (names.isEmpty() || Thread.currentThread().isInterrupted) return delays
-        val pool = Executors.newFixedThreadPool(5)
-        try {
-            for (name in names) {
-                pool.execute {
-                    // Отменённая корутина (уход с экрана / остановка туннеля) не должна
-                    // держать по три секунды таймаута на каждый оставшийся узел.
-                    if (!Thread.currentThread().isInterrupted) {
-                        delays[name] = pingNode(context, name)
-                    }
-                }
-            }
-            pool.shutdown()
-            pool.awaitTermination(45, TimeUnit.SECONDS)
-        } catch (_: InterruptedException) {
-            pool.shutdownNow()
-            Thread.currentThread().interrupt()
-        } finally {
-            if (!pool.isTerminated) pool.shutdownNow()
-        }
-        return delays
-    }
+    fun pingAllNodes(context: Context, names: List<String>): Map<String, Int> =
+        ClashApiClient.forContext(context).measureDelays(
+            nodes = names,
+            timeoutMs = 2_000,
+            maxWaitMs = 45_000L,
+            parallelism = 5,
+            isCancelled = { Thread.currentThread().isInterrupted }
+        )
 
     /** Задержка узла через Clash API; -1, если узел не ответил. */
-    fun pingNode(context: Context, name: String): Int {
-        return try {
-            val encoded = ClashApiPath.encodeSegment(name)
-            // Proxy.NO_PROXY: системный прокси не должен перехватывать локальный Clash API.
-            val conn = (java.net.URL(
-                "$CLASH_API/proxies/$encoded/delay?timeout=2000" +
-                    "&url=http://www.gstatic.com/generate_204"
-            ).openConnection(java.net.Proxy.NO_PROXY) as java.net.HttpURLConnection).apply {
-                connectTimeout = 3000
-                readTimeout = 3000
-                requestMethod = "GET"
-                setRequestProperty(
-                    "Authorization",
-                    "Bearer " + Prefs.getClashSecret(context.applicationContext)
-                )
-            }
-            val code = conn.responseCode
-            val body = if (code in 200..299) {
-                conn.inputStream.bufferedReader().use { it.readText() }
-            } else {
-                null
-            }
-            conn.disconnect()
-            if (body.isNullOrEmpty()) -1 else org.json.JSONObject(body).optInt("delay", -1)
-        } catch (_: Exception) {
-            -1
-        }
-    }
+    fun pingNode(context: Context, name: String): Int =
+        ClashApiClient.forContext(context).measureDelay(name, timeoutMs = 2_000)
 
     /**
      * «Обновить базу»: удаляет кэш конфига и сбрасывает `last_node`.

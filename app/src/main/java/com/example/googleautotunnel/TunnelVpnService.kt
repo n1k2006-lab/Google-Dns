@@ -143,7 +143,6 @@ class TunnelVpnService : VpnService() {
          * скорость уходит в SystemUI не чаще раза в 5 секунд (смена узла/пинга — сразу).
          */
         private const val UI_SPEED_REFRESH_MS = 5_000L
-        private const val CLASH_API_BASE = "http://127.0.0.1:9090"
         /** Сколько узлов максимум проверяем по стране за один скан. */
         private const val MAX_GEMINI_PROBES = 20
         /** Общий лимит времени на скан: дольше — прекращаем и честно сообщаем. */
@@ -201,6 +200,12 @@ class TunnelVpnService : VpnService() {
     @Volatile
     private var tunInterface: ParcelFileDescriptor? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    /**
+     * Клиент локального Clash API: HTTP и разбор JSON живут в [ClashApiClient],
+     * чтобы сервис и экраны приложения не дублировали одни и те же запросы.
+     */
+    private val clashApi: ClashApiClient by lazy { ClashApiClient.forContext(this) }
 
     /**
      * Публикация ресурсов и остановка идут под одним замком: иначе STOP, попавший ровно
@@ -422,7 +427,7 @@ class TunnelVpnService : VpnService() {
         }
         notifyDefaultInterface(best)
         if (isRunning && (changed && hadNetwork || forceReset)) {
-            workers.start(WORKER_NET_RESET) { clashDelete("/connections") }
+            workers.start(WORKER_NET_RESET) { clashApi.closeAllConnections() }
         }
     }
 
@@ -735,7 +740,7 @@ class TunnelVpnService : VpnService() {
         workers.start(WORKER_SWITCH) {
             try {
                 if (isCancelled()) return@start
-                val proxies = clashProxies() ?: return@start
+                val proxies = clashApi.fetchProxies() ?: return@start
                 val now = System.currentTimeMillis()
                 val cache = loadCountryCache()
                 val blacklisted = getBlacklistedNodes()
@@ -784,7 +789,7 @@ class TunnelVpnService : VpnService() {
         workers.start(WORKER_SWITCH) {
             try {
                 if (isCancelled()) return@start
-                val proxies = clashProxies() ?: run {
+                val proxies = clashApi.fetchProxies() ?: run {
                     AppLog.w(TAG, "selectServer: Clash API недоступен")
                     return@start
                 }
@@ -796,7 +801,7 @@ class TunnelVpnService : VpnService() {
                 selectNodeInternal(nodeName)
                 ignoredNodes.remove(nodeName)
 
-                val delay = getLastDelay(nodeObj)
+                val delay = ClashApiClient.lastDelay(nodeObj)
                 if (!isCancelled()) afterNodeChangeAsync(delay)
                 // Список в шторке больше не нужен: сервер выбран.
                 getSystemService(NotificationManager::class.java).cancel(SERVERS_NOTIFICATION_ID)
@@ -821,21 +826,20 @@ class TunnelVpnService : VpnService() {
                     Thread.sleep(if (attempt == 1) 500L else 2000L)
                     if (isCancelled()) return@start
 
-                    val proxiesJson = clashGet("/proxies") ?: continue
-                    val proxies = JSONObject(proxiesJson).optJSONObject("proxies") ?: continue
+                    val proxies = clashApi.fetchProxies() ?: continue
 
                     val saved = savedNode?.takeIf {
                         it.isNotEmpty() && proxies.has(it) && it !in blacklisted
                     }
-                    val nodeTag = saved ?: currentProxyNode(proxies)
+                    val nodeTag = saved ?: ClashApiClient.currentProxyNode(proxies)
                     if (nodeTag.isEmpty()) continue
 
                     // Закрепляем узел: иначе selector остаётся на "auto" (urltest)
                     // и sing-box сам перескакивает на другой сервер. Скрытый узел
                     // закреплять нельзя — пользователь его исключил.
                     if ((saved != null || isPinMode()) && nodeTag !in blacklisted) {
-                        clashPut("/proxies/proxy", """{"name":"$nodeTag"}""")
-                        clashDelete("/connections")
+                        clashApi.selectProxy("proxy", nodeTag)
+                        clashApi.closeAllConnections()
                         getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                             .edit()
                             .putString(NodeSelection.KEY_LAST_NODE, nodeTag)
@@ -843,7 +847,7 @@ class TunnelVpnService : VpnService() {
                         AppLog.i(TAG, "Сервер закреплён: $nodeTag")
                     }
 
-                    val delay = getLastDelay(proxies.optJSONObject(nodeTag))
+                    val delay = ClashApiClient.lastDelay(proxies.optJSONObject(nodeTag))
                     if (!isCancelled()) {
                         // Проверяем именно текущий узел: если Gemini отсюда не открывается,
                         // afterNodeChangeAsync сам запустит поиск другого сервера.
@@ -858,15 +862,6 @@ class TunnelVpnService : VpnService() {
                 AppLog.w(TAG, "Не удалось обновить страну в шторке", e)
             }
         }
-    }
-
-    /** Текущий узел из Clash API (selector → urltest); пусто, если ещё "auto". */
-    private fun currentProxyNode(proxies: JSONObject): String {
-        var current = proxies.optJSONObject("proxy")?.optString("now", "") ?: ""
-        if (current == "auto") {
-            current = proxies.optJSONObject("auto")?.optString("now", "") ?: ""
-        }
-        return if (current == "auto") "" else current
     }
 
     private fun isPinMode(): Boolean =
@@ -884,13 +879,12 @@ class TunnelVpnService : VpnService() {
         }
         Thread {
             try {
-                val proxiesJson = clashGet("/proxies") ?: return@Thread
-                val proxies = JSONObject(proxiesJson).optJSONObject("proxies") ?: return@Thread
-                val current = currentProxyNode(proxies)
+                val proxies = clashApi.fetchProxies() ?: return@Thread
+                val current = ClashApiClient.currentProxyNode(proxies)
                 if (current.isEmpty()) return@Thread
 
                 selectNodeInternal(current)
-                if (isRunning) afterNodeChangeAsync(getLastDelay(proxies.optJSONObject(current)))
+                if (isRunning) afterNodeChangeAsync(ClashApiClient.lastDelay(proxies.optJSONObject(current)))
                 AppLog.i(TAG, "Сервер закреплён вручную: $current")
             } catch (e: Exception) {
                 AppLog.w(TAG, "Не удалось закрепить текущий сервер", e)
@@ -995,20 +989,6 @@ class TunnelVpnService : VpnService() {
         }
     }
 
-    private fun clashProxies(): JSONObject? {
-        val json = clashGet("/proxies") ?: return null
-        return try {
-            JSONObject(json).optJSONObject("proxies")
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    private fun currentSelectedNode(): String? {
-        val proxies = clashProxies() ?: return null
-        return currentProxyNode(proxies).ifEmpty { null }
-    }
-
     /** Узлы из Clash API вместе с известной (кэш) страной выхода. */
     private fun buildCandidates(
         proxies: JSONObject,
@@ -1017,10 +997,7 @@ class TunnelVpnService : VpnService() {
     ): List<GeminiRegionPicker.Candidate> {
         val group = proxies.optJSONObject("proxy") ?: return emptyList()
         val all = group.optJSONArray("all") ?: return emptyList()
-        var current = group.optString("now", "")
-        if (current == "auto") {
-            current = proxies.optJSONObject("auto")?.optString("now", "") ?: ""
-        }
+        val current = ClashApiClient.currentProxyNode(proxies)
         val result = mutableListOf<GeminiRegionPicker.Candidate>()
         for (i in 0 until all.length()) {
             val name = all.optString(i, "")
@@ -1028,7 +1005,7 @@ class TunnelVpnService : VpnService() {
             result.add(
                 GeminiRegionPicker.Candidate(
                     name = name,
-                    delay = getLastDelay(proxies.optJSONObject(name)),
+                    delay = ClashApiClient.lastDelay(proxies.optJSONObject(name)),
                     status = NodeCountryCache.status(cache[name], now),
                     current = name == current
                 )
@@ -1041,8 +1018,8 @@ class TunnelVpnService : VpnService() {
     private fun selectNodeInternal(node: String) {
         // VPN уже выключили — переключать нечего, Clash API вот-вот станет недоступен.
         if (isCancelled()) return
-        clashPut("/proxies/proxy", JSONObject().put("name", node).toString())
-        clashDelete("/connections")
+        clashApi.selectProxy("proxy", node)
+        clashApi.closeAllConnections()
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
             .putString(NodeSelection.KEY_LAST_NODE, node)
             .apply()
@@ -1069,10 +1046,7 @@ class TunnelVpnService : VpnService() {
      */
     private fun selectProbeNodeInternal(node: String) {
         if (isCancelled()) return
-        clashPut(
-            "/proxies/${SubscriptionParser.PROBE_OUTBOUND_TAG}",
-            JSONObject().put("name", node).toString()
-        )
+        clashApi.selectProxy(SubscriptionParser.PROBE_OUTBOUND_TAG, node)
         // Небольшая пауза: sing-box должен применить выбор селектора до первого запроса.
         try {
             Thread.sleep(150L)
@@ -1363,7 +1337,7 @@ class TunnelVpnService : VpnService() {
         // Слот afterNodeThread: новая проверка отменяет прежнюю, а stopTunnel()
         // прерывает её совсем — проба не пойдёт в сеть после выключения VPN.
         workers.start(WORKER_AFTER_NODE) {
-            val node = currentSelectedNode() ?: return@start
+            val node = clashApi.currentSelectedNode() ?: return@start
             val deadline = System.currentTimeMillis() + SINGLE_PROBE_BUDGET_MS
             val state = probeNodeState(node, deadline)
             if (isCancelled()) return@start
@@ -1446,7 +1420,7 @@ class TunnelVpnService : VpnService() {
         }
         Thread {
             val requested = nodeName?.takeIf { it.isNotEmpty() }
-            val node = requested ?: currentSelectedNode()
+            val node = requested ?: clashApi.currentSelectedNode()
             if (node == null) {
                 toast("Не удалось определить текущий узел")
                 return@Thread
@@ -1580,7 +1554,7 @@ class TunnelVpnService : VpnService() {
         val startedAt = System.currentTimeMillis()
         val deadlineMs = startedAt +
             (if (sweepAll) GEMINI_SWEEP_BUDGET_MS else GEMINI_SCAN_BUDGET_MS)
-        val proxies = clashProxies() ?: return
+        val proxies = clashApi.fetchProxies() ?: return
         val cache = loadCountryCache()
         val now = System.currentTimeMillis()
         val blacklisted = getBlacklistedNodes()
@@ -1588,7 +1562,7 @@ class TunnelVpnService : VpnService() {
         // Доверенный узел: пользователь уже подтвердил, что Gemini здесь работает.
         // В полном проходе не выходим сразу — надо проверить и остальные серверы.
         // Скрытый узел не считаем «хорошим выбором», даже если он доверенный.
-        val currentNode = currentSelectedNode()
+        val currentNode = clashApi.currentSelectedNode()
         if (!sweepAll && currentNode != null && currentNode !in blacklisted &&
             NodeCountryCache.isTrusted(cache[currentNode], now)
         ) {
@@ -1640,7 +1614,13 @@ class TunnelVpnService : VpnService() {
         )
         // Пинги входят в общий бюджет скана: иначе до 90 секунд уходило только на них.
         val delayBudgetMs = ((deadlineMs - System.currentTimeMillis()) / 2).coerceIn(5_000L, 90_000L)
-        val delays = measureNodeDelays(toScan.take(MAX_DELAY_CHECKS).map { it.name }, delayBudgetMs)
+        val delays = clashApi.measureDelays(
+            toScan.take(MAX_DELAY_CHECKS).map { it.name },
+            timeoutMs = DELAY_TIMEOUT_MS,
+            maxWaitMs = delayBudgetMs,
+            parallelism = DELAY_CHECK_PARALLELISM,
+            isCancelled = ::isCancelled
+        )
         val alive = toScan
             .mapNotNull { candidate ->
                 val measured = delays[candidate.name] ?: -1
@@ -1706,7 +1686,7 @@ class TunnelVpnService : VpnService() {
                     }
                     if (!sweepAll) {
                         // Узел найден — только теперь переключаем рабочий селектор.
-                        if (currentSelectedNode() != candidate.name) {
+                        if (clashApi.currentSelectedNode() != candidate.name) {
                             selectNodeInternal(candidate.name)
                         }
                         finishGeminiPick(candidate.name, state.country, delay, state.pageVerified)
@@ -1729,7 +1709,7 @@ class TunnelVpnService : VpnService() {
         if (isCancelled()) return
         val best = bestOk
         if (best != null) {
-            if (currentSelectedNode() != best.first) selectNodeInternal(best.first)
+            if (clashApi.currentSelectedNode() != best.first) selectNodeInternal(best.first)
             finishGeminiPick(best.first, best.second, best.third, pageVerified = bestOkPageVerified)
             if (sweepAll) {
                 val message = "✅ Gemini работает: $okCount из $checked · 🚫 $blockedCount · ❔ $unknownCount"
@@ -1821,168 +1801,11 @@ class TunnelVpnService : VpnService() {
         refreshPickerIfVisible()
     }
 
-    /**
-     * Пинг узлов через Clash API. Ждём порциями, а не одним `awaitTermination`: остановка VPN
-     * должна прекращать ожидание сразу, а не через MAX_PICKER_PING_WAIT_MS.
-     */
-    private fun measureNodeDelays(nodes: List<String>, maxWaitMs: Long = 90_000L): Map<String, Int> {
-        if (nodes.isEmpty()) return emptyMap()
-        if (isCancelled()) return emptyMap()
-        val result = java.util.concurrent.ConcurrentHashMap<String, Int>()
-        val pool = java.util.concurrent.Executors.newFixedThreadPool(DELAY_CHECK_PARALLELISM)
-        for (node in nodes) {
-            pool.execute {
-                // Скан уже отменён — не начинаем сетевую пробу даже в пуле.
-                if (!isCancelled()) result[node] = clashDelay(node)
-            }
-        }
-        pool.shutdown()
-        val waitUntil = System.currentTimeMillis() + maxWaitMs.coerceAtLeast(1L)
-        try {
-            while (!pool.awaitTermination(250L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-                if (isCancelled() || System.currentTimeMillis() >= waitUntil) {
-                    pool.shutdownNow()
-                    break
-                }
-            }
-        } catch (_: InterruptedException) {
-            pool.shutdownNow()
-            Thread.currentThread().interrupt()
-        }
-        return result
-    }
-
-    /**
-     * Соединение с локальным Clash API (`127.0.0.1:9090`).
-     *
-     * `Proxy.NO_PROXY` обязателен: если в системе задан прокси (или он остался от другого
-     * приложения/профиля), запрос к localhost уходил бы через него и вместо JSON приходила
-     * ошибка прокси — «Clash API недоступен», хотя sing-box работает.
-     */
-    private fun openClashConnection(path: String): HttpURLConnection =
-        URL("$CLASH_API_BASE$path").openConnection(NetProxy.NO_PROXY) as HttpURLConnection
-
-    /** Задержка конкретного узла через Clash API; -1, если узел не ответил. */
-    private fun clashDelay(node: String, timeoutMs: Int = DELAY_TIMEOUT_MS): Int {
-        var conn: HttpURLConnection? = null
-        return try {
-            val encoded = ClashApiPath.encodeSegment(node)
-            val connection = openClashConnection(
-                "/proxies/$encoded/delay?timeout=$timeoutMs" +
-                    "&url=http://www.gstatic.com/generate_204"
-            ).apply {
-                connectTimeout = timeoutMs + 1_000
-                readTimeout = timeoutMs + 1_000
-                requestMethod = "GET"
-                clashAuthorization(this)
-            }
-            conn = connection
-            val code = connection.responseCode
-            val body = if (code in 200..299) {
-                connection.inputStream.bufferedReader().use { it.readText() }
-            } else {
-                // Тело ошибки тоже закрываем, иначе соединение остаётся в пуле.
-                connection.errorStream?.close()
-                null
-            }
-            if (body.isNullOrEmpty()) -1 else JSONObject(body).optInt("delay", -1)
-        } catch (e: Exception) {
-            -1
-        } finally {
-            conn?.disconnect()
-        }
-    }
-
     private fun formatNodeLabel(nodeTag: String, delay: Int): String {
         val code = GeminiRegions.codeOfTag(nodeTag)
         val country = if (code.isEmpty()) "🌍 $nodeTag" else GeminiRegions.label(code)
         val pingStr = if (delay > 0) " (${delay} ms)" else ""
         return "$country$pingStr"
-    }
-
-    private fun getLastDelay(nodeObj: JSONObject?): Int {
-        val history = nodeObj?.optJSONArray("history") ?: return -1
-        if (history.length() == 0) return -1
-        val delay = history.optJSONObject(history.length() - 1)?.optInt("delay", 0) ?: 0
-        // 0 = «измерения ещё не было», а не «узел быстрый»: в сортировке это -1.
-        return if (delay > 0) delay else -1
-    }
-
-    private fun clashAuthorization(conn: HttpURLConnection) {
-        conn.setRequestProperty("Authorization", "Bearer ${Prefs.getClashSecret(this)}")
-    }
-
-    private fun clashGet(path: String): String? {
-        var conn: HttpURLConnection? = null
-        return try {
-            val connection = openClashConnection(path).apply {
-                connectTimeout = 2000
-                readTimeout = 2000
-                requestMethod = "GET"
-                clashAuthorization(this)
-            }
-            conn = connection
-            if (connection.responseCode in 200..299) {
-                connection.inputStream.bufferedReader().use { it.readText() }
-            } else {
-                // Тело ошибки тоже нужно закрыть, иначе соединение остаётся в пуле.
-                connection.errorStream?.close()
-                null
-            }
-        } catch (e: Exception) {
-            null
-        } finally {
-            conn?.disconnect()
-        }
-    }
-
-    private fun clashPut(path: String, body: String) {
-        var conn: HttpURLConnection? = null
-        try {
-            val connection = openClashConnection(path).apply {
-                connectTimeout = 2000
-                readTimeout = 2000
-                requestMethod = "PUT"
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-                clashAuthorization(this)
-            }
-            conn = connection
-            connection.outputStream.use { it.write(body.toByteArray()) }
-            val stream = if (connection.responseCode in 200..299) {
-                connection.inputStream
-            } else {
-                connection.errorStream
-            }
-            stream?.close()
-        } catch (e: Exception) {
-            AppLog.w(TAG, "Ошибка Clash API PUT", e)
-        } finally {
-            conn?.disconnect()
-        }
-    }
-
-    private fun clashDelete(path: String) {
-        var conn: HttpURLConnection? = null
-        try {
-            val connection = openClashConnection(path).apply {
-                connectTimeout = 2000
-                readTimeout = 2000
-                requestMethod = "DELETE"
-                clashAuthorization(this)
-            }
-            conn = connection
-            val stream = if (connection.responseCode in 200..299) {
-                connection.inputStream
-            } else {
-                connection.errorStream
-            }
-            stream?.close()
-        } catch (e: Exception) {
-            AppLog.w(TAG, "Ошибка Clash API DELETE", e)
-        } finally {
-            conn?.disconnect()
-        }
     }
 
     /** Пишет кэш конфига под замком: иначе фоновая докачка и старт бьют один файл. */
@@ -2243,7 +2066,7 @@ class TunnelVpnService : VpnService() {
         Thread {
             try {
                 val node = nodeName?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: currentSelectedNode()
+                    ?: clashApi.currentSelectedNode()
                 if (node == null || node.isEmpty()) {
                     toast("Не удалось определить узел для чёрного списка")
                     return@Thread
@@ -2272,7 +2095,7 @@ class TunnelVpnService : VpnService() {
                 )
                 toast(if (hidden) "🙈 Скрыт: $node" else "Узел снова доступен: $node")
                 refreshPickerIfVisible()
-                if (hidden && isRunning && currentSelectedNode() == node) {
+                if (hidden && isRunning && clashApi.currentSelectedNode() == node) {
                     // Ручное действие пользователя — переключаемся даже в режиме закрепления.
                     switchToNextServer(manual = true)
                 }
@@ -2668,20 +2491,16 @@ class TunnelVpnService : VpnService() {
         // Слот pickerNotifThread: stopTunnel() прерывает сборку списка, а повторное
         // открытие шторки отменяет предыдущую, чтобы не рисовать устаревшие строки.
         workers.start(WORKER_PICKER) {
-            var current = ""
             var entries = emptyList<PickerEntry>()
             var okCount = 0
             var blockedCount = 0
             var unknownCount = 0
             try {
-                val proxies = clashProxies()
+                val proxies = clashApi.fetchProxies()
                 val group = proxies?.optJSONObject("proxy")
                 val all = group?.optJSONArray("all")
                 if (proxies != null && group != null && all != null) {
-                    current = group.optString("now", "")
-                    if (current == "auto") {
-                        current = proxies.optJSONObject("auto")?.optString("now", "") ?: ""
-                    }
+                    val current = ClashApiClient.currentProxyNode(proxies)
                     val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                     val favorites = favoriteNodes(prefs)
                     val blacklisted = NodeSelection.parseSet(
@@ -2704,7 +2523,7 @@ class TunnelVpnService : VpnService() {
                                 name = name,
                                 label = formatNodeLabel(name, 0),
                                 badge = NodeStatusView.badge(state),
-                                delay = getLastDelay(proxies.optJSONObject(name)),
+                                delay = ClashApiClient.lastDelay(proxies.optJSONObject(name)),
                                 current = name == current,
                                 favorite = name in favorites,
                                 blacklisted = name in blacklisted,
@@ -2744,7 +2563,13 @@ class TunnelVpnService : VpnService() {
             // 2. Уточняем пинги видимых строк: пять запросов — быстро, зато рядом
             //    с сервером видно задержку, а мёртвый узел получает метку ⛔.
             val pageNames = entries.drop(page * pageSize).take(pageSize).map { it.name }
-            val measured = measureNodeDelays(pageNames, MAX_PICKER_PING_WAIT_MS)
+            val measured = clashApi.measureDelays(
+                pageNames,
+                timeoutMs = DELAY_TIMEOUT_MS,
+                maxWaitMs = MAX_PICKER_PING_WAIT_MS,
+                parallelism = DELAY_CHECK_PARALLELISM,
+                isCancelled = ::isCancelled
+            )
             if (isCancelled()) return@start
             entries = entries.map { entry ->
                 val ping = measured[entry.name]
@@ -2962,11 +2787,11 @@ class TunnelVpnService : VpnService() {
         }
         Thread {
             try {
-                val proxies = clashProxies() ?: run {
+                val proxies = clashApi.fetchProxies() ?: run {
                     AppLog.w(TAG, "Избранное: Clash API недоступен")
                     return@Thread
                 }
-                val current = currentProxyNode(proxies)
+                val current = ClashApiClient.currentProxyNode(proxies)
                 if (current.isEmpty()) {
                     AppLog.w(TAG, "Избранное: текущий узел не определён")
                     return@Thread
@@ -3032,17 +2857,6 @@ class TunnelVpnService : VpnService() {
             adBlock = isAdBlockDnsEnabled()
         )
 
-    /** Суммарный трафик туннеля из Clash API: upload и download в байтах. */
-    private fun clashTrafficTotals(): Pair<Long, Long>? {
-        val json = clashGet("/connections") ?: return null
-        return try {
-            val obj = JSONObject(json)
-            obj.optLong("uploadTotal", 0L) to obj.optLong("downloadTotal", 0L)
-        } catch (e: Exception) {
-            null
-        }
-    }
-
     @Volatile
     private var geminiHealthActive = false
     private var geminiHealthThread: Thread? = null
@@ -3071,7 +2885,7 @@ class TunnelVpnService : VpnService() {
                 // Полный проход и так проверяет всё — не мешаем ему.
                 // Закреплённый узел тоже не трогаем: его выбрал пользователь.
                 if (geminiScanActive || isPinMode()) continue
-                val node = currentSelectedNode() ?: continue
+                val node = clashApi.currentSelectedNode() ?: continue
                 if (NodeCountryCache.isTrusted(loadCountryCache()[node], System.currentTimeMillis())) continue
                 // Health-watch спрашивает страницу через probe-селектор: рабочий узел не трогаем.
                 selectProbeNodeInternal(node)
@@ -3123,7 +2937,7 @@ class TunnelVpnService : VpnService() {
 
                 // Скорость считаем по счётчикам Clash API: там только трафик туннеля,
                 // а TrafficStats.getTotalRxBytes() показывает весь телефон.
-                val totals = clashTrafficTotals()
+                val totals = clashApi.trafficTotals()
                 if (totals != null) {
                     val (up, down) = totals
                     // После смены сервера /connections очищается: дельта отрицательная,
@@ -3174,7 +2988,7 @@ class TunnelVpnService : VpnService() {
                 if (geminiScanActive) {
                     failCount = 0
                 } else if (tick % pingEveryTicks == 0 && screenOn) {
-                    val delay = clashDelay("proxy", timeoutMs = 3_000)
+                    val delay = clashApi.measureDelay("proxy", timeoutMs = 3_000)
                     if (delay > 0) {
                         lastPingMs = delay
                         failCount = 0

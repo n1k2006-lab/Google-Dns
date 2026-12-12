@@ -481,7 +481,7 @@ assert "triggerAutoPing" in servers_code, "Пинг должен считать�
 assert "NodeStatusView.badge(" in helper_code, "Нет меток статуса ✅/🚫/❔"
 assert "private fun verifyGeminiAsync(" in service, "Нет автоподбора Gemini-совместимого узла"
 assert "private fun probeExitCountry(" in service, "Нет проверки реальной страны выхода"
-assert "private fun measureNodeDelays(" in service, "Нет предварительного отсева мёртвых узлов"
+assert "clashApi.measureDelays(" in service, "Нет предварительного отсева мёртвых узлов"
 assert "GEMINI_SCAN_BUDGET_MS" in service, "Нет лимита времени на скан регионов"
 assert "reportGeminiFailure" in service, "Нет понятного отчёта, почему регион не найден"
 for path in (
@@ -493,6 +493,7 @@ for path in (
     "GeminiRegionPicker.kt",
     "AppLog.kt",
     "ClashApiPath.kt",
+    "ClashApiClient.kt",
     "ProbeBudget.kt",
     "NodeId.kt",
     "NodeSelection.kt",
@@ -504,6 +505,7 @@ for path in (
     "LogSharingTest.kt",
     "GeminiRegionsTest.kt",
     "ClashApiPathTest.kt",
+    "ClashApiClientTest.kt",
     "ProbeBudgetTest.kt",
     "NodeIdTest.kt",
     "NodeSelectionTest.kt",
@@ -552,8 +554,8 @@ for path in (main_path, service_path, home_path, servers_path, settings_path,
              adapter_path, helper_path):
     assert "URLEncoder.encode(" not in read_text(path), \
         f"{path}: используйте ClashApiPath.encodeSegment вместо URLEncoder.encode"
-assert "ClashApiPath.encodeSegment" in helper_code, "Пинги узлов без кодирования пути"
-assert "ClashApiPath.encodeSegment" in service, "Сервис: задержки узлов без кодирования пути"
+client_code = read_text(f"{BASE}/ClashApiClient.kt")
+assert "ClashApiPath.encodeSegment" in client_code, "Пинги узлов без кодирования пути"
 
 # --- Дедлайн скана доходит до сетевых проб ---
 assert "ProbeBudget.canProbe" in service, "Сетевые пробы должны учитывать дедлайн скана"
