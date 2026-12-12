@@ -33,6 +33,8 @@ class GeminiScanner(
     private val clearIgnoredNodes: () -> Unit,
     private val saveLastNode: (String) -> Unit,
     private val updateNotification: (String) -> Unit,
+    /** Установившийся статус узла: без пинга и без служебного префикса (см. showNodeStatus). */
+    private val onNodeStatusUpdated: (String) -> Unit,
     private val refreshPickerIfVisible: () -> Unit,
     private val requestTileAndWidget: () -> Unit,
     private val toast: (String) -> Unit,
@@ -606,6 +608,8 @@ class GeminiScanner(
         pageVerified: Boolean = false
     ) {
         if (!isRunning()) return
+        // Пинг уходит в TunnelState.nodeChanged и печатается ровно один раз —
+        // в строке уведомления его больше не дублируем (раньше было «(64 мс)» и «64 мс»).
         TunnelState.nodeChanged(
             node = node,
             country = country,
@@ -614,19 +618,15 @@ class GeminiScanner(
             delayMs = delay
         )
         requestTileAndWidget()
-        val label = if (country != null) GeminiRegions.label(country) else formatNodeLabel(node, delay)
-        val pingStr = if (delay > 0) " (${delay} мс)" else ""
+        val label = if (country != null) GeminiRegions.label(country) else formatNodeLabel(node, 0)
         val summary = formatVerificationSummary(loadCountryCache(), System.currentTimeMillis())
         val suffix = if (summary.isEmpty()) "" else " · $summary"
-        val text = when {
-            status == GeminiRegions.Status.OK && pageVerified ->
-                "✅ Gemini (проверено страницей) · $label$pingStr$suffix"
-            status == GeminiRegions.Status.OK -> "✅ Gemini · $label$pingStr$suffix"
-            status == GeminiRegions.Status.UNSUPPORTED ->
-                "🚫 Регион не поддерживает Gemini: $label$pingStr$suffix"
-            else -> "❔ Регион не проверен · $label$pingStr$suffix"
+        val text = when (status) {
+            GeminiRegions.Status.OK -> "✅ Gemini · $label$suffix"
+            GeminiRegions.Status.UNSUPPORTED -> "🚫 Gemini недоступен · $label$suffix"
+            GeminiRegions.Status.UNKNOWN -> "❔ Регион не проверен · $label$suffix"
         }
-        updateNotification(nodeStatusText(text))
+        onNodeStatusUpdated(nodeStatusText(text))
     }
 
     private fun runGeminiScan(sweepAll: Boolean) {

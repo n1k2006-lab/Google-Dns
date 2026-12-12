@@ -14,13 +14,18 @@ import android.widget.RemoteViews
 /**
  * Уведомления VPN-сервиса: постоянная шторка со статусом/скоростью и список серверов.
  *
+ * Содержимое шторки собирает чистая функция [renderNotification] по стилю из настроек
+ * ([NotificationStyle]): «Невидимое» и «Минимализм» идут в канал `IMPORTANCE_MIN`
+ * (без второй иконки в статус-баре), «Подробное» — в `IMPORTANCE_LOW`. Одинаковое
+ * содержимое повторно не публикуется, поэтому в простое шторка не дёргается.
+ *
  * Все обновления основного уведомления после первичного [startForeground] идут через
  * `NotificationManager.notify()` на главном потоке с проверкой [isRunning], поэтому
  * выключенный VPN не получает «зомби»-уведомление от запоздавшего фонового потока.
  *
  * Логика вынесена из `TunnelVpnService`, потому что сам сервис на JVM не протестируешь
- * (Android API + libbox): чистая сборка строк статуса и строк списка серверов покрыта
- * unit-тестами ([TunnelNotificationControllerTest]).
+ * (Android API + libbox): чистая сборка содержимого уведомления и строк списка серверов
+ * покрыта unit-тестами ([TunnelNotificationControllerTest]).
  */
 class TunnelNotificationController(
     private val context: Context,
@@ -35,11 +40,38 @@ class TunnelNotificationController(
     private val loadCountryCache: () -> Map<String, NodeCountryCache.Entry>,
     private val formatNodeLabel: (nodeTag: String, delay: Int) -> String,
     private val delayTimeoutMs: Int,
-    private val delayParallelism: Int
+    private val delayParallelism: Int,
+    /** Стиль шторки из настроек (`minimal` / `compact` / `detailed`, см. [NotificationStyle]). */
+    private val styleProvider: () -> String,
+    /** Закреплён ли сервер: в заголовке появляется 🔒. */
+    private val isPinMode: () -> Boolean,
+    /** Живой снимок [TunnelState]: страна, вердикт Gemini, пинг и скорости. */
+    private val snapshotProvider: () -> TunnelState.Snapshot = { TunnelState.snapshot() }
 ) {
 
+    /** Кнопка шторки: набор зависит от стиля уведомления. */
+    enum class ActionKind { PICK_SERVER, SWITCH_SERVER, STOP }
+
+    /** Готовое содержимое уведомления под выбранный стиль. */
+    data class RenderedNotification(
+        val channelId: String,
+        val title: String,
+        val text: String,
+        val bigText: String?,
+        val actions: List<ActionKind>
+    )
+
     companion object {
-        const val CHANNEL_ID = "tunnel_channel"
+        /**
+         * Канал для компактных стилей: `IMPORTANCE_MIN` не рисует вторую иконку сервиса
+         * в верхней полоске статус-бара. Android кэширует importance по ID канала,
+         * поэтому старый `tunnel_channel` больше не используется и удаляется.
+         */
+        const val CHANNEL_ID_MIN = "tunnel_channel_min"
+
+        /** Канал «Подробного» стиля: `IMPORTANCE_LOW` (иконка в статус-баре остаётся). */
+        const val CHANNEL_ID_LOW = "tunnel_channel_low"
+
         const val CHANNEL_ID_SERVERS = "tunnel_servers"
         const val NOTIFICATION_ID = 1001
         const val SERVERS_NOTIFICATION_ID = 1002
@@ -62,28 +94,134 @@ class TunnelNotificationController(
         )
 
         /**
-         * Собирает двухстрочный текст уведомления «базовый статус + скорость/пинг».
-         * Возвращает пару `(новая базовая строка, итоговый текст)`.
-         * Чистая функция — покрыта JVM-тестами.
+         * Собирает готовое содержимое уведомления под выбранный стиль без дублей.
+         *
+         * Пинг печатается ровно один раз (он уже пришёл в `TunnelState.nodeChanged`),
+         * «Google Auto-Tunnel» в заголовке остаётся только у «Подробного» стиля, а
+         * скорость в компактных стилях показывается лишь при реальном трафике.
+         * Чистая функция без Android API — покрыта JVM-тестами.
          */
-        fun composeStatsNotification(
-            previousBaseLine: String,
-            currentNotifText: String,
+        fun renderNotification(
+            style: String,
+            snapshot: TunnelState.Snapshot,
+            isPinMode: Boolean,
+            isStarred: Boolean,
+            transientText: String?,
+            detailedBaseLine: String,
             rxBytesPerSec: Long,
             txBytesPerSec: Long,
             pingMs: Int
-        ): Pair<String, String> {
-            val pingStr = if (pingMs > 0) " | $pingMs мс" else ""
-            val rxStr = TunnelState.formatSpeed(rxBytesPerSec)
-            val txStr = TunnelState.formatSpeed(txBytesPerSec)
-            val statsLine = "↓ $rxStr ↑ $txStr$pingStr"
-            val firstLine = currentNotifText.substringBefore('\n')
-            val baseLine = if (firstLine.isNotEmpty() && !firstLine.startsWith("↓ ")) {
-                firstLine
+        ): RenderedNotification {
+            val normalizedStyle = NotificationStyle.normalize(style)
+            val channelId = if (normalizedStyle == NotificationStyle.DETAILED) {
+                CHANNEL_ID_LOW
             } else {
-                previousBaseLine
+                CHANNEL_ID_MIN
             }
-            return baseLine to "$baseLine\n$statsLine"
+            val actions = when (normalizedStyle) {
+                NotificationStyle.MINIMAL -> listOf(ActionKind.STOP)
+                NotificationStyle.COMPACT -> listOf(ActionKind.SWITCH_SERVER, ActionKind.STOP)
+                else -> listOf(ActionKind.PICK_SERVER, ActionKind.SWITCH_SERVER, ActionKind.STOP)
+            }
+
+            val effectivePing = if (pingMs > 0) pingMs else snapshot.pingMs
+            val starPrefix = if (isStarred) "★ " else ""
+            val pinSuffix = if (isPinMode) " 🔒" else ""
+
+            if (normalizedStyle == NotificationStyle.DETAILED) {
+                if (!transientText.isNullOrBlank()) {
+                    return RenderedNotification(
+                        channelId = channelId,
+                        title = "Google Auto-Tunnel",
+                        text = transientText,
+                        bigText = transientText,
+                        actions = actions
+                    )
+                }
+                val cleanBase = detailedBaseLine.removePrefix("★ ")
+                val baseWithMarks = buildString {
+                    append(starPrefix)
+                    append(cleanBase.ifEmpty { "Туннель активен" })
+                    if (isPinMode && !cleanBase.endsWith("🔒")) append(" 🔒")
+                }
+                val hasStats = rxBytesPerSec >= 0L || txBytesPerSec >= 0L || effectivePing > 0
+                val fullText = if (hasStats) {
+                    val pingPart = if (effectivePing > 0) " · $effectivePing мс" else ""
+                    val rxStr = TunnelState.formatSpeed(rxBytesPerSec)
+                    val txStr = TunnelState.formatSpeed(txBytesPerSec)
+                    "$baseWithMarks\n↓ $rxStr · ↑ $txStr$pingPart"
+                } else {
+                    baseWithMarks
+                }
+                return RenderedNotification(
+                    channelId = channelId,
+                    title = "Google Auto-Tunnel",
+                    text = fullText,
+                    bigText = fullText,
+                    actions = actions
+                )
+            }
+
+            // MINIMAL и COMPACT: при активном переключении/скане/ошибке показываем статус,
+            // а в обычном режиме — только полезные данные без «Google Auto-Tunnel» и дублей.
+            if (!transientText.isNullOrBlank()) {
+                return RenderedNotification(
+                    channelId = channelId,
+                    title = transientText,
+                    text = "",
+                    bigText = null,
+                    actions = actions
+                )
+            }
+
+            val location = when {
+                snapshot.countryLabel.isNotEmpty() -> snapshot.countryLabel
+                snapshot.currentNode.isNotEmpty() -> {
+                    val code = GeminiRegions.codeOfTag(snapshot.currentNode)
+                    if (code.isNotEmpty() && code != "EU") GeminiRegions.label(code)
+                    else "🌍 ${snapshot.currentNode}"
+                }
+                else -> "Туннель активен"
+            }
+            val pingPart = if (effectivePing > 0) " · $effectivePing мс" else ""
+
+            if (normalizedStyle == NotificationStyle.MINIMAL) {
+                val geminiPart = when (snapshot.geminiStatus) {
+                    GeminiRegions.Status.OK -> "Gemini ✅"
+                    GeminiRegions.Status.UNSUPPORTED -> "Gemini 🚫"
+                    GeminiRegions.Status.UNKNOWN -> ""
+                }
+                val body = listOf(geminiPart, snapshot.currentNode)
+                    .filter { it.isNotEmpty() }
+                    .joinToString(" · ")
+                return RenderedNotification(
+                    channelId = channelId,
+                    title = "$starPrefix$location$pingPart$pinSuffix",
+                    text = body,
+                    bigText = null,
+                    actions = actions
+                )
+            }
+
+            // COMPACT («Минимализм» — по умолчанию)
+            val geminiPart = if (snapshot.geminiStatus == GeminiRegions.Status.UNKNOWN) {
+                ""
+            } else {
+                " · ${TunnelState.geminiMark(snapshot.geminiStatus)}"
+            }
+            val hasTraffic = rxBytesPerSec > 0L || txBytesPerSec > 0L
+            val speedLine = if (hasTraffic) {
+                "↓ ${TunnelState.formatSpeed(rxBytesPerSec)} · ↑ ${TunnelState.formatSpeed(txBytesPerSec)}"
+            } else {
+                ""
+            }
+            return RenderedNotification(
+                channelId = channelId,
+                title = "$starPrefix$location$pingPart$geminiPart$pinSuffix",
+                text = speedLine,
+                bigText = null,
+                actions = actions
+            )
         }
 
         /** Форматирует строку сервера для RemoteViews шторки. */
@@ -127,21 +265,67 @@ class TunnelNotificationController(
     @Volatile
     private var pickerPage: Int = 0
 
-    /** Последняя строка уведомления: пишут поток монитора и рабочие потоки. */
+    /**
+     * Временная строка («Переключение сервера...», «⚠️ ...»): показывается вместо
+     * обычного заголовка, пока узел не установился. `null` — обычный вид.
+     */
     @Volatile
-    private var lastNotifText: String = "Подключение..."
+    private var transientText: String? = null
 
-    /** Строка статуса без скорости: пишет поток монитора, читают рабочие потоки. */
+    /** Установившийся статус после старта/смены узла/проверки — база «Подробного» стиля. */
     @Volatile
-    private var baseNotifLine: String = "Туннель активен"
+    private var detailedBaseLine: String = "Туннель активен"
 
-    /** Создаёт оба канала уведомлений один раз в `Service.onCreate()`. */
+    /** Текущий узел в избранном: в заголовке появляется «★ ». */
+    @Volatile
+    private var isStarred: Boolean = false
+
+    /** Последняя измеренная скорость приёма, байт/с; -1 — измерения ещё не было. */
+    @Volatile
+    private var lastRxRate: Long = -1L
+
+    /** Последняя измеренная скорость отдачи, байт/с; -1 — измерения ещё не было. */
+    @Volatile
+    private var lastTxRate: Long = -1L
+
+    /** Последний измеренный пинг, мс; -1 — не измерен. */
+    @Volatile
+    private var lastPingMs: Int = -1
+
+    /** Что реально нарисовано в шторке: одинаковое содержимое не публикуем повторно. */
+    @Volatile
+    private var lastRendered: RenderedNotification? = null
+
+    /**
+     * Каналы создаются один раз в `Service.onCreate()`.
+     *
+     * Компактные стили идут в `IMPORTANCE_MIN` — Android не рисует вторую иконку
+     * сервиса в верхней полоске статус-бара. Старый общий `tunnel_channel` удаляем:
+     * его importance уже закэширован системой, поэтому понизить его на месте нельзя.
+     */
     fun ensureChannels() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
-        manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "Google Auto-Tunnel", NotificationManager.IMPORTANCE_LOW)
+        val minimal = NotificationChannel(
+            CHANNEL_ID_MIN,
+            "Google Auto-Tunnel (незаметно)",
+            NotificationManager.IMPORTANCE_MIN
         )
+        minimal.setSound(null, null)
+        minimal.enableVibration(false)
+        minimal.setShowBadge(false)
+        manager.createNotificationChannel(minimal)
+
+        val detailed = NotificationChannel(
+            CHANNEL_ID_LOW,
+            "Google Auto-Tunnel",
+            NotificationManager.IMPORTANCE_LOW
+        )
+        detailed.setSound(null, null)
+        detailed.enableVibration(false)
+        detailed.setShowBadge(false)
+        manager.createNotificationChannel(detailed)
+
         manager.createNotificationChannel(
             NotificationChannel(
                 CHANNEL_ID_SERVERS,
@@ -149,55 +333,71 @@ class TunnelNotificationController(
                 NotificationManager.IMPORTANCE_LOW
             )
         )
+        manager.deleteNotificationChannel("tunnel_channel")
     }
 
     /** Первичный запуск foreground-уведомления (вызывать только на Main Thread при старте). */
     fun startForeground(text: String) {
-        lastNotifText = text
-        val firstLine = text.substringBefore('\n')
-        if (firstLine.isNotEmpty() && !firstLine.startsWith("↓ ")) {
-            baseNotifLine = firstLine
-        }
-        startForegroundFn(NOTIFICATION_ID, buildMainNotification(text))
+        // Новый запуск: прежние скорость/пинг/звезда относятся к прошлому туннелю.
+        lastRxRate = -1L
+        lastTxRate = -1L
+        lastPingMs = -1
+        isStarred = false
+        transientText = text
+        detailedBaseLine = text
+        val rendered = currentRendered()
+        lastRendered = rendered
+        startForegroundFn(NOTIFICATION_ID, buildMainNotification(rendered))
     }
 
     /**
-     * Обновление статуса: `notify()` всегда на Main Thread, иначе после остановки VPN
-     * в шторке оставалось «зомби»-уведомление уже выключенного туннеля.
+     * Временный шаг («Переключение сервера...», «Проверяю Gemini...», «⚠️ ...»).
+     * `notify()` всегда на Main Thread, иначе после остановки VPN в шторке оставалось
+     * «зомби»-уведомление уже выключенного туннеля.
      */
     fun update(text: String) {
+        transientText = text
+        publishIfChanged(force = false)
+    }
+
+    /** Установившийся статус узла: временный шаг убираем, базу «Подробного» обновляем. */
+    fun onNodeStatusUpdated(detailedLine: String) {
+        transientText = null
+        detailedBaseLine = detailedLine
+        publishIfChanged(force = false)
+    }
+
+    /**
+     * Скорость и пинг из тика монитора. В «Невидимом» и в простое «Минимализма»
+     * содержимое не меняется, поэтому `notify()` вообще не вызывается.
+     */
+    fun updateStats(rxBytesPerSec: Long, txBytesPerSec: Long, pingMs: Int) {
+        lastRxRate = rxBytesPerSec
+        lastTxRate = txBytesPerSec
+        lastPingMs = pingMs
+        publishIfChanged(force = false)
+    }
+
+    /** Добавляет или убирает пометку избранного `★ ` в заголовке. */
+    fun setStarredPrefix(starred: Boolean) {
+        isStarred = starred
+        publishIfChanged(force = false)
+    }
+
+    /**
+     * Стиль уведомления или закрепление сервера изменились в настройках.
+     *
+     * Перерисовка идёт через `startForeground`: только так Android переключает канал
+     * `IMPORTANCE_MIN` ↔ `IMPORTANCE_LOW` и убирает/показывает иконку в статус-баре
+     * без перезапуска VPN.
+     */
+    fun onStyleChanged() {
         mainHandler.post {
             if (!isRunning()) return@post
-            lastNotifText = text
-            context.getSystemService(NotificationManager::class.java)
-                ?.notify(NOTIFICATION_ID, buildMainNotification(text))
+            val rendered = currentRendered()
+            lastRendered = rendered
+            startForegroundFn(NOTIFICATION_ID, buildMainNotification(rendered))
         }
-    }
-
-    /** Обновляет вторую строку (скорость + пинг), если текст реально изменился. */
-    fun updateStats(rxBytesPerSec: Long, txBytesPerSec: Long, pingMs: Int) {
-        val (newBase, newText) = composeStatsNotification(
-            previousBaseLine = baseNotifLine,
-            currentNotifText = lastNotifText,
-            rxBytesPerSec = rxBytesPerSec,
-            txBytesPerSec = txBytesPerSec,
-            pingMs = pingMs
-        )
-        baseNotifLine = newBase
-        if (newText != lastNotifText) {
-            update(newText)
-        }
-    }
-
-    /** Добавляет или убирает пометку избранного `★ ` у текущей строки статуса. */
-    fun setStarredPrefix(starred: Boolean) {
-        val current = lastNotifText
-        val updated = if (starred) {
-            if (current.startsWith("★ ")) current else "★ $current"
-        } else {
-            current.removePrefix("★ ")
-        }
-        update(updated)
     }
 
     /** Список в шторке больше не нужен: сервер выбран. */
@@ -435,68 +635,110 @@ class TunnelNotificationController(
         manager.notify(SERVERS_NOTIFICATION_ID, builder.build())
     }
 
-    /**
-     * Сборка основного уведомления. Канал уже создан в [ensureChannels]: здесь только
-     * действия и текст, поэтому обновление статуса не создаёт NotificationChannel.
-     */
-    private fun buildMainNotification(text: String): Notification {
-        val stopPendingIntent = PendingIntent.getService(
-            context,
-            0,
-            Intent(context, TunnelVpnService::class.java).apply {
-                action = TunnelVpnService.ACTION_STOP
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val switchPendingIntent = PendingIntent.getService(
-            context,
-            1,
-            Intent(context, TunnelVpnService::class.java).apply {
-                action = TunnelVpnService.ACTION_SWITCH_SERVER
-                // Ручное переключение из шторки работает и при закреплённом сервере.
-                putExtra(TunnelVpnService.EXTRA_MANUAL, true)
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val pickPendingIntent = PendingIntent.getService(
-            context,
-            4,
-            Intent(context, TunnelVpnService::class.java).apply {
-                action = TunnelVpnService.ACTION_PICK_SERVER
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+    /** Текущее содержимое уведомления под выбранный стиль (без публикации). */
+    private fun currentRendered(): RenderedNotification = renderNotification(
+        style = styleProvider(),
+        snapshot = snapshotProvider(),
+        isPinMode = isPinMode(),
+        isStarred = isStarred,
+        transientText = transientText,
+        detailedBaseLine = detailedBaseLine,
+        rxBytesPerSec = lastRxRate,
+        txBytesPerSec = lastTxRate,
+        pingMs = lastPingMs
+    )
 
-        // В шторке оставляем ровно три кнопки: Android показывает столько actions, сколько
-        // помещается в одну строку, и при пяти кнопках часть из них просто не отображалась.
-        // Проверка Gemini переехала в список серверов ([showServerPicker]),
-        // а избранное теперь переключается звёздочкой в списке серверов приложения.
+    /**
+     * Публикация «только при изменении»: в «Невидимом» стиле и в простое «Минимализма»
+     * одинаковый [RenderedNotification] не перерисовывает шторку вообще.
+     */
+    private fun publishIfChanged(force: Boolean) {
+        mainHandler.post {
+            if (!isRunning()) return@post
+            val rendered = currentRendered()
+            if (!force && rendered == lastRendered) return@post
+            lastRendered = rendered
+            context.getSystemService(NotificationManager::class.java)
+                ?.notify(NOTIFICATION_ID, buildMainNotification(rendered))
+        }
+    }
+
+    /**
+     * Сборка основного уведомления из готового [RenderedNotification].
+     * Каналы уже созданы в [ensureChannels]: здесь только текст и кнопки, поэтому
+     * обновление статуса не создаёт NotificationChannel и не дублирует строки.
+     */
+    private fun buildMainNotification(rendered: RenderedNotification): Notification {
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(context, CHANNEL_ID)
+            Notification.Builder(context, rendered.channelId)
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(context)
         }
 
-        return builder
-            .setContentTitle("Google Auto-Tunnel")
-            .setContentText(text)
+        builder
+            .setContentTitle(rendered.title)
             .setSmallIcon(R.drawable.ic_tunnel)
             .setOngoing(true)
+            // Анти-шум: постоянное уведомление службы не должно «звенеть» при каждом
+            // обновлении скорости и не показывает отметку времени.
+            .setShowWhen(false)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setOnlyAlertOnce(true)
             .setContentIntent(openAppPendingIntent())
-            .addAction(
-                Notification.Action.Builder(null, "Выбрать сервер", pickPendingIntent).build()
+
+        if (rendered.text.isNotEmpty()) builder.setContentText(rendered.text)
+        // Android 12+ на некоторых прошивках (MagicOS/HarmonyOS) рисует уведомление
+        // одной строкой: BigTextStyle показывает заголовок и данные целиком.
+        if (!rendered.bigText.isNullOrEmpty()) {
+            builder.setStyle(Notification.BigTextStyle().bigText(rendered.bigText))
+        }
+
+        // Кнопок ровно столько, сколько помещается в одну строку шторки: набор зависит
+        // от стиля (одна «Остановить» / «Сменить» + «Стоп» / три полных действия).
+        for (action in rendered.actions) {
+            builder.addAction(
+                Notification.Action.Builder(
+                    null,
+                    actionLabel(action, rendered),
+                    actionIntent(action)
+                ).build()
             )
-            .addAction(
-                Notification.Action.Builder(null, "Сменить сервер", switchPendingIntent).build()
-            )
-            .addAction(
-                Notification.Action.Builder(null, "Остановить", stopPendingIntent).build()
-            )
-            // Android 12+ на некоторых прошивках (MagicOS/HarmonyOS) рисует
-            // уведомление одной строкой: BigTextStyle показывает страну и пинг целиком.
-            .setStyle(Notification.BigTextStyle().bigText(text))
-            .build()
+        }
+        return builder.build()
+    }
+
+    /** Подпись кнопки шторки под текущий стиль. */
+    private fun actionLabel(action: ActionKind, rendered: RenderedNotification): String =
+        when (action) {
+            ActionKind.PICK_SERVER -> "Выбрать сервер"
+            // «Подробное» — единственный стиль с кнопкой выбора сервера в шторке.
+            ActionKind.SWITCH_SERVER ->
+                if (ActionKind.PICK_SERVER in rendered.actions) "Сменить сервер" else "Сменить"
+            ActionKind.STOP -> if (rendered.actions.size == 2) "Стоп" else "Остановить"
+        }
+
+    /** PendingIntent действия уведомления. */
+    private fun actionIntent(action: ActionKind): PendingIntent {
+        val (requestCode, intent) = when (action) {
+            ActionKind.STOP -> 0 to Intent(context, TunnelVpnService::class.java).apply {
+                this.action = TunnelVpnService.ACTION_STOP
+            }
+            ActionKind.SWITCH_SERVER -> 1 to Intent(context, TunnelVpnService::class.java).apply {
+                this.action = TunnelVpnService.ACTION_SWITCH_SERVER
+                // Ручное переключение из шторки работает и при закреплённом сервере.
+                putExtra(TunnelVpnService.EXTRA_MANUAL, true)
+            }
+            ActionKind.PICK_SERVER -> 4 to Intent(context, TunnelVpnService::class.java).apply {
+                this.action = TunnelVpnService.ACTION_PICK_SERVER
+            }
+        }
+        return PendingIntent.getService(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
     }
 
     /** «Проверить Gemini» из шторки: полный проход по серверам, как кнопкой в приложении. */

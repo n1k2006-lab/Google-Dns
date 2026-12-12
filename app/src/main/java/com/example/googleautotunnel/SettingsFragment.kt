@@ -106,6 +106,7 @@ class SettingsFragment : Fragment() {
         setupSplitModeSelector()
         setupStopModeSelector()
         setupMonitorDelaySelector()
+        setupNotificationStyleSelector()
         setupListeners()
 
         updateAppsSummary()
@@ -266,6 +267,53 @@ class SettingsFragment : Fragment() {
         binding.monitorDelayGroup.check(chip)
     }
 
+    /**
+     * Стиль уведомления: «Невидимое» / «Минимализм» (по умолчанию) / «Подробное».
+     * Сохраняется сразу; работающему туннелю отправляется просьба перерисовать шторку,
+     * чтобы канал `IMPORTANCE_MIN` ↔ `IMPORTANCE_LOW` переключился без перезапуска VPN.
+     */
+    private fun setupNotificationStyleSelector() {
+        syncNotificationStyleChips()
+        binding.notificationStyleGroup.setOnCheckedStateChangeListener { _, checkedIds ->
+            if (suppressListeners) return@setOnCheckedStateChangeListener
+            val style = when (checkedIds.firstOrNull()) {
+                R.id.chipNotifMinimal -> NotificationStyle.MINIMAL
+                R.id.chipNotifDetailed -> NotificationStyle.DETAILED
+                else -> NotificationStyle.COMPACT
+            }
+            Prefs.setNotificationStyle(requireContext(), style)
+            updateNotificationStyleHint(style)
+            if (TunnelVpnService.isRunning) {
+                TunnelUi.sendServiceAction(
+                    requireContext(),
+                    TunnelVpnService.ACTION_UPDATE_NOTIFICATION_STYLE
+                )
+            }
+        }
+    }
+
+    private fun syncNotificationStyleChips() {
+        val style = Prefs.getNotificationStyle(requireContext())
+        val chip = when (style) {
+            NotificationStyle.MINIMAL -> R.id.chipNotifMinimal
+            NotificationStyle.DETAILED -> R.id.chipNotifDetailed
+            else -> R.id.chipNotifCompact
+        }
+        binding.notificationStyleGroup.check(chip)
+        updateNotificationStyleHint(style)
+    }
+
+    private fun updateNotificationStyleHint(style: String) {
+        binding.notificationStyleHint.text = when (style) {
+            NotificationStyle.MINIMAL ->
+                "Без иконки в верхней строке и без скорости · только страна, узел и «Остановить»"
+            NotificationStyle.DETAILED ->
+                "Иконка в верхней строке, полный статус, скорость и список серверов в шторке"
+            else ->
+                "Без иконки в верхней строке · страна, пинг, скорость при трафике и «Сменить / Стоп»"
+        }
+    }
+
     private fun setupListeners() {
         binding.pickAppsButton.setOnClickListener { openAppPicker() }
         binding.pasteButton.setOnClickListener { pasteFromClipboard() }
@@ -296,6 +344,14 @@ class SettingsFragment : Fragment() {
                 TunnelUi.sendServiceAction(
                     requireContext(),
                     TunnelVpnService.ACTION_PIN_NODE
+                )
+            }
+            // Сняли закрепление — значок 🔒 в шторке должен пропасть сразу,
+            // без перезапуска VPN: контроллер уведомлений перерисует строку статуса.
+            if (!checked && TunnelVpnService.isRunning) {
+                TunnelUi.sendServiceAction(
+                    requireContext(),
+                    TunnelVpnService.ACTION_UPDATE_NOTIFICATION_STYLE
                 )
             }
             toast(
@@ -519,6 +575,8 @@ class SettingsFragment : Fragment() {
             )
             // Задержка автоотключения (5/15/30/60 сек) — новая настройка, тоже в бэкап.
             put("monitor_stop_delay_sec", Prefs.getMonitorStopDelaySec(requireContext()))
+            // Стиль уведомления переживает переустановку вместе с остальными настройками.
+            put("notification_style", Prefs.getNotificationStyle(requireContext()))
         }
     }
 
@@ -688,6 +746,21 @@ class SettingsFragment : Fragment() {
             // если та же кнопка уже выбрана, и экран остался бы со старым режимом.
             syncStopModeButtons()
             syncMonitorDelayChips()
+            // Стиль уведомления: старый бэкап этого поля не содержит — тогда оставляем
+            // текущий выбор, а не сбрасываем его на «Минимализм».
+            if (obj.has("notification_style")) {
+                Prefs.setNotificationStyle(
+                    requireContext(),
+                    obj.optString("notification_style", NotificationStyle.DEFAULT)
+                )
+                syncNotificationStyleChips()
+                if (TunnelVpnService.isRunning) {
+                    TunnelUi.sendServiceAction(
+                        requireContext(),
+                        TunnelVpnService.ACTION_UPDATE_NOTIFICATION_STYLE
+                    )
+                }
+            }
             // Конфиг собран из старых настроек — пересоберём его при следующем запуске.
             java.io.File(requireContext().filesDir, TunnelVpnService.CACHE_FILE_NAME).delete()
             updateSubscriptionSummary()

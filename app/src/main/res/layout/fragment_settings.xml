@@ -284,6 +284,48 @@
                     android:layout_height="wrap_content"
                     android:text="Блокировка рекламы (AdGuard DNS)" />
 
+                <!-- Стиль уведомления: невидимое / минимализм / подробное. -->
+                <TextView
+                    style="@style/CardHint"
+                    android:layout_marginTop="8dp"
+                    android:text="Стиль уведомления" />
+
+                <com.google.android.material.chip.ChipGroup
+                    android:id="@+id/notificationStyleGroup"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    app:chipSpacingHorizontal="8dp"
+                    app:selectionRequired="true"
+                    app:singleSelection="true">
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipNotifMinimal"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Невидимое" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipNotifCompact"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Минимализм" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipNotifDetailed"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Подробное" />
+                </com.google.android.material.chip.ChipGroup>
+
+                <TextView
+                    android:id="@+id/notificationStyleHint"
+                    style="@style/CardHint"
+                    android:text="Без иконки в верхней строке · страна, пинг, скорость при трафике и «Сменить / Стоп»" />
+
                 <TextView
                     style="@style/CardHint"
                     android:text="Проверка Gemini включена всегда: приложение открывает страницу gemini.google.com через каждый сервер и оставляет метки ✅ / 🚫. Если Gemini здесь не работает — сервер меняется сам." />

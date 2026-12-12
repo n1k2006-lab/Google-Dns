@@ -318,6 +318,11 @@ for view_id in (
     "rbStopIdle",
     "rbStopManual",
     "monitorDelayGroup",
+    "notificationStyleGroup",
+    "chipNotifMinimal",
+    "chipNotifCompact",
+    "chipNotifDetailed",
+    "notificationStyleHint",
     "pinNodeCheckBox",
     "adBlockCheckBox",
     "permissionsStatus",
@@ -484,6 +489,76 @@ assert "formatVerificationSummary(loadCountryCache()" in gemini_scanner_code, \
 assert "refreshPickerIfVisible" in service and "refreshPickerIfVisible" in gemini_scanner_code, \
     "Метки в шторке не обновляются сами после проверки"
 
+# --- Стиль уведомления: «Невидимое» / «Минимализм» / «Подробное» ---
+# Компактные стили идут в канал IMPORTANCE_MIN (Android не рисует вторую иконку сервиса
+# в верхней полоске статус-бара), «Подробное» — в IMPORTANCE_LOW. Старый канал удаляется:
+# его importance уже закэширован системой по ID.
+notification_style_code = read_text(f"{BASE}/NotificationStyle.kt")
+assert "object NotificationStyle" in notification_style_code, "Нет модели стиля уведомления"
+for style_const in (
+    'const val MINIMAL = "minimal"',
+    'const val COMPACT = "compact"',
+    'const val DETAILED = "detailed"',
+):
+    assert style_const in notification_style_code, f"В NotificationStyle нет {style_const}"
+assert "const val DEFAULT = COMPACT" in notification_style_code, \
+    "Стиль по умолчанию — «Минимализм» (COMPACT)"
+assert "fun normalize(raw: String?)" in notification_style_code, \
+    "Неизвестный стиль должен нормализоваться в NotificationStyle"
+assert "const val KEY_NOTIFICATION_STYLE" in prefs_code, "В Prefs нет KEY_NOTIFICATION_STYLE"
+assert "fun getNotificationStyle(" in prefs_code, "Prefs не отдаёт стиль уведомления"
+assert "fun setNotificationStyle(" in prefs_code, "Prefs не сохраняет стиль уведомления"
+assert "private fun setupNotificationStyleSelector()" in settings_code, \
+    "Не найден setupNotificationStyleSelector в SettingsFragment.kt"
+assert "setupNotificationStyleSelector()" in settings_code, \
+    "setupNotificationStyleSelector не вызывается в onViewCreated"
+assert "private fun syncNotificationStyleChips()" in settings_code, \
+    "Чипы стиля не синхронизируются с prefs"
+assert "private fun updateNotificationStyleHint(" in settings_code, \
+    "Нет подсказки под чипами стиля"
+for label in ("Невидимое", "Минимализм", "Подробное"):
+    assert label in settings_layout, f"Нет подписи стиля «{label}»"
+assert 'put("notification_style"' in settings_code, \
+    "Экспорт JSON должен сохранять notification_style"
+assert '"notification_style"' in settings_code, \
+    "Импорт JSON должен читать notification_style"
+
+assert 'const val CHANNEL_ID_MIN = "tunnel_channel_min"' in notifications_code, \
+    "Нет канала IMPORTANCE_MIN для компактных стилей"
+assert 'const val CHANNEL_ID_LOW = "tunnel_channel_low"' in notifications_code, \
+    "Нет канала IMPORTANCE_LOW для «Подробного» стиля"
+assert "NotificationManager.IMPORTANCE_MIN" in notifications_code, \
+    "Компактные стили должны публиковаться в канал IMPORTANCE_MIN"
+assert 'manager.deleteNotificationChannel("tunnel_channel")' in notifications_code, \
+    "Устаревший канал tunnel_channel должен удаляться"
+assert "fun renderNotification(" in notifications_code and \
+    "enum class ActionKind" in notifications_code, \
+    "Содержимое шторки собирает чистая renderNotification"
+assert "fun onStyleChanged()" in notifications_code, \
+    "Смена стиля/снятие закрепления не перерисовывают шторку"
+assert "setShowWhen(false)" in notifications_code, \
+    "Постоянное уведомление не должно показывать отметку времени"
+assert "setContentTitle(rendered.title)" in notifications_code, \
+    "Заголовок должен приходить из renderNotification, без хардкода «Google Auto-Tunnel»"
+assert "composeStatsNotification" not in notifications_code, \
+    "Старая сборка «статус + скорость» больше не нужна: её заменил renderNotification"
+assert "const val ACTION_UPDATE_NOTIFICATION_STYLE" in service, \
+    "В TunnelVpnService нет ACTION_UPDATE_NOTIFICATION_STYLE"
+assert "ACTION_UPDATE_NOTIFICATION_STYLE ->" in service, \
+    "ACTION_UPDATE_NOTIFICATION_STYLE не обрабатывается в onStartCommand"
+assert "notifications.onStyleChanged()" in service, \
+    "Сервис не перерисовывает шторку при смене стиля"
+assert "TunnelVpnService.ACTION_UPDATE_NOTIFICATION_STYLE" in settings_code, \
+    "Настройки не просят сервис перерисовать шторку"
+assert "onNodeStatusUpdated" in gemini_scanner_code, \
+    "Сканер не отдаёт установившийся статус узла в шторку"
+assert "onNodeStatusUpdated = " in service, \
+    "Сервис не передаёт сканеру колбэк статуса узла"
+assert "pingStr" not in gemini_scanner_code, \
+    "Пинг в строке статуса не должен дублироваться: он уже есть в TunnelState"
+assert "Активен · " not in service, \
+    "Префикс «Активен · » в строке статуса больше не нужен"
+
 assert not os.path.exists(f"{BASE}/ServerPickerService.kt"), \
     "Адаптерный ServerPickerService больше не нужен"
 
@@ -579,6 +654,7 @@ for path in (
     "TunnelNotificationController.kt",
     "LibboxPlatformAdapter.kt",
     "GeminiScanner.kt",
+    "NotificationStyle.kt",
 ):
     assert os.path.exists(f"{BASE}/{path}"), f"Нет {path}"
 for path in (
@@ -597,6 +673,7 @@ for path in (
     "TunnelNotificationControllerTest.kt",
     "LibboxPlatformAdapterTest.kt",
     "GeminiScannerTest.kt",
+    "NotificationStyleTest.kt",
 ):
     assert os.path.exists(f"app/src/test/java/com/example/googleautotunnel/{path}"), \
         f"Нет тестов {path}"

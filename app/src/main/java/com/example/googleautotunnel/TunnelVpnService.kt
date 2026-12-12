@@ -34,6 +34,13 @@ class TunnelVpnService : VpnService() {
         const val ACTION_RESTART = "com.example.googleautotunnel.RESTART"
         const val ACTION_SWITCH_SERVER = "com.example.googleautotunnel.SWITCH_SERVER"
         const val ACTION_UPDATE_MODE = "com.example.googleautotunnel.UPDATE_MODE"
+        /**
+         * Стиль уведомления или закрепление сервера изменились в настройках: шторку
+         * нужно перерисовать (и сменить канал `IMPORTANCE_MIN` ↔ `IMPORTANCE_LOW`)
+         * без перезапуска туннеля.
+         */
+        const val ACTION_UPDATE_NOTIFICATION_STYLE =
+            "com.example.googleautotunnel.UPDATE_NOTIFICATION_STYLE"
         const val ACTION_PIN_NODE = "com.example.googleautotunnel.PIN_NODE"
         const val EXTRA_MANUAL = "manual"
         /** ACTION_START от AppMonitorService: туннель поднят автоматически. */
@@ -156,6 +163,7 @@ class TunnelVpnService : VpnService() {
                     .apply()
             },
             updateNotification = { text -> notifications.update(text) },
+            onNodeStatusUpdated = { text -> notifications.onNodeStatusUpdated(text) },
             refreshPickerIfVisible = { notifications.refreshPickerIfVisible() },
             requestTileAndWidget = ::requestTileAndWidget,
             toast = ::toast,
@@ -182,7 +190,9 @@ class TunnelVpnService : VpnService() {
             loadCountryCache = { geminiScanner.loadCountryCache() },
             formatNodeLabel = ::formatNodeLabel,
             delayTimeoutMs = DELAY_TIMEOUT_MS,
-            delayParallelism = DELAY_CHECK_PARALLELISM
+            delayParallelism = DELAY_CHECK_PARALLELISM,
+            styleProvider = { Prefs.getNotificationStyle(this) },
+            isPinMode = ::isPinMode
         )
     }
 
@@ -340,6 +350,11 @@ class TunnelVpnService : VpnService() {
             ACTION_SWITCH_SERVER ->
                 switchToNextServer(manual = intent.getBooleanExtra(EXTRA_MANUAL, false))
             ACTION_UPDATE_MODE -> applyStopMode()
+            ACTION_UPDATE_NOTIFICATION_STYLE -> {
+                // Перерисовка канала/текста без перезапуска: после выключенного VPN
+                // сервис не держим в памяти ради несуществующего туннеля.
+                if (isRunning) notifications.onStyleChanged() else stopSelf()
+            }
             ACTION_VERIFY_GEMINI ->
                 if (!isRunning) {
                     toast("Сначала запустите туннель")
@@ -577,9 +592,11 @@ class TunnelVpnService : VpnService() {
                 TunnelState.nodeCount(nodeCount)
                 TunnelState.ready()
                 requestTileAndWidget()
-                notifications.update(
-                    if (isPinMode()) "Туннель активен ($nodeCount узлов · Gemini ✅) 🔒"
-                    else "Туннель активен ($nodeCount узлов · Gemini ✅)"
+                // Установившийся статус: временная строка «Запуск туннеля...» сразу
+                // сменяется чистым видом (страна/пинг/скорость приходят из монитора).
+                notifications.onNodeStatusUpdated(
+                    if (isPinMode()) "Туннель активен ($nodeCount узлов) 🔒"
+                    else "Туннель активен ($nodeCount узлов)"
                 )
                 mainHandler.post { applyStopMode() }
                 updateCountryNotificationAsync()
@@ -757,8 +774,12 @@ class TunnelVpnService : VpnService() {
     private fun isPinMode(): Boolean =
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_PIN_NODE, false)
 
+    /**
+     * Строка статуса узла для шторки. Служебного префикса «Активен» больше нет: он
+     * только раздувал строку, а стиль уведомления сам добавляет страну, пинг и 🔒.
+     */
     private fun nodeStatusText(label: String): String =
-        if (isPinMode()) "Активен · $label 🔒" else "Активен · $label"
+        if (isPinMode()) "$label 🔒" else label
 
     /** Замыкает текущий узел в selector — для кнопки «закрепить» в приложении. */
     private fun pinCurrentNode() {

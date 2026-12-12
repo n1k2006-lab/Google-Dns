@@ -21,6 +21,11 @@ object Prefs {
     private const val KEY_PROXY_PASSWORD = "local_proxy_password"
     private const val KEY_BATTERY_PROMPT_DONE = "battery_prompt_done"
     private const val KEY_MONITOR_STOP_DELAY_SEC = "monitor_stop_delay_sec"
+    /**
+     * Стиль постоянного уведомления VPN: `minimal` / `compact` (по умолчанию) / `detailed`
+     * (см. [NotificationStyle]).
+     */
+    const val KEY_NOTIFICATION_STYLE = "notification_style"
 
     /** Пресеты задержки автоотключения VPN после ухода из целевого приложения. */
     val MONITOR_STOP_DELAY_SEC_PRESETS = intArrayOf(5, 15, 30, 60)
@@ -100,6 +105,19 @@ object Prefs {
 
     /** Та же задержка в миллисекундах — для Handler.postDelayed в AppMonitorService. */
     fun getMonitorStopDelayMs(context: Context): Long = getMonitorStopDelaySec(context) * 1000L
+
+    /** Стиль уведомления в шторке; по умолчанию — «Минимализм» ([NotificationStyle.COMPACT]). */
+    fun getNotificationStyle(context: Context): String = NotificationStyle.normalize(
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_NOTIFICATION_STYLE, NotificationStyle.DEFAULT)
+    )
+
+    fun setNotificationStyle(context: Context, style: String) {
+        val normalized = NotificationStyle.normalize(style)
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        if (prefs.getString(KEY_NOTIFICATION_STYLE, null) == normalized) return
+        prefs.edit().putString(KEY_NOTIFICATION_STYLE, normalized).apply()
+    }
 
     /** Ближайший допустимый пресет задержки (5/15/30/60 секунд). */
     fun normalizeMonitorStopDelaySec(sec: Int): Int {
