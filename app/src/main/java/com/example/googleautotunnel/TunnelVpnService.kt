@@ -101,6 +101,10 @@ class TunnelVpnService : VpnService() {
         private const val WORKER_COUNTRY_SYNC = "countrySyncThread"
         private const val WORKER_AFTER_NODE = "afterNodeThread"
         private const val WORKER_PICKER = "pickerNotifThread"
+        /** Подъём libbox/TUN: новый запуск не должен идти поверх старого. */
+        private const val WORKER_START = "startThread"
+        /** Сброс зависших соединений после смены физической сети. */
+        private const val WORKER_NET_RESET = "netResetThread"
 
         private const val CHANNEL_ID = "tunnel_channel"
         private const val CHANNEL_ID_SERVERS = "tunnel_servers"
@@ -131,7 +135,6 @@ class TunnelVpnService : VpnService() {
         const val CACHE_FILE_NAME = "singbox_config_v13.json"
         private const val REFRESH_INTERVAL_MS = 30 * 60 * 1000L
         private const val SCREEN_OFF_TIMEOUT_MS = 60_000L
-        private const val IDLE_POLL_MS = 30_000L
         private const val IDLE_TIMEOUT_MS = 180_000L
         private const val STATS_INTERVAL_MS = 3_000L
         private const val STATS_INTERVAL_SCREEN_OFF_MS = 15_000L
@@ -206,8 +209,38 @@ class TunnelVpnService : VpnService() {
      */
     private val resourceLock = Any()
 
+    /**
+     * Последовательное закрытие libbox/TUN: новый запуск ждёт освобождения портов 9090/2080.
+     * Иначе быстрый STOP → START поднимал второй `Libbox.newService()`, пока старый поток
+     * ещё держал порты, и sing-box падал с «address already in use».
+     */
+    private val closeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "tunnelClose")
+    }
+
+    /** Задача закрытия предыдущего туннеля: запуск дожидается её перед `Libbox.setup`. */
+    @Volatile
+    private var lastCloseFuture: java.util.concurrent.Future<*>? = null
+
+    /** Перезапуск уже стоит в очереди: второй ACTION_RESTART не поднимает ещё один туннель. */
+    @Volatile
+    private var restartPending = false
+
+    /** Признак «туннель поднял монитор» для отложенного перезапуска. */
+    @Volatile
+    private var restartPendingFromMonitor = false
+
+    /** Один писатель файла кэша конфига за раз: фоновая докачка и старт не спорят. */
+    private val cacheFileLock = Any()
+
+    /** Избранное и чёрный список читаются-пишутся парами: иначе списки расходятся. */
+    private val nodeListLock = Any()
+
     private var screenReceiverRegistered = false
-    private var networkCallbackRegistered = false
+
+    /** Единый колбэк физических сетей зарегистрирован (см. [physicalNetworkCallback]). */
+    private var physicalCallbackRegistered = false
+
     private var lastNetworkId: String? = null
 
     /**
@@ -234,7 +267,20 @@ class TunnelVpnService : VpnService() {
     private val lifecycle = TunnelLifecycle()
 
     private var platformInterfaceListener: Any? = null
-    private var platformInterfaceCallback: ConnectivityManager.NetworkCallback? = null
+
+    /**
+     * Кэш метода `updateDefaultInterface(String, Int)`: рефлексия на каждый колбэк сети —
+     * лишняя работа в горячем пути смены Wi-Fi ↔ 4G.
+     */
+    private var cachedUpdateInterfaceMethod: java.lang.reflect.Method? = null
+
+    /**
+     * Живые физические сети (не VPN). Один колбэк вместо двух прежних: раньше
+     * `networkCallback` и `platformInterfaceCallback` дублировали друг друга, а
+     * `cm.allNetworks` (deprecated) мог отдать мобильную сеть поверх Wi-Fi.
+     */
+    private val physicalNetworks =
+        java.util.concurrent.ConcurrentHashMap<Network, NetworkCapabilities>()
 
     /** Текущая страница списка серверов в шторке (по 5 строк). */
     @Volatile
@@ -305,48 +351,86 @@ class TunnelVpnService : VpnService() {
         }
     }
 
-    private val idleWatcher = object : Runnable {
-        override fun run() {
-            if (!isRunning || getStopMode() != MODE_IDLE) return
-            Thread {
-                try {
-                    val json = clashGet("/connections")
-                    if (json != null) {
-                        val obj = JSONObject(json)
-                        val total = obj.optLong("uploadTotal", 0L) + obj.optLong("downloadTotal", 0L)
-                        val now = System.currentTimeMillis()
-                        if (lastTrafficBytes >= 0L && total == lastTrafficBytes) {
-                            if (idleSinceMs == 0L) {
-                                idleSinceMs = now
-                            } else if (now - idleSinceMs >= IDLE_TIMEOUT_MS) {
-                                AppLog.i(TAG, "Нет трафика более 3 минут, останавливаем VPN")
-                                mainHandler.post { stopTunnel() }
-                                return@Thread
-                            }
-                        } else {
-                            lastTrafficBytes = total
-                            idleSinceMs = 0L
-                        }
-                    }
-                } catch (e: Exception) {
-                    AppLog.w(TAG, "Ошибка проверки простоя трафика", e)
-                }
-                if (isRunning && getStopMode() == MODE_IDLE) {
-                    mainHandler.postDelayed(this, IDLE_POLL_MS)
-                }
-            }.start()
+    /**
+     * Единый колбэк физических сетей: и default interface для libbox, и сброс зависших
+     * соединений при смене Wi-Fi ↔ 4G. Раньше эти обязанности делили два одинаковых
+     * NetworkCallback, а `cm.allNetworks` (deprecated) мог выбрать мобильную сеть поверх Wi-Fi.
+     */
+    private val physicalNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            networkCapabilitiesOf(network)?.let { physicalNetworks[network] = it }
+            handlePhysicalNetworkChange()
+        }
+
+        override fun onCapabilitiesChanged(
+            network: Network,
+            networkCapabilities: NetworkCapabilities
+        ) {
+            physicalNetworks[network] = networkCapabilities
+            handlePhysicalNetworkChange()
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            // Адрес на том же интерфейсе мог смениться (новый DHCP/NAT): libbox должен
+            // получить актуальный индекс, даже если «лучшая сеть» формально та же.
+            if (network == bestPhysicalNetwork()) notifyDefaultInterface(network)
+        }
+
+        override fun onLost(network: Network) {
+            physicalNetworks.remove(network)
+            // Сеть пропала: передаём libbox оставшуюся и рвём соединения, висевшие на старой.
+            handlePhysicalNetworkChange(forceReset = true)
         }
     }
 
-    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) {
-            val netId = network.toString()
-            if (lastNetworkId != null && lastNetworkId != netId && isRunning) {
-                AppLog.i(TAG, "Смена сети ($lastNetworkId -> $netId), сбрасываем соединения")
-                Thread { clashDelete("/connections") }.start()
-            }
-            lastNetworkId = netId
+    /**
+     * Лучшая физическая сеть: VALIDATED важнее транспорта, Ethernet/Wi-Fi важнее мобильной.
+     * Без этого при одновременном Wi-Fi и 4G libbox мог получить мобильный интерфейс.
+     */
+    private fun bestPhysicalNetwork(): Network? =
+        physicalNetworks.entries
+            .maxByOrNull { (_, caps) -> physicalNetworkScore(caps) }
+            ?.key
+
+    private fun physicalNetworkScore(caps: NetworkCapabilities): Int {
+        var score = 0
+        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) score += 100
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+            score += 30
+        } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+            score += 20
+        } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+            score += 10
         }
+        return score
+    }
+
+    /**
+     * Пересчитывает лучшую физическую сеть. Если она сменилась — отдаём интерфейс libbox
+     * и (когда сеть была и раньше) сбрасываем соединения: старые сокеты висят на
+     * исчезнувшем интерфейсе и выглядят как «сервер умер».
+     */
+    private fun handlePhysicalNetworkChange(forceReset: Boolean = false) {
+        val best = bestPhysicalNetwork() ?: return
+        val bestId = best.toString()
+        val changed = bestId != lastNetworkId
+        if (!changed && !forceReset) return
+        val hadNetwork = lastNetworkId != null
+        if (changed) {
+            AppLog.i(TAG, "Физическая сеть: ${lastNetworkId ?: "—"} -> $bestId")
+            lastNetworkId = bestId
+        }
+        notifyDefaultInterface(best)
+        if (isRunning && (changed && hadNetwork || forceReset)) {
+            workers.start(WORKER_NET_RESET) { clashDelete("/connections") }
+        }
+    }
+
+    private fun networkCapabilitiesOf(network: Network): NetworkCapabilities? = try {
+        (getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager)
+            ?.getNetworkCapabilities(network)
+    } catch (_: Exception) {
+        null
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -397,12 +481,10 @@ class TunnelVpnService : VpnService() {
 
     private fun applyStopMode() {
         cancelScreenOffAlarm()
-        mainHandler.removeCallbacks(idleWatcher)
+        // Простой трафика теперь считает монитор (startProMonitor): отдельный будильник
+        // каждые 30 секунд только мешал спать радиомодулю.
         lastTrafficBytes = -1L
         idleSinceMs = 0L
-        if (isRunning && getStopMode() == MODE_IDLE) {
-            mainHandler.postDelayed(idleWatcher, IDLE_POLL_MS)
-        }
     }
 
     private fun registerSystemWatchers() {
@@ -419,15 +501,15 @@ class TunnelVpnService : VpnService() {
             screenReceiverRegistered = true
         }
 
-        if (!networkCallbackRegistered) {
+        if (!physicalCallbackRegistered) {
             try {
                 val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager
                 val req = NetworkRequest.Builder()
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                     .build()
-                cm?.registerNetworkCallback(req, networkCallback)
-                networkCallbackRegistered = true
+                cm?.registerNetworkCallback(req, physicalNetworkCallback)
+                physicalCallbackRegistered = true
             } catch (e: Exception) {
                 AppLog.w(TAG, "Не удалось подписаться на смену сети", e)
             }
@@ -436,18 +518,18 @@ class TunnelVpnService : VpnService() {
 
     private fun unregisterSystemWatchers() {
         cancelScreenOffAlarm()
-        mainHandler.removeCallbacks(idleWatcher)
         if (screenReceiverRegistered) {
             try { unregisterReceiver(screenReceiver) } catch (_: Exception) {}
             screenReceiverRegistered = false
         }
-        if (networkCallbackRegistered) {
+        if (physicalCallbackRegistered) {
             try {
                 val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager
-                cm?.unregisterNetworkCallback(networkCallback)
+                cm?.unregisterNetworkCallback(physicalNetworkCallback)
             } catch (_: Exception) {}
-            networkCallbackRegistered = false
+            physicalCallbackRegistered = false
         }
+        physicalNetworks.clear()
         lastNetworkId = null
     }
 
@@ -479,7 +561,9 @@ class TunnelVpnService : VpnService() {
         startForegroundNotification("Запуск туннеля...")
         startProMonitor()
 
-        Thread {
+        // Слот startThread: новый запуск прерывает прежний, а stopTunnel() прерывает его
+        // совсем — иначе поток запуска поднимал libbox уже после выключения VPN.
+        workers.start(WORKER_START) {
             try {
                 // В режиме exclude пустой список — это нормально: через VPN идёт весь
                 // телефон, кроме отмеченных. Fail-closed нужен только для include.
@@ -531,7 +615,19 @@ class TunnelVpnService : VpnService() {
                 // поднимать libbox уже не нужно.
                 if (lifecycle.isStale(token)) {
                     AppLog.i(TAG, "Запуск отменён остановкой VPN")
-                    return@Thread
+                    return@start
+                }
+
+                // Предыдущий туннель мог ещё закрываться: Libbox.setup()/newService()
+                // поднимают те же порты 9090/2080, и без ожидания новый sing-box падал бы
+                // с «address already in use».
+                try {
+                    lastCloseFuture?.get()
+                } catch (_: Exception) {
+                }
+                if (lifecycle.isStale(token)) {
+                    AppLog.i(TAG, "Запуск отменён остановкой VPN")
+                    return@start
                 }
 
                 val setupOptions = SetupOptions().apply {
@@ -564,7 +660,7 @@ class TunnelVpnService : VpnService() {
                     }
                     stopPlatformInterfaceMonitor()
                     AppLog.i(TAG, "Запуск отменён остановкой VPN")
-                    return@Thread
+                    return@start
                 }
                 service.start()
 
@@ -572,7 +668,7 @@ class TunnelVpnService : VpnService() {
                 // нельзя, иначе шторка показала бы «активен» уже выключенный туннель.
                 if (lifecycle.isStale(token)) {
                     AppLog.i(TAG, "Запуск отменён остановкой VPN сразу после start()")
-                    return@Thread
+                    return@start
                 }
 
                 isReady = true
@@ -581,7 +677,7 @@ class TunnelVpnService : VpnService() {
                 TunnelState.nodeCount(nodeCount)
                 TunnelState.ready()
                 requestTileAndWidget()
-                startForegroundNotification(
+                updateForegroundNotification(
                     when {
                         isPinMode() && isGeminiOnlyEnabled() ->
                             "Туннель активен ($nodeCount узлов · Gemini ✅) 🔒"
@@ -600,19 +696,23 @@ class TunnelVpnService : VpnService() {
                 // тост «Ошибка туннеля» и запись в снимок только пугали бы пользователя.
                 if (lifecycle.isStale(token)) {
                     AppLog.i(TAG, "Запуск прерван остановкой VPN: ${e.message}")
-                    return@Thread
+                    return@start
                 }
                 AppLog.e(TAG, "Ошибка запуска libbox", e)
+                val errorMsg = "Ошибка туннеля: ${e.message}"
+                // stopTunnel() всегда идёт на Main Thread: иначе он гонялся бы
+                // с ACTION_STOP и закрывал бы ресурсы дважды.
                 mainHandler.post {
-                    Toast.makeText(applicationContext, "Ошибка туннеля: ${e.message}", Toast.LENGTH_LONG).show()
+                    if (lifecycle.isStale(token)) return@post
+                    Toast.makeText(applicationContext, errorMsg, Toast.LENGTH_LONG).show()
+                    stopTunnel()
+                    // Причину оставляем в снимке: ярлык Gemini показывает её в карточке,
+                    // иначе пользователь видел бы только «Ожидаю запуск туннеля...».
+                    TunnelState.failure(errorMsg)
+                    requestTileAndWidget()
                 }
-                stopTunnel()
-                // Причину оставляем в снимке: ярлык Gemini показывает её в карточке,
-                // иначе пользователь видел бы только «Ожидаю запуск туннеля...».
-                TunnelState.failure("Ошибка туннеля: ${e.message}")
-                requestTileAndWidget()
             }
-        }.start()
+        }
     }
 
     private fun switchToNextServer(manual: Boolean) {
@@ -628,7 +728,7 @@ class TunnelVpnService : VpnService() {
             AppLog.i(TAG, "Автопереключение отключено: сервер закреплён")
             return
         }
-        startForegroundNotification("Переключение сервера...")
+        updateForegroundNotification("Переключение сервера...")
 
         // Слот switchThread: повторная смена сервера прерывает прежнюю, а stopTunnel()
         // прерывает её совсем — иначе поток переключил бы узел уже после выключения VPN.
@@ -677,7 +777,7 @@ class TunnelVpnService : VpnService() {
         }
         // Ручной выбор сервера из списка: туннель становится «пользовательским».
         startedByMonitor = false
-        startForegroundNotification("Переключение на $nodeName...")
+        updateForegroundNotification("Переключение на $nodeName...")
 
         // Слот switchThread: повторный выбор отменяет прежний, а stopTunnel()
         // прерывает работу совсем — узел не переключится после выключения VPN.
@@ -1306,7 +1406,7 @@ class TunnelVpnService : VpnService() {
                 "🚫 Регион не поддерживает Gemini: $label$pingStr$suffix"
             else -> "❔ Регион не проверен · $label$pingStr$suffix"
         }
-        startForegroundNotification(nodeStatusText(text))
+        updateForegroundNotification(nodeStatusText(text))
     }
 
     /**
@@ -1375,6 +1475,13 @@ class TunnelVpnService : VpnService() {
     @Volatile
     private var geminiScanActive = false
 
+    /**
+     * Поколение скана: «Стоп скан» и новый скан не должны гасить прогресс друг друга.
+     * Зависший в сети старый поток, выходя из `finally`, увидит чужое поколение
+     * и не тронет состояние нового скана.
+     */
+    private val scanGeneration = java.util.concurrent.atomic.AtomicInteger(0)
+
     /** Когда автоматический скан запускался в последний раз (для «остывания»). */
     @Volatile
     private var lastAutoGeminiScanAt = 0L
@@ -1411,6 +1518,8 @@ class TunnelVpnService : VpnService() {
         geminiScanActive = true
         // Живой прогресс для ярлыка Gemini: карточка показывает «Проверяю Gemini: 3/12».
         TunnelState.scanStarted()
+        // Токен поколения: скан, отменённый кнопкой, не погасит прогресс следующего.
+        val scanToken = scanGeneration.incrementAndGet()
         // Слот scanThread: stopTunnel() прерывает скан, чтобы после выключения VPN
         // не осталось ни сетевых проб, ни строк «Проверяю Gemini...» в шторке.
         workers.start(WORKER_SCAN) {
@@ -1419,8 +1528,10 @@ class TunnelVpnService : VpnService() {
             } catch (e: Exception) {
                 AppLog.w(TAG, "Не удалось проверить регионы Gemini", e)
             } finally {
-                geminiScanActive = false
-                TunnelState.scanFinished()
+                if (scanGeneration.get() == scanToken) {
+                    geminiScanActive = false
+                    TunnelState.scanFinished()
+                }
             }
         }
     }
@@ -1442,11 +1553,14 @@ class TunnelVpnService : VpnService() {
             toast("Проверка Gemini не запущена")
             return
         }
+        // Новое поколение: поток старого скана при выходе из finally не должен
+        // погасить прогресс только что запущенного скана.
+        scanGeneration.incrementAndGet()
         workers.cancel(WORKER_SCAN)
         geminiScanActive = false
         TunnelState.scanFinished()
         if (isRunning) {
-            startForegroundNotification(nodeStatusText("Проверка Gemini остановлена"))
+            updateForegroundNotification(nodeStatusText("Проверка Gemini остановлена"))
         }
         toast("Проверка Gemini остановлена")
     }
@@ -1483,7 +1597,7 @@ class TunnelVpnService : VpnService() {
         // Узлы из чёрного списка не проверяем и не выбираем: пользователь их скрыл.
         val candidates = buildCandidates(proxies, cache, now).filter { it.name !in blacklisted }
         if (candidates.isEmpty()) {
-            startForegroundNotification(
+            updateForegroundNotification(
                 nodeStatusText(
                     if (blacklisted.isEmpty()) "⚠️ Gemini: список серверов пуст"
                     else "⚠️ Gemini: все серверы в чёрном списке (🙈)"
@@ -1519,7 +1633,7 @@ class TunnelVpnService : VpnService() {
             return
         }
 
-        startForegroundNotification(
+        updateForegroundNotification(
             if (sweepAll) "Проверяю Gemini на всех серверах..." else "Проверяю регион для Gemini..."
         )
         // Пинги входят в общий бюджет скана: иначе до 90 секунд уходило только на них.
@@ -1617,7 +1731,7 @@ class TunnelVpnService : VpnService() {
             finishGeminiPick(best.first, best.second, best.third, pageVerified = bestOkPageVerified)
             if (sweepAll) {
                 val message = "✅ Gemini работает: $okCount из $checked · 🚫 $blockedCount · ❔ $unknownCount"
-                startForegroundNotification(nodeStatusText(message))
+                updateForegroundNotification(nodeStatusText(message))
                 toast(message)
             }
             return
@@ -1639,7 +1753,7 @@ class TunnelVpnService : VpnService() {
     private fun notifySweepProgress(checked: Int, total: Int, ok: Int, blocked: Int, unknown: Int) {
         // Остановленный VPN не должен получать строки «Проверяю Gemini: 3/40».
         if (isCancelled()) return
-        startForegroundNotification(
+        updateForegroundNotification(
             "Проверяю Gemini: $checked/$total · ✅ $ok · 🚫 $blocked · ❔ $unknown"
         )
     }
@@ -1695,7 +1809,7 @@ class TunnelVpnService : VpnService() {
             }
             else -> "⚠️ Gemini: подходящий регион не найден (проверено $checked из $aliveCount)"
         }
-        if (isRunning) startForegroundNotification(nodeStatusText(message))
+        if (isRunning) updateForegroundNotification(nodeStatusText(message))
         mainHandler.post {
             Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
         }
@@ -1747,28 +1861,33 @@ class TunnelVpnService : VpnService() {
         URL("$CLASH_API_BASE$path").openConnection(NetProxy.NO_PROXY) as HttpURLConnection
 
     /** Задержка конкретного узла через Clash API; -1, если узел не ответил. */
-    private fun clashDelay(node: String): Int {
+    private fun clashDelay(node: String, timeoutMs: Int = DELAY_TIMEOUT_MS): Int {
+        var conn: HttpURLConnection? = null
         return try {
             val encoded = ClashApiPath.encodeSegment(node)
-            val conn = openClashConnection(
-                "/proxies/$encoded/delay?timeout=$DELAY_TIMEOUT_MS" +
+            val connection = openClashConnection(
+                "/proxies/$encoded/delay?timeout=$timeoutMs" +
                     "&url=http://www.gstatic.com/generate_204"
             ).apply {
-                connectTimeout = DELAY_TIMEOUT_MS + 1_000
-                readTimeout = DELAY_TIMEOUT_MS + 1_000
+                connectTimeout = timeoutMs + 1_000
+                readTimeout = timeoutMs + 1_000
                 requestMethod = "GET"
                 clashAuthorization(this)
             }
-            val code = conn.responseCode
+            conn = connection
+            val code = connection.responseCode
             val body = if (code in 200..299) {
-                conn.inputStream.bufferedReader().use { it.readText() }
+                connection.inputStream.bufferedReader().use { it.readText() }
             } else {
+                // Тело ошибки тоже закрываем, иначе соединение остаётся в пуле.
+                connection.errorStream?.close()
                 null
             }
-            conn.disconnect()
             if (body.isNullOrEmpty()) -1 else JSONObject(body).optInt("delay", -1)
         } catch (e: Exception) {
             -1
+        } finally {
+            conn?.disconnect()
         }
     }
 
@@ -1864,26 +1983,37 @@ class TunnelVpnService : VpnService() {
         }
     }
 
+    /** Пишет кэш конфига под замком: иначе фоновая докачка и старт бьют один файл. */
     private fun writeCacheAtomically(cacheFile: File, content: String) {
-        val tmpFile = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
-        tmpFile.writeText(content)
-        if (!tmpFile.renameTo(cacheFile)) {
-            cacheFile.writeText(content)
-            tmpFile.delete()
+        synchronized(cacheFileLock) {
+            val tmpFile = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
+            tmpFile.writeText(content)
+            if (!tmpFile.renameTo(cacheFile)) {
+                cacheFile.writeText(content)
+                tmpFile.delete()
+            }
         }
     }
 
     private fun refreshCacheInBackground(cacheFile: File) {
+        // Запоминаем подписки на момент старта докачки: если пользователь изменил их,
+        // старая загрузка не должна перетереть только что сохранённый список.
+        val urlsSnapshot = Prefs.getSubscriptionUrls(this)
         Thread {
             try {
                 val result = SubscriptionParser.fetchAndBuildConfig(
-                    Prefs.getSubscriptionUrls(this).joinToString("\n"),
+                    urlsSnapshot.joinToString("\n"),
                     Prefs.FALLBACK_SUB_URLS,
                     clashSecret = Prefs.getClashSecret(this),
                     // Пароль локального прокси — отдельный, не секрет Clash API.
                     httpProxyPassword = Prefs.getLocalProxyPassword(this),
                     adBlockDns = isAdBlockDnsEnabled()
                 )
+                // VPN выключили или подписки поменяли, пока шла докачка — файл не трогаем.
+                if (!isRunning || Prefs.getSubscriptionUrls(this) != urlsSnapshot) {
+                    AppLog.i(TAG, "Фоновое обновление базы отменено: подписки или VPN изменились")
+                    return@Thread
+                }
                 writeCacheAtomically(cacheFile, result.configJson)
                 Prefs.setLastFetchTime(this, System.currentTimeMillis())
                 Prefs.setLastNodeCount(this, result.nodeCount)
@@ -1963,75 +2093,27 @@ class TunnelVpnService : VpnService() {
      * libbox ждёт от платформы актуальный default interface при
      * usePlatformDefaultInterfaceMonitor = true. Без этих колбэков монитор
      * остаётся с индексом -1, и sing-box не видит смену сети.
+     *
+     * Свой NetworkCallback здесь больше не нужен: физические сети собирает единый
+     * [physicalNetworkCallback], зарегистрированный в [registerSystemWatchers].
      */
     private fun startPlatformInterfaceMonitor(listener: Any?) {
         if (listener == null) return
-        stopPlatformInterfaceMonitor()
         platformInterfaceListener = listener
-        val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                notifyDefaultInterface(network)
-            }
-
-            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                notifyDefaultInterface(network)
-            }
-
-            override fun onLost(network: Network) {
-                // Например, отвалился Wi-Fi, пока 4G уже был активен:
-                // ищем оставшуюся физическую сеть и передаём её libbox.
-                val fallback = findPhysicalNetwork(cm, exclude = network)
-                if (fallback != null) {
-                    notifyDefaultInterface(fallback)
-                }
-            }
+        // Метод ищем один раз: рефлексия на каждый колбэк сети — лишняя работа.
+        cachedUpdateInterfaceMethod = listener.javaClass.methods
+            .firstOrNull { it.name == "updateDefaultInterface" && it.parameterTypes.size == 2 }
+        if (cachedUpdateInterfaceMethod == null) {
+            // Молчать нельзя: при смене API в libbox sing-box перестал бы видеть сеть.
+            AppLog.w(TAG, "Метод updateDefaultInterface(String, Int) не найден в libbox")
         }
-        // Только физическая сеть: сам VPN-интерфейс не должен стать «default interface».
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            .build()
-        try {
-            cm.registerNetworkCallback(request, callback)
-            platformInterfaceCallback = callback
-        } catch (e: Exception) {
-            AppLog.w(TAG, "Не удалось подписаться на default interface", e)
-        }
-    }
-
-    /**
-     * Любая живая физическая сеть (не VPN), кроме [exclude].
-     * Нужна после [ConnectivityManager.NetworkCallback.onLost]: libbox должен получить
-     * интерфейс, который остался, а не тот, что только что пропал.
-     */
-    private fun findPhysicalNetwork(cm: ConnectivityManager, exclude: Network? = null): Network? {
-        val networks = try {
-            cm.allNetworks
-        } catch (_: Exception) {
-            return null
-        }
-        return networks.firstOrNull { net ->
-            if (net == exclude) return@firstOrNull false
-            val caps = try {
-                cm.getNetworkCapabilities(net)
-            } catch (_: Exception) {
-                null
-            } ?: return@firstOrNull false
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-        }
+        // Сразу отдаём текущую лучшую сеть: libbox не должен ждать следующего колбэка.
+        bestPhysicalNetwork()?.let { notifyDefaultInterface(it) }
     }
 
     private fun stopPlatformInterfaceMonitor() {
-        val callback = platformInterfaceCallback ?: return
-        platformInterfaceCallback = null
         platformInterfaceListener = null
-        try {
-            (getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager)
-                ?.unregisterNetworkCallback(callback)
-        } catch (_: Exception) {
-        }
+        cachedUpdateInterfaceMethod = null
     }
 
     private fun notifyDefaultInterface(network: Network) {
@@ -2050,8 +2132,9 @@ class TunnelVpnService : VpnService() {
         try {
             // InterfaceUpdateListener генерируется gomobile: вызываем по имени,
             // чтобы не зависеть от точного класса в конкретной сборке AAR.
-            val method = listener.javaClass.methods
+            val method = cachedUpdateInterfaceMethod ?: listener.javaClass.methods
                 .firstOrNull { it.name == "updateDefaultInterface" && it.parameterTypes.size == 2 }
+                    ?.also { cachedUpdateInterfaceMethod = it }
             if (method == null) {
                 // Молчать нельзя: при смене API в libbox sing-box перестал бы видеть сеть.
                 AppLog.w(TAG, "Метод updateDefaultInterface(String, Int) не найден в libbox")
@@ -2155,8 +2238,6 @@ class TunnelVpnService : VpnService() {
      * переключаемся на другой, чтобы туннель не остался на «запрещённом» сервере.
      */
     private fun toggleBlacklistAsync(nodeName: String?) {
-        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        val current = getBlacklistedNodes()
         Thread {
             try {
                 val node = nodeName?.trim()?.takeIf { it.isNotEmpty() }
@@ -2165,17 +2246,23 @@ class TunnelVpnService : VpnService() {
                     toast("Не удалось определить узел для чёрного списка")
                     return@Thread
                 }
-                val blacklisted = NodeSelection.toggle(current, node)
-                val hidden = node in blacklisted
-                val editor = prefs.edit()
-                    .putString(KEY_BLACKLISTED_NODES, NodeSelection.serializeSet(blacklisted))
-                if (hidden) {
-                    // Скрытый узел исключается из избранного: два списка не спорят.
-                    val favorites = favoriteNodes(prefs) - node
-                    editor.putString(KEY_FAVORITE_NODES, NodeSelection.serializeSet(favorites))
-                        .remove(KEY_FAVORITE_NODE)
+                val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                // Чтение и запись обоих списков — под одним замком: иначе звезда
+                // и «скрыть», нажатые одновременно, затирали друг друга.
+                val hidden = synchronized(nodeListLock) {
+                    val blacklisted = NodeSelection.toggle(getBlacklistedNodes(), node)
+                    val nowHidden = node in blacklisted
+                    val editor = prefs.edit()
+                        .putString(KEY_BLACKLISTED_NODES, NodeSelection.serializeSet(blacklisted))
+                    if (nowHidden) {
+                        // Скрытый узел исключается из избранного: два списка не спорят.
+                        val favorites = favoriteNodes(prefs) - node
+                        editor.putString(KEY_FAVORITE_NODES, NodeSelection.serializeSet(favorites))
+                            .remove(KEY_FAVORITE_NODE)
+                    }
+                    editor.apply()
+                    nowHidden
                 }
-                editor.apply()
                 AppLog.i(
                     TAG,
                     if (hidden) "Узел скрыт (чёрный список): $node"
@@ -2321,6 +2408,12 @@ class TunnelVpnService : VpnService() {
      */
     private fun restartTunnel() {
         val fromMonitor = startedByMonitor
+        if (restartPending) {
+            // Перезапуск уже ждёт освобождения ресурсов — не запускаем второй параллельно.
+            restartPendingFromMonitor = restartPendingFromMonitor && fromMonitor
+            AppLog.i(TAG, "ACTION_RESTART уже в очереди — повтор проигнорирован")
+            return
+        }
         if (!isRunning && boxService == null && tunInterface == null) {
             // Туннель уже выключен — «перезапуск» превращается в обычный запуск.
             AppLog.i(TAG, "ACTION_RESTART без активного туннеля — просто запускаем")
@@ -2342,6 +2435,14 @@ class TunnelVpnService : VpnService() {
         // Токен остановки: если за время закрытия ресурсов пользователь успел нажать
         // «Старт», stopSelf() нового сервиса не касается (иначе VPN гас сразу после старта).
         val stopToken = lifecycle.beginStop()
+        // Очередь перезапуска: новый ACTION_RESTART во время закрытия ресурсов
+        // не поднимает второй libbox, а лишь запоминает признак «поднял монитор».
+        restartPending = restart
+        restartPendingFromMonitor = restartFromMonitor
+        // Скан Gemini больше не актуален: старый поток не должен «дожать» проверку
+        // уже выключенного туннеля и погасить прогресс будущего скана.
+        scanGeneration.incrementAndGet()
+        geminiScanActive = false
         // Снимок сбрасываем сразу: плитка, виджет и ярлык Gemini не должны показывать
         // страну и пинг уже выключенного туннеля.
         TunnelState.stopped()
@@ -2353,7 +2454,10 @@ class TunnelVpnService : VpnService() {
             startedByMonitor = false
             requestTileAndWidget()
             if (restart) {
-                mainHandler.post { startTunnel(restartFromMonitor) }
+                mainHandler.post {
+                    restartPending = false
+                    startTunnel(restartPendingFromMonitor)
+                }
             } else {
                 stopSelf()
             }
@@ -2382,7 +2486,9 @@ class TunnelVpnService : VpnService() {
         val serviceToClose = toClose.first
         val tunToClose = toClose.second
 
-        Thread {
+        // Закрытие идёт в отдельном последовательном потоке: следующий запуск
+        // дождётся его через lastCloseFuture и не займёт порты 9090/2080 дважды.
+        submitCloseTask {
             try {
                 serviceToClose?.close()
             } catch (e: Exception) {
@@ -2396,14 +2502,37 @@ class TunnelVpnService : VpnService() {
             if (lifecycle.isCurrent(stopToken)) {
                 if (restart) {
                     AppLog.i(TAG, "Ресурсы освобождены — поднимаем туннель заново")
-                    mainHandler.post { startTunnel(restartFromMonitor) }
+                    mainHandler.post {
+                        if (!lifecycle.isCurrent(stopToken)) return@post
+                        val fromMonitor = restartPendingFromMonitor
+                        restartPending = false
+                        startTunnel(fromMonitor)
+                    }
                 } else {
-                    stopSelf()
+                    mainHandler.post {
+                        if (lifecycle.isCurrent(stopToken)) stopSelf()
+                    }
                 }
             } else {
+                // Туннель запустили заново: очередь перезапуска больше не актуальна,
+                // иначе следующий ACTION_RESTART проигнорировался бы как «уже в очереди».
+                restartPending = false
                 AppLog.i(TAG, "Туннель запустили заново — сервис не останавливаем")
             }
-        }.start()
+        }
+    }
+
+    /**
+     * Закрытие libbox/TUN в [closeExecutor]. Если сервис уже уничтожен и executor
+     * остановлен, ресурсы всё равно закрываем на месте: порты 9090/2080 должны
+     * освободиться, иначе следующий запуск sing-box упадёт.
+     */
+    private fun submitCloseTask(task: () -> Unit) {
+        try {
+            lastCloseFuture = closeExecutor.submit(Runnable { task() })
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            task()
+        }
     }
 
     override fun onRevoke() {
@@ -2413,21 +2542,31 @@ class TunnelVpnService : VpnService() {
 
     override fun onDestroy() {
         stopTunnel()
+        // Уже отправленная задача закрытия libbox выполнится до конца, поток освободится.
+        closeExecutor.shutdown()
         super.onDestroy()
     }
 
-    private fun startForegroundNotification(text: String) {
-        lastNotifText = text
-        val manager = getSystemService(NotificationManager::class.java)
+    override fun onCreate() {
+        super.onCreate()
+        // Каналы создаются один раз при старте сервиса: пересоздавать их на каждое
+        // обновление статуса или скорости не нужно.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Google Auto-Tunnel",
-                NotificationManager.IMPORTANCE_LOW
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "Google Auto-Tunnel", NotificationManager.IMPORTANCE_LOW)
             )
-            manager.createNotificationChannel(channel)
+            manager.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID_SERVERS, "Список серверов", NotificationManager.IMPORTANCE_LOW)
+            )
         }
+    }
 
+    /**
+     * Сборка основного уведомления. Канал уже создан в [onCreate]: здесь только
+     * действия и текст, поэтому обновление статуса не создаёт NotificationChannel.
+     */
+    private fun buildMainNotification(text: String): Notification {
         val stopIntent = Intent(this, TunnelVpnService::class.java).apply {
             action = ACTION_STOP
         }
@@ -2491,7 +2630,29 @@ class TunnelVpnService : VpnService() {
             .setStyle(Notification.BigTextStyle().bigText(text))
             .build()
 
-        startForeground(NOTIFICATION_ID, notification)
+        return notification
+    }
+
+    /**
+     * Первичный `startForeground`: вызывается только из [startTunnel] на Main Thread.
+     * Дальнейшие обновления идут через [updateForegroundNotification].
+     */
+    private fun startForegroundNotification(text: String) {
+        lastNotifText = text
+        startForeground(NOTIFICATION_ID, buildMainNotification(text))
+    }
+
+    /**
+     * Обновление статуса и скорости: `notify()` всегда на Main Thread, иначе после
+     * остановки VPN в шторке оставалось «зомби»-уведомление уже выключенного туннеля.
+     */
+    private fun updateForegroundNotification(text: String) {
+        mainHandler.post {
+            if (!isRunning) return@post
+            lastNotifText = text
+            getSystemService(NotificationManager::class.java)
+                ?.notify(NOTIFICATION_ID, buildMainNotification(text))
+        }
     }
 
     private fun showServerPickerNotification() {
@@ -2500,16 +2661,6 @@ class TunnelVpnService : VpnService() {
             // сервис не должен оставаться в памяти ради несуществующего туннеля.
             stopSelf()
             return
-        }
-        val manager = getSystemService(NotificationManager::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            manager.createNotificationChannel(
-                NotificationChannel(
-                    CHANNEL_ID_SERVERS,
-                    "Список серверов",
-                    NotificationManager.IMPORTANCE_LOW
-                )
-            )
         }
 
         // Слот pickerNotifThread: stopTunnel() прерывает сборку списка, а повторное
@@ -2582,10 +2733,17 @@ class TunnelVpnService : VpnService() {
             val page = pickerPage.coerceIn(0, pageCount - 1)
             pickerPage = page
 
-            // Пинг меряем для видимых строк: пять запросов — быстро, зато рядом с сервером
-            // видно задержку, а не пустое место. Мёртвый узел помечаем ⛔.
+            // 1. Сразу показываем список с пингами из urltest: шторка открывается
+            //    мгновенно, не ожидая ни одного сетевого запроса.
+            publishServerPickerNotification(
+                entries, page, pageCount, okCount, blockedCount, unknownCount
+            )
+
+            // 2. Уточняем пинги видимых строк: пять запросов — быстро, зато рядом
+            //    с сервером видно задержку, а мёртвый узел получает метку ⛔.
             val pageNames = entries.drop(page * pageSize).take(pageSize).map { it.name }
             val measured = measureNodeDelays(pageNames, MAX_PICKER_PING_WAIT_MS)
+            if (isCancelled()) return@start
             entries = entries.map { entry ->
                 val ping = measured[entry.name]
                 when {
@@ -2594,104 +2752,124 @@ class TunnelVpnService : VpnService() {
                     else -> entry
                 }
             }
-            val pageEntries = entries.drop(page * pageSize).take(pageSize)
-
-            val rootView = RemoteViews(packageName, R.layout.notification_server_picker)
-            val subtitle = if (entries.isEmpty()) {
-                getString(R.string.server_picker_empty)
-            } else {
-                getString(
-                    R.string.server_picker_summary,
-                    okCount,
-                    blockedCount,
-                    unknownCount,
-                    page + 1,
-                    pageCount
-                )
-            }
-            rootView.setTextViewText(R.id.serverPickerTitle, getString(R.string.server_picker_title))
-            rootView.setTextViewText(R.id.serverPickerSubtitle, subtitle)
-            rootView.setViewVisibility(
-                R.id.serverPickerEmpty,
-                if (entries.isEmpty()) View.VISIBLE else View.GONE
+            publishServerPickerNotification(
+                entries, page, pageCount, okCount, blockedCount, unknownCount
             )
-
-            for (i in PICKER_ROWS.indices) {
-                val rowId = PICKER_ROWS[i]
-                val entry = pageEntries.getOrNull(i)
-                if (entry == null) {
-                    rootView.setViewVisibility(rowId, View.GONE)
-                    continue
-                }
-                val marker = when {
-                    entry.blacklisted -> "🙈 "
-                    entry.current && entry.favorite -> "▶ ⭐ "
-                    entry.current -> "▶ "
-                    entry.favorite -> "⭐ "
-                    else -> ""
-                }
-                // Мёртвому узлу метка Gemini не нужна: он всё равно не подключится.
-                // Но скрытый узел помечаем всегда: видно, почему он внизу списка.
-                val badge = when {
-                    entry.blacklisted -> ServerPickerModel.HIDDEN_BADGE
-                    entry.dead -> "⛔ не отвечает"
-                    else -> entry.badge
-                }
-                val delayStr = if (!entry.dead && entry.delay > 0) " · ${entry.delay} мс" else ""
-                rootView.setTextViewText(rowId, "$marker${entry.label} · $badge · ${entry.name}$delayStr")
-                rootView.setViewVisibility(rowId, View.VISIBLE)
-                rootView.setOnClickPendingIntent(
-                    rowId,
-                    PendingIntent.getService(
-                        this@TunnelVpnService,
-                        SERVER_ROW_REQUEST_BASE + i,
-                        Intent(this@TunnelVpnService, TunnelVpnService::class.java).apply {
-                            action = ACTION_SELECT_SERVER
-                            putExtra(EXTRA_SERVER_NAME, entry.name)
-                        },
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                    )
-                )
-            }
-
-            // «Прокрутка» страницами: ListView/ScrollView в уведомлении недоступны.
-            val hasPrev = page > 0
-            val hasNext = page < pageCount - 1
-            rootView.setViewVisibility(R.id.serverPagePrev, if (hasPrev) View.VISIBLE else View.GONE)
-            rootView.setViewVisibility(R.id.serverPageNext, if (hasNext) View.VISIBLE else View.GONE)
-            if (hasPrev) {
-                rootView.setOnClickPendingIntent(R.id.serverPagePrev, pickerPageIntent(page - 1))
-            }
-            if (hasNext) {
-                rootView.setOnClickPendingIntent(R.id.serverPageNext, pickerPageIntent(page + 1))
-            }
-            // Проверка Gemini прямо из списка: тот же полный проход, что и кнопкой в приложении.
-            rootView.setOnClickPendingIntent(R.id.serverPickerCheck, pickerCheckIntent())
-
-            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                Notification.Builder(this@TunnelVpnService, CHANNEL_ID_SERVERS)
-            } else {
-                @Suppress("DEPRECATION")
-                Notification.Builder(this@TunnelVpnService)
-            }
-
-            builder
-                .setContentTitle(getString(R.string.server_picker_title))
-                .setContentText(subtitle)
-                .setSmallIcon(R.drawable.ic_tunnel)
-                .setStyle(Notification.DecoratedCustomViewStyle())
-                .setCustomContentView(rootView)
-                // Развёрнутая шторка на Android 12+ строит вид из bigContentView:
-                // без него список серверов показывался бы только в компактном виде.
-                .setCustomBigContentView(rootView)
-                .setContentIntent(openAppPendingIntent())
-                .setAutoCancel(true)
-                .setOnlyAlertOnce(true)
-
-            // Пока собирали список, VPN могли выключить — не показываем строки мёртвого туннеля.
-            if (isCancelled()) return@start
-            manager.notify(SERVERS_NOTIFICATION_ID, builder.build())
         }
+    }
+
+    /**
+     * Публикует список серверов в шторке. Вызывается дважды: сразу с кэшированными
+     * пингами из urltest (список не ждёт сети) и после измерения задержек — тогда
+     * появляются актуальные значения и метки ⛔ у мёртвых узлов.
+     */
+    private fun publishServerPickerNotification(
+        entries: List<PickerEntry>,
+        page: Int,
+        pageCount: Int,
+        okCount: Int,
+        blockedCount: Int,
+        unknownCount: Int
+    ) {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        val pageSize = PICKER_ROWS.size
+        val pageEntries = entries.drop(page * pageSize).take(pageSize)
+
+        val rootView = RemoteViews(packageName, R.layout.notification_server_picker)
+        val subtitle = if (entries.isEmpty()) {
+            getString(R.string.server_picker_empty)
+        } else {
+            getString(
+                R.string.server_picker_summary,
+                okCount,
+                blockedCount,
+                unknownCount,
+                page + 1,
+                pageCount
+            )
+        }
+        rootView.setTextViewText(R.id.serverPickerTitle, getString(R.string.server_picker_title))
+        rootView.setTextViewText(R.id.serverPickerSubtitle, subtitle)
+        rootView.setViewVisibility(
+            R.id.serverPickerEmpty,
+            if (entries.isEmpty()) View.VISIBLE else View.GONE
+        )
+
+        for (i in PICKER_ROWS.indices) {
+            val rowId = PICKER_ROWS[i]
+            val entry = pageEntries.getOrNull(i)
+            if (entry == null) {
+                rootView.setViewVisibility(rowId, View.GONE)
+                continue
+            }
+            val marker = when {
+                entry.blacklisted -> "🙈 "
+                entry.current && entry.favorite -> "▶ ⭐ "
+                entry.current -> "▶ "
+                entry.favorite -> "⭐ "
+                else -> ""
+            }
+            // Мёртвому узлу метка Gemini не нужна: он всё равно не подключится.
+            // Но скрытый узел помечаем всегда: видно, почему он внизу списка.
+            val badge = when {
+                entry.blacklisted -> ServerPickerModel.HIDDEN_BADGE
+                entry.dead -> "⛔ не отвечает"
+                else -> entry.badge
+            }
+            val delayStr = if (!entry.dead && entry.delay > 0) " · ${entry.delay} мс" else ""
+            rootView.setTextViewText(rowId, "$marker${entry.label} · $badge · ${entry.name}$delayStr")
+            rootView.setViewVisibility(rowId, View.VISIBLE)
+            rootView.setOnClickPendingIntent(
+                rowId,
+                PendingIntent.getService(
+                    this@TunnelVpnService,
+                    SERVER_ROW_REQUEST_BASE + i,
+                    Intent(this@TunnelVpnService, TunnelVpnService::class.java).apply {
+                        action = ACTION_SELECT_SERVER
+                        putExtra(EXTRA_SERVER_NAME, entry.name)
+                    },
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+            )
+        }
+
+        // «Прокрутка» страницами: ListView/ScrollView в уведомлении недоступны.
+        val hasPrev = page > 0
+        val hasNext = page < pageCount - 1
+        rootView.setViewVisibility(R.id.serverPagePrev, if (hasPrev) View.VISIBLE else View.GONE)
+        rootView.setViewVisibility(R.id.serverPageNext, if (hasNext) View.VISIBLE else View.GONE)
+        if (hasPrev) {
+            rootView.setOnClickPendingIntent(R.id.serverPagePrev, pickerPageIntent(page - 1))
+        }
+        if (hasNext) {
+            rootView.setOnClickPendingIntent(R.id.serverPageNext, pickerPageIntent(page + 1))
+        }
+        // Проверка Gemini прямо из списка: тот же полный проход, что и кнопкой в приложении.
+        rootView.setOnClickPendingIntent(R.id.serverPickerCheck, pickerCheckIntent())
+
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this@TunnelVpnService, CHANNEL_ID_SERVERS)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this@TunnelVpnService)
+        }
+
+        builder
+            .setContentTitle(getString(R.string.server_picker_title))
+            .setContentText(subtitle)
+            .setSmallIcon(R.drawable.ic_tunnel)
+            .setStyle(Notification.DecoratedCustomViewStyle())
+            .setCustomContentView(rootView)
+            // Развёрнутая шторка на Android 12+ строит вид из bigContentView:
+            // без него список серверов показывался бы только в компактном виде.
+            .setCustomBigContentView(rootView)
+            .setContentIntent(openAppPendingIntent())
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+
+        // Пока собирали список, VPN могли выключить — не показываем строки мёртвого туннеля.
+        if (isCancelled()) return
+        manager.notify(SERVERS_NOTIFICATION_ID, builder.build())
     }
 
     /** Один сервер в списке шторки. */
@@ -2775,6 +2953,11 @@ class TunnelVpnService : VpnService() {
      * звезда в списке серверов ставится каждой строке, а при старте выбирается первая.
      */
     private fun toggleFavoriteCurrentNode() {
+        if (!isRunning) {
+            // Звезда из старого уведомления: сервис держать незачем.
+            stopSelf()
+            return
+        }
         Thread {
             try {
                 val proxies = clashProxies() ?: run {
@@ -2788,26 +2971,28 @@ class TunnelVpnService : VpnService() {
                 }
 
                 val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                val favorites = favoriteNodes(prefs)
-                val updated = NodeSelection.toggle(favorites, current)
-                val starred = current in updated
-                val editor = prefs.edit()
-                    .putString(KEY_FAVORITE_NODES, NodeSelection.serializeSet(updated))
-                    .remove(KEY_FAVORITE_NODE)
-                if (starred) {
-                    // Скрытый узел не может быть избранным: звезда снимает 🙈.
-                    val blacklisted = getBlacklistedNodes() - current
-                    editor.putString(KEY_BLACKLISTED_NODES, NodeSelection.serializeSet(blacklisted))
-                    editor.putString(NodeSelection.KEY_LAST_NODE, current)
+                // Избранное и чёрный список правим под одним замком: иначе параллельное
+                // «скрыть»/«звезда» затирало только что записанный список.
+                val starred = synchronized(nodeListLock) {
+                    val updated = NodeSelection.toggle(favoriteNodes(prefs), current)
+                    val nowStarred = current in updated
+                    val editor = prefs.edit()
+                        .putString(KEY_FAVORITE_NODES, NodeSelection.serializeSet(updated))
+                        .remove(KEY_FAVORITE_NODE)
+                    if (nowStarred) {
+                        // Скрытый узел не может быть избранным: звезда снимает 🙈.
+                        val blacklisted = getBlacklistedNodes() - current
+                        editor.putString(KEY_BLACKLISTED_NODES, NodeSelection.serializeSet(blacklisted))
+                        editor.putString(NodeSelection.KEY_LAST_NODE, current)
+                    }
+                    editor.apply()
+                    nowStarred
                 }
-                editor.apply()
 
-                if (starred) {
-                    val text = if (lastNotifText.startsWith("★ ")) lastNotifText else "★ $lastNotifText"
-                    startForegroundNotification(text)
-                } else {
-                    startForegroundNotification(lastNotifText.removePrefix("★ "))
-                }
+                // Текст уведомления обновляем через updateForegroundNotification:
+                // notify() должен идти на Main Thread.
+                val base = lastNotifText.removePrefix("★ ")
+                updateForegroundNotification(if (starred) "★ $base" else base)
                 toast(if (starred) "⭐ В избранном: $current" else "Убрано из избранного: $current")
                 refreshPickerIfVisible()
             } catch (e: Exception) {
@@ -2822,12 +3007,6 @@ class TunnelVpnService : VpnService() {
     /** Строка статуса без скорости: пишет поток монитора, читают рабочие потоки. */
     @Volatile
     private var baseNotifLine: String = "Туннель активен"
-
-    private fun formatSpeed(bytesPerSec: Long): String {
-        val kb = bytesPerSec / 1024.0
-        return if (kb >= 1024.0) String.format("%.1f МБ/с", kb / 1024.0)
-        else String.format("%.0f КБ/с", kb)
-    }
 
     private fun isAdBlockDnsEnabled(): Boolean =
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_ADBLOCK_DNS, false)
@@ -2955,53 +3134,59 @@ class TunnelVpnService : VpnService() {
                     }
                     prevDown = down
                     prevUp = up
+
+                    // Автостоп «нет трафика»: считаем тем же тиком монитора, без
+                    // отдельного будильника каждые 30 секунд.
+                    if (getStopMode() == MODE_IDLE) {
+                        val total = up + down
+                        if (lastTrafficBytes >= 0L && total == lastTrafficBytes) {
+                            if (idleSinceMs == 0L) {
+                                idleSinceMs = now
+                            } else if (now - idleSinceMs >= IDLE_TIMEOUT_MS) {
+                                AppLog.i(TAG, "Нет трафика более 3 минут, останавливаем VPN")
+                                mainHandler.post { stopTunnel() }
+                                break
+                            }
+                        } else {
+                            lastTrafficBytes = total
+                            idleSinceMs = 0L
+                        }
+                    } else {
+                        lastTrafficBytes = -1L
+                        idleSinceMs = 0L
+                    }
                 } else {
                     // Clash API недоступен — не показываем «замороженную» скорость.
                     lastRxRate = -1
                     lastTxRate = -1
+                    lastTrafficBytes = -1L
+                    idleSinceMs = 0L
                 }
 
+                // В простое пинг реже: не будим радиомодуль каждые 15 секунд.
+                val hasTraffic = lastRxRate > 0L || lastTxRate > 0L
+                val pingEveryTicks = if (hasTraffic) 5 else 20
                 tick++
                 // Во время скана Gemini узел переключается сам: пинг через «proxy»
                 // давал бы ложные провалы и лишние автопереключения.
                 if (geminiScanActive) {
                     failCount = 0
-                } else if (tick % 5 == 0 && screenOn) {
-                    var conn: HttpURLConnection? = null
-                    try {
-                        // Прямое соединение с Clash API: системный прокси не должен
-                        // перехватывать запрос к 127.0.0.1:9090.
-                        val connection = openClashConnection(
-                            "/proxies/proxy/delay?timeout=3000" +
-                                "&url=http://www.gstatic.com/generate_204"
-                        ).apply {
-                            connectTimeout = 3500
-                            readTimeout = 3500
-                            clashAuthorization(this)
-                        }
-                        conn = connection
-                        if (connection.responseCode == 200) {
-                            val body = connection.inputStream.bufferedReader().use { it.readText() }
-                            lastPingMs = org.json.JSONObject(body).optInt("delay", -1)
-                            failCount = 0
-                        } else {
-                            failCount++
-                        }
-                    } catch (_: Exception) {
+                } else if (tick % pingEveryTicks == 0 && screenOn) {
+                    val delay = clashDelay("proxy", timeoutMs = 3_000)
+                    if (delay > 0) {
+                        lastPingMs = delay
+                        failCount = 0
+                    } else {
                         failCount++
-                    } finally {
-                        conn?.disconnect()
                     }
 
                     if (failCount >= 2) {
                         failCount = 0
                         lastPingMs = -1
                         if (hasPhysicalInternet()) {
-                            try {
-                                startService(Intent(this, TunnelVpnService::class.java).apply {
-                                    action = ACTION_SWITCH_SERVER
-                                })
-                            } catch (_: Exception) {}
+                            // Переключение — на Main Thread: так оно не гоняется
+                            // с ACTION_SWITCH_SERVER из шторки и виджета.
+                            mainHandler.post { switchToNextServer(manual = false) }
                         } else {
                             // Сеть только что переключилась (Wi-Fi ↔ 4G): сервер не виноват,
                             // после восстановления связи пинги сами пойдут снова.
@@ -3026,8 +3211,8 @@ class TunnelVpnService : VpnService() {
                 }
 
                 val pingStr = if (lastPingMs > 0) " | ${lastPingMs} мс" else ""
-                val rxStr = if (lastRxRate >= 0) formatSpeed(lastRxRate) else "—"
-                val txStr = if (lastTxRate >= 0) formatSpeed(lastTxRate) else "—"
+                val rxStr = TunnelState.formatSpeed(lastRxRate)
+                val txStr = TunnelState.formatSpeed(lastTxRate)
                 val statsLine = "↓ $rxStr ↑ $txStr$pingStr"
                 val base = lastNotifText.substringBefore("\n")
                 if (base.isNotEmpty() && !base.startsWith("↓ ")) {
@@ -3036,7 +3221,7 @@ class TunnelVpnService : VpnService() {
                 // Не перерисовываем уведомление, если строка не изменилась.
                 val newText = "$baseNotifLine\n$statsLine"
                 if (newText != lastNotifText) {
-                    startForegroundNotification(newText)
+                    updateForegroundNotification(newText)
                 }
             }
         }
@@ -3054,36 +3239,19 @@ class TunnelVpnService : VpnService() {
      *
      * При смене Wi-Fi ↔ 4G IP-адрес пропадает на секунды, пинг через туннель падает,
      * и раньше это выглядело как «сервер умер» — VPN переключал узел и рвал соединения.
-     * Перед автопереключением проверяем, что под VPN действительно есть живая сеть:
-     * [NetworkCapabilities.NET_CAPABILITY_INTERNET] + [NetworkCapabilities.NET_CAPABILITY_NOT_VPN]
-     * (то есть не сам VPN) и на API 23+ [NetworkCapabilities.NET_CAPABILITY_VALIDATED].
+     * Перед автопереключением проверяем, что под VPN действительно есть живая сеть.
      *
-     * Смотрим все сети, а не `activeNetwork`: пока VPN поднят, активной сетью как раз
-     * является VPN, у которой нет NOT_VPN.
+     * Смотрим не `activeNetwork` (пока VPN поднят, активной сетью является сам VPN),
+     * а набор физических сетей из [physicalNetworkCallback]. `VALIDATED` — сеть реально
+     * выходит в интернет. Если колбэк только зарегистрировался и `VALIDATED` ещё не пришёл,
+     * считаем сеть живой: лучше пропустить одно переключение, чем счесть туннель мёртвым.
      */
     private fun hasPhysicalInternet(): Boolean {
-        val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
-        val networks = try {
-            cm.allNetworks
-        } catch (_: Exception) {
-            return false
-        }
-        for (network in networks) {
-            val caps = try {
-                cm.getNetworkCapabilities(network)
-            } catch (_: Exception) {
-                null
-            } ?: continue
-            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
-            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
-                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-            ) {
-                continue
-            }
+        val networks = physicalNetworks.values
+        if (networks.any { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) }) {
             return true
         }
-        return false
+        return networks.isNotEmpty()
     }
 }
 
