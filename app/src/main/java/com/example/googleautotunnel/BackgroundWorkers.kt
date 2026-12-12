@@ -57,6 +57,17 @@ class BackgroundWorkers(
         }
     }
 
+    /**
+     * Прерывает поток одного слота, не трогая остальные работы.
+     * Так «Стоп скан» гасит только проверку Gemini и не ломает переключение сервера.
+     */
+    fun cancel(name: String) {
+        val thread = synchronized(lock) { threads.remove(name) }
+        if (thread != null && thread !== Thread.currentThread()) {
+            thread.interrupt()
+        }
+    }
+
     /** Имена занятых слотов (для логов и тестов). */
     fun activeNames(): Set<String> = synchronized(lock) { threads.keys.toSet() }
 

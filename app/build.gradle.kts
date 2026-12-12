@@ -52,6 +52,11 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
+    // Экраны приложения — три вкладки BottomNavigationView вместо одной длинной ленты.
+    // fragment-ktx даёт supportFragmentManager.commit { } и viewLifecycleOwner.lifecycleScope.
+    implementation("androidx.fragment:fragment-ktx:1.8.2")
+    // Список серверов — RecyclerView + ListAdapter/DiffUtil: 80 строк больше не пересоздаются.
+    implementation("androidx.recyclerview:recyclerview:1.3.2")
     // Живое состояние туннеля (TunnelState): плитка/виджет/ярлык Gemini подписаны на StateFlow,
     // а не опрашивают флаги сервиса по таймеру. lifecycle-runtime-ktx даёт lifecycleScope.
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")

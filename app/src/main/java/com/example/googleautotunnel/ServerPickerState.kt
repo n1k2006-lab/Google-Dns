@@ -60,6 +60,19 @@ class ServerPickerState {
 
     fun isLoaded(): Boolean = synchronized(lock) { loaded }
 
+    /**
+     * Сбрасывает список после «Обновить базу»: узлы перезагрузятся, когда туннель
+     * поднимется заново. Избранное, чёрный список и кэш стран не трогаем.
+     */
+    fun clear() {
+        synchronized(lock) {
+            servers = emptyList()
+            dead = emptySet()
+            current = ""
+            loaded = false
+        }
+    }
+
     fun isEmpty(): Boolean = synchronized(lock) { servers.isEmpty() }
 
     fun size(): Int = synchronized(lock) { servers.size }

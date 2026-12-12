@@ -1,0 +1,314 @@
+<?xml version="1.0" encoding="utf-8"?>
+<androidx.core.widget.NestedScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Настройки"
+            android:textSize="22sp"
+            android:textStyle="bold" />
+
+        <!-- Движок. -->
+        <com.google.android.material.card.MaterialCardView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            app:cardCornerRadius="16dp"
+            app:cardElevation="1dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    style="@style/CardTitle"
+                    android:text="Движок" />
+
+                <RadioGroup
+                    android:id="@+id/modeGroup"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:orientation="vertical">
+
+                    <com.google.android.material.radiobutton.MaterialRadioButton
+                        android:id="@+id/rbBuiltin"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Встроенный VPN (sing-box)" />
+
+                    <com.google.android.material.radiobutton.MaterialRadioButton
+                        android:id="@+id/rbV2rayNg"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Контроллер v2rayNG (должен быть установлен)" />
+                </RadioGroup>
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- Приложения в туннеле: выбор галочками + краткий счётчик. -->
+        <com.google.android.material.card.MaterialCardView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            app:cardCornerRadius="16dp"
+            app:cardElevation="1dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    style="@style/CardTitle"
+                    android:text="Приложения в туннеле" />
+
+                <TextView
+                    android:id="@+id/appsSummary"
+                    style="@style/CardHint"
+                    android:text="Выбрано приложений: 0" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/pickAppsButton"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="Выбрать приложения (галочками)" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+        <!-- Подписки: поле ссылок + сводка узлов. -->
+        <com.google.android.material.card.MaterialCardView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            app:cardCornerRadius="16dp"
+            app:cardElevation="1dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    style="@style/CardTitle"
+                    android:text="Подписки" />
+
+                <com.google.android.material.textfield.TextInputLayout
+                    style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:hint="Подписки: по одной ссылке в строке">
+
+                    <com.google.android.material.textfield.TextInputEditText
+                        android:id="@+id/proxyInput"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="top|start"
+                        android:inputType="textMultiLine|textNoSuggestions"
+                        android:minLines="2"
+                        android:textSize="14sp" />
+                </com.google.android.material.textfield.TextInputLayout>
+
+                <TextView
+                    android:id="@+id/subscriptionSummary"
+                    style="@style/CardHint"
+                    android:text="Подписок: 0 · узлов в кэше проверок: 0" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/saveButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="СОХРАНИТЬ НАСТРОЙКИ" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+        <!-- Автоотключение VPN: режим + задержка AppMonitorService. -->
+        <com.google.android.material.card.MaterialCardView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            app:cardCornerRadius="16dp"
+            app:cardElevation="1dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    style="@style/CardTitle"
+                    android:text="Автоотключение VPN" />
+
+                <RadioGroup
+                    android:id="@+id/stopModeGroup"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:orientation="vertical">
+
+                    <com.google.android.material.radiobutton.MaterialRadioButton
+                        android:id="@+id/rbStopScreenOff"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="При блокировке экрана (60 сек)" />
+
+                    <com.google.android.material.radiobutton.MaterialRadioButton
+                        android:id="@+id/rbStopIdle"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="При простое трафика (3 мин)" />
+
+                    <com.google.android.material.radiobutton.MaterialRadioButton
+                        android:id="@+id/rbStopManual"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Только вручную (кнопка в шторке)" />
+                </RadioGroup>
+
+                <TextView
+                    style="@style/CardHint"
+                    android:text="Выключать VPN после ухода из приложения:" />
+
+                <com.google.android.material.chip.ChipGroup
+                    android:id="@+id/monitorDelayGroup"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    app:selectionRequired="true"
+                    app:singleLine="true"
+                    app:singleSelection="true">
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipDelay5"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="5 сек" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipDelay15"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="15 сек" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipDelay30"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="30 сек" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipDelay60"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="60 сек" />
+                </com.google.android.material.chip.ChipGroup>
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- Опции серверов. -->
+        <com.google.android.material.card.MaterialCardView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            app:cardCornerRadius="16dp"
+            app:cardElevation="1dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    style="@style/CardTitle"
+                    android:text="Опции" />
+
+                <com.google.android.material.checkbox.MaterialCheckBox
+                    android:id="@+id/pinNodeCheckBox"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="🔒 Закрепить сервер (не переключать автоматически)" />
+
+                <com.google.android.material.checkbox.MaterialCheckBox
+                    android:id="@+id/adBlockCheckBox"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Блокировка рекламы (AdGuard DNS)" />
+
+                <TextView
+                    style="@style/CardHint"
+                    android:text="Проверка Gemini включена всегда: приложение открывает страницу gemini.google.com через каждый сервер и оставляет метки ✅ / 🚫. Если Gemini здесь не работает — сервер меняется сам." />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+        <!-- Система: разрешения, бэкап настроек и логи. -->
+        <com.google.android.material.card.MaterialCardView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            app:cardCornerRadius="16dp"
+            app:cardElevation="1dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    style="@style/CardTitle"
+                    android:text="Система" />
+
+                <TextView
+                    android:id="@+id/permissionsStatus"
+                    style="@style/CardHint"
+                    android:text="Спецвозможности: ВЫКЛ · VPN-разрешение: НЕТ" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/permissionsButton"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="Разрешения" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/backupButton"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="ЭКСПОРТ / ИМПОРТ НАСТРОЕК (JSON)" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/logsButton"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="ПОДЕЛИТЬСЯ ЛОГАМИ" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+    </LinearLayout>
+</androidx.core.widget.NestedScrollView>

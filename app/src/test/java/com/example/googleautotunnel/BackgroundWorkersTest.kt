@@ -107,6 +107,51 @@ class BackgroundWorkersTest {
     }
 
     @Test
+    fun cancelOneSlotLeavesOtherWorkersRunning() {
+        val workers = BackgroundWorkers()
+        val scanStarted = CountDownLatch(1)
+        val scanStopped = CountDownLatch(1)
+        val scanInterrupted = AtomicBoolean(false)
+        val switchStarted = CountDownLatch(1)
+        val switchFinished = CountDownLatch(1)
+        val switchInterrupted = AtomicBoolean(false)
+
+        workers.start("scanThread") {
+            scanStarted.countDown()
+            try {
+                Thread.sleep(10_000L)
+            } catch (_: InterruptedException) {
+                scanInterrupted.set(true)
+            } finally {
+                scanStopped.countDown()
+            }
+        }
+        workers.start("switchThread") {
+            switchStarted.countDown()
+            try {
+                Thread.sleep(300L)
+            } catch (_: InterruptedException) {
+                switchInterrupted.set(true)
+            } finally {
+                switchFinished.countDown()
+            }
+        }
+
+        assertTrue(scanStarted.await(2, TimeUnit.SECONDS))
+        assertTrue(switchStarted.await(2, TimeUnit.SECONDS))
+
+        // «Стоп скан» должен прервать только скан.
+        workers.cancel("scanThread")
+
+        assertTrue("скан должен выйти по прерыванию", scanStopped.await(2, TimeUnit.SECONDS))
+        assertTrue(scanInterrupted.get())
+        assertFalse(workers.isActive("scanThread"))
+        assertTrue(workers.isActive("switchThread"))
+        assertTrue("смена сервера должна доработать", switchFinished.await(2, TimeUnit.SECONDS))
+        assertFalse("смена сервера не должна быть прервана", switchInterrupted.get())
+    }
+
+    @Test
     fun cancelAllWithoutWorkersIsNoOp() {
         val workers = BackgroundWorkers()
 

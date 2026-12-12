@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Цвета состояния туннеля: карточка Вкл/Выкл и подписи. -->
+    <color name="state_running">#1B5E20</color>
+    <color name="state_running_container">#E6F4EA</color>
+    <color name="state_starting">#8A5A00</color>
+    <color name="state_starting_container">#FFF4E5</color>
+    <color name="state_stopped">#3C4043</color>
+    <color name="state_stopped_container">#F1F3F4</color>
+
+    <!-- Пинг узла в списке серверов. -->
+    <color name="ping_fast">#2E7D32</color>
+    <color name="ping_medium">#F9A825</color>
+    <color name="ping_slow">#C62828</color>
+</resources>

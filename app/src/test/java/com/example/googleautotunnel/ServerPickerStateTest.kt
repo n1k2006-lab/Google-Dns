@@ -117,6 +117,20 @@ class ServerPickerStateTest {
     }
 
     @Test
+    fun clearDropsServersButKeepsFavorites() {
+        val state = ServerPickerState()
+        state.setServers(listOf(server("DE-0", 10)))
+        state.setFavorites(setOf("DE-0"))
+        state.markLoaded()
+
+        state.clear()
+
+        assertTrue("список должен опустеть", state.isEmpty())
+        assertFalse("после сброса базу нужно загрузить заново", state.isLoaded())
+        assertEquals("избранное переживает «Обновить базу»", setOf("DE-0"), state.favorites())
+    }
+
+    @Test
     fun concurrentReadersNeverSeePartialState() {
         val state = ServerPickerState()
         val writers = 4

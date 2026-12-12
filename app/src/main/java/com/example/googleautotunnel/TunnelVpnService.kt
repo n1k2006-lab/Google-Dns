@@ -69,6 +69,8 @@ class TunnelVpnService : VpnService() {
         /** Полный проход «ПРОВЕРИТЬ GEMINI»: проверить каждый сервер и оставить метки в списке. */
         const val EXTRA_SWEEP_ALL = "sweep_all"
         const val ACTION_TRUST_NODE = "com.example.googleautotunnel.TRUST_NODE"
+        /** «Стоп скан»: прервать идущую проверку Gemini, не выключая туннель. */
+        const val ACTION_CANCEL_SCAN = "com.example.googleautotunnel.CANCEL_SCAN"
 
         const val PREFS_NAME = "tunnel_prefs"
         const val KEY_STOP_MODE = "stop_mode"
@@ -340,6 +342,7 @@ class TunnelVpnService : VpnService() {
                 sweepAll = intent.getBooleanExtra(EXTRA_SWEEP_ALL, false)
             )
             ACTION_TRUST_NODE -> trustNodeAsync(intent.getStringExtra(EXTRA_SERVER_NAME))
+            ACTION_CANCEL_SCAN -> cancelGeminiScan()
             ACTION_PIN_NODE -> pinCurrentNode()
             ACTION_TOGGLE_FAVORITE -> toggleFavoriteCurrentNode()
             ACTION_TOGGLE_BLACKLIST -> toggleBlacklistAsync(intent.getStringExtra(EXTRA_SERVER_NAME))
@@ -1323,6 +1326,27 @@ class TunnelVpnService : VpnService() {
                 TunnelState.scanFinished()
             }
         }
+    }
+
+    /**
+     * «Стоп скан»: прерываем только поток проверки, туннель продолжает работать.
+     *
+     * Скан спрашивает отмену через [WorkCancellation] (поток прерван), поэтому после
+     * возврата из метода новые пробы не начинаются, а прогресс в UI сразу гаснет
+     * ([TunnelState.scanFinished]) — не нужно ждать, пока поток выйдет из сети.
+     */
+    private fun cancelGeminiScan() {
+        if (!geminiScanActive) {
+            toast("Проверка Gemini не запущена")
+            return
+        }
+        workers.cancel(WORKER_SCAN)
+        geminiScanActive = false
+        TunnelState.scanFinished()
+        if (isRunning) {
+            startForegroundNotification(nodeStatusText("Проверка Gemini остановлена"))
+        }
+        toast("Проверка Gemini остановлена")
     }
 
     /**
