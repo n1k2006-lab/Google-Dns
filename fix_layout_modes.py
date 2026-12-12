@@ -5,6 +5,8 @@
 # по тексту. Проверки согласованности констант TunnelVpnService и списка серверов в
 # шторке уведомлений сохранены.
 # Скрипт ничего не изменяет, только проверяет согласованность констант и элементов UI.
+# Инварианты проверок Gemini смотрят в GeminiScanner.kt: логика скана вынесена из
+# сервиса, но сами требования (probe-селектор, дедлайн, отчёты, «Стоп скан») сохранены.
 
 import os
 
@@ -35,9 +37,13 @@ service = read_text(service_path)
 # в новые файлы, а не ослабляются. `tunnel_code` — всё «ядро туннеля» целиком.
 notifications_path = f"{BASE}/TunnelNotificationController.kt"
 platform_adapter_path = f"{BASE}/LibboxPlatformAdapter.kt"
+gemini_scanner_path = f"{BASE}/GeminiScanner.kt"
 notifications_code = read_text(notifications_path)
 platform_adapter_code = read_text(platform_adapter_path)
-tunnel_code = "\n".join((service, notifications_code, platform_adapter_code))
+# Проверки Gemini вынесены из сервиса: инварианты скана смотрят в GeminiScanner,
+# а не ослабляются. `tunnel_code` — всё «ядро туннеля» целиком.
+gemini_scanner_code = read_text(gemini_scanner_path)
+tunnel_code = "\n".join((service, notifications_code, platform_adapter_code, gemini_scanner_code))
 home_code = read_text(home_path)
 servers_code = read_text(servers_path)
 settings_code = read_text(settings_path)
@@ -438,8 +444,9 @@ assert "fun cancelServerPicker(" in notifications_code, \
     "Список серверов в шторке закрывается через TunnelNotificationController"
 assert "server_picker_summary" in read_text("app/src/main/res/values/strings.xml"), \
     "Нет сводки проверки для шторки"
-assert "verificationSummary" in service, "В строке уведомления нет сводки проверок"
-assert "refreshPickerIfVisible" in service, \
+assert "formatVerificationSummary(loadCountryCache()" in gemini_scanner_code, \
+    "В строке уведомления нет сводки проверок"
+assert "refreshPickerIfVisible" in service and "refreshPickerIfVisible" in gemini_scanner_code, \
     "Метки в шторке не обновляются сами после проверки"
 
 assert not os.path.exists(f"{BASE}/ServerPickerService.kt"), \
@@ -464,49 +471,63 @@ assert "TunnelVpnService.ACTION_VERIFY_GEMINI" in servers_code, \
 assert "const val EXTRA_SWEEP_ALL" in service, "Нет полного прохода по серверам (EXTRA_SWEEP_ALL)"
 assert "TunnelVpnService.EXTRA_SWEEP_ALL" in servers_code, \
     "Экран серверов не просит полный проход"
-assert "private fun runGeminiScan(sweepAll: Boolean" in service, \
+assert "private fun runGeminiScan(sweepAll: Boolean" in gemini_scanner_code, \
     "Скан должен уметь проверять все серверы, а не только до первого рабочего"
-assert "notifySweepProgress" in service, "Нет прогресса проверки всех серверов в шторке"
+assert "notifySweepProgress" in gemini_scanner_code, \
+    "Нет прогресса проверки всех серверов в шторке"
 assert "Проверить Gemini" in servers_layout, "Кнопка должна называться «Проверить Gemini»"
 assert "ПРОВЕРИТЬ РЕГИОН" not in all_layouts, "Кнопки «ПРОВЕРИТЬ РЕГИОН» больше нет"
 for removed_id in ("geminiOnlyCheckBox", "geminiStrictCheckBox", "geminiPageCheckCheckBox"):
     assert removed_id not in all_layouts, f"Галочки региона убраны: {removed_id}"
     assert removed_id not in ui_code, f"Интерфейс всё ещё использует {removed_id}"
-# Поведение жёстко включено: галочки больше не могут отключить проверки.
-assert "private fun isGeminiOnlyEnabled(): Boolean = true" in service, \
-    "Проверка Gemini должна быть включена всегда"
-assert "private fun isStrictMode(): Boolean = true" in service, \
-    "Авто-переключение сервера должно быть включено всегда"
-assert "private fun isGeminiPageCheckEnabled(): Boolean = true" in service, \
+# Поведение жёстко включено: заглушек-переключателей больше нет — сканер проверяет
+# страницу Gemini и регион безусловно, а ключи старых версий никто не читает.
+for removed_toggle in ("isGeminiOnlyEnabled", "isStrictMode", "isGeminiPageCheckEnabled"):
+    assert removed_toggle not in service and removed_toggle not in gemini_scanner_code, \
+        f"Заглушка {removed_toggle} больше не нужна: проверка Gemini включена всегда"
+assert "fetchGeminiVerdict(GeminiProbe.PAGE_URL)" in gemini_scanner_code, \
     "Страница gemini.google.com проверяется всегда"
 for forbidden in (
     "getBoolean(KEY_GEMINI_ONLY",
     "getBoolean(KEY_GEMINI_STRICT",
     "getBoolean(KEY_GEMINI_PAGE_CHECK",
 ):
-    assert forbidden not in service, \
+    assert forbidden not in service and forbidden not in gemini_scanner_code, \
         f"{forbidden}: проверки Gemini больше не выключаются настройкой"
-# Константы остаются: их читают JSON-бэкапы старых версий.
-for const in ("KEY_GEMINI_ONLY", "KEY_GEMINI_STRICT", "KEY_GEMINI_PAGE_CHECK"):
-    assert f"const val {const}" in service, f"В TunnelVpnService нет {const}"
+for legacy_key in ("gemini_only", "gemini_strict", "gemini_page_check"):
+    assert legacy_key not in service and legacy_key not in gemini_scanner_code, \
+        f"Настройка {legacy_key} больше не управляет проверками Gemini"
 assert "const val ACTION_TRUST_NODE" in service, "Нет действия «Gemini здесь работает»"
 assert "TunnelVpnService.ACTION_TRUST_NODE" in server_ui_code, \
     "Экран серверов не отправляет ACTION_TRUST_NODE"
 assert "ACTION_TRUST_NODE" in server_ui_code and "EXTRA_SERVER_NAME" in server_ui_code, \
     "Нельзя доверять выбранному серверу из списка"
-assert "private fun probeNodeState(" in service, "Нет комбинированной проверки узла (страница + гео)"
-assert "private fun fetchGeminiVerdict(" in service, "Нет запроса к gemini.google.com"
-assert "GeminiProbe.verdict(" in service, "Не используется правило разбора ответа Gemini"
-assert "GeminiProbe.decide(" in service, "Вердикт должен браться из страницы Gemini, гео-IP — резерв"
-assert "startGeminiHealthWatch" in service, "Нет фоновой перепроверки страницы Gemini (health-watch)"
+assert "private fun probeNodeState(" in gemini_scanner_code, \
+    "Нет комбинированной проверки узла (страница + гео)"
+assert "private fun fetchGeminiVerdict(" in gemini_scanner_code, \
+    "Нет запроса к gemini.google.com"
+assert "GeminiProbe.verdict(" in gemini_scanner_code, \
+    "Не используется правило разбора ответа Gemini"
+assert "GeminiProbe.decide(" in gemini_scanner_code, \
+    "Вердикт должен браться из страницы Gemini, гео-IP — резерв"
+assert "fun startHealthWatch()" in gemini_scanner_code, \
+    "Нет фоновой перепроверки страницы Gemini (health-watch)"
+assert "geminiScanner.startHealthWatch()" in service, \
+    "health-watch не запускается при старте туннеля"
 assert "⛔ не отвечает" in helper_code, "Нет метки для узла без пинга"
 assert "triggerAutoPing" in servers_code, "Пинг должен считаться сразу при загрузке списка"
 assert "NodeStatusView.badge(" in helper_code, "Нет меток статуса ✅/🚫/❔"
-assert "private fun verifyGeminiAsync(" in service, "Нет автоподбора Gemini-совместимого узла"
-assert "private fun probeExitCountry(" in service, "Нет проверки реальной страны выхода"
-assert "clashApi.measureDelays(" in service, "Нет предварительного отсева мёртвых узлов"
-assert "GEMINI_SCAN_BUDGET_MS" in service, "Нет лимита времени на скан регионов"
-assert "reportGeminiFailure" in service, "Нет понятного отчёта, почему регион не найден"
+assert "fun verifyGeminiAsync(" in gemini_scanner_code and \
+    "geminiScanner.verifyGeminiAsync(" in service, \
+    "Нет автоподбора Gemini-совместимого узла"
+assert "private fun probeExitCountry(" in gemini_scanner_code, \
+    "Нет проверки реальной страны выхода"
+assert "clashApi.measureDelays(" in gemini_scanner_code, \
+    "Нет предварительного отсева мёртвых узлов"
+assert "GEMINI_SCAN_BUDGET_MS" in gemini_scanner_code, \
+    "Нет лимита времени на скан регионов"
+assert "reportGeminiFailure" in gemini_scanner_code, \
+    "Нет понятного отчёта, почему регион не найден"
 for path in (
     "GeminiProbe.kt",
     "NodeStatusView.kt",
@@ -522,6 +543,7 @@ for path in (
     "NodeSelection.kt",
     "TunnelNotificationController.kt",
     "LibboxPlatformAdapter.kt",
+    "GeminiScanner.kt",
 ):
     assert os.path.exists(f"{BASE}/{path}"), f"Нет {path}"
 for path in (
@@ -539,6 +561,7 @@ for path in (
     "AppPresetsTest.kt",
     "TunnelNotificationControllerTest.kt",
     "LibboxPlatformAdapterTest.kt",
+    "GeminiScannerTest.kt",
 ):
     assert os.path.exists(f"app/src/test/java/com/example/googleautotunnel/{path}"), \
         f"Нет тестов {path}"
@@ -560,9 +583,10 @@ assert "!isFresh(entry, now) && !isTrusted(entry, now)" in cache_code, \
     "serialize() не должен выбрасывать доверенные записи раньше TRUSTED_TTL_MS"
 assert "trusted = isTrusted(previous, now)" in cache_code, \
     "put() обязан сохранять флаг trusted при повторной проверке"
-assert "pageBlocked = verdict == GeminiProbe.Verdict.BLOCKED" in service, \
+assert "pageBlocked = verdict == GeminiProbe.Verdict.BLOCKED" in gemini_scanner_code, \
     "pageBlocked ставится только по ответу страницы Gemini"
-assert "verdict == GeminiProbe.Verdict.BLOCKED ||" not in service, \
+assert "verdict == GeminiProbe.Verdict.BLOCKED ||" not in gemini_scanner_code and \
+    "verdict == GeminiProbe.Verdict.BLOCKED ||" not in service, \
     "Гео-IP нельзя кэшировать как подтверждённую блокировку страницы"
 status_view = read_text(f"{BASE}/NodeStatusView.kt")
 assert "byPage" in status_view and "по гео-IP" in status_view, \
@@ -578,16 +602,19 @@ assert "sameSourceList" in read_text(f"{BASE}/SubscriptionParser.kt"), \
 
 # --- Имя узла в Clash API кодируется как сегмент пути (пробел = %20, не '+') ---
 for path in (main_path, service_path, home_path, servers_path, settings_path,
-             adapter_path, helper_path, notifications_path, platform_adapter_path):
+             adapter_path, helper_path, notifications_path, platform_adapter_path,
+             gemini_scanner_path):
     assert "URLEncoder.encode(" not in read_text(path), \
         f"{path}: используйте ClashApiPath.encodeSegment вместо URLEncoder.encode"
 client_code = read_text(f"{BASE}/ClashApiClient.kt")
 assert "ClashApiPath.encodeSegment" in client_code, "Пинги узлов без кодирования пути"
 
 # --- Дедлайн скана доходит до сетевых проб ---
-assert "ProbeBudget.canProbe" in service, "Сетевые пробы должны учитывать дедлайн скана"
-assert "probeExitCountry(deadlineMs" in service, "probeExitCountry должен принимать дедлайн"
-assert "probeNodeState(candidate.name, deadlineMs)" in service, \
+assert "ProbeBudget.canProbe" in gemini_scanner_code, \
+    "Сетевые пробы должны учитывать дедлайн скана"
+assert "probeExitCountry(deadlineMs" in gemini_scanner_code, \
+    "probeExitCountry должен принимать дедлайн"
+assert "probeNodeState(candidate.name, deadlineMs)" in gemini_scanner_code, \
     "Скан должен передавать дедлайн в проверку узла"
 
 # --- Стабильные теги узлов и постоянный чёрный список ---
@@ -618,7 +645,7 @@ assert "private fun toggleBlacklistAsync(" in service, "Нет переключ�
 assert "private fun favoriteNodes(" in service, "Сервис не читает набор избранных"
 assert "private fun getBlacklistedNodes(" in service, "Сервис не читает чёрный список"
 assert "getBlacklistedNodes()" in service, "Чёрный список должен применяться в автопереключении"
-assert "retainKnownTags" in service, \
+assert "retainKnownTags" in gemini_scanner_code, \
     "Обновление подписки должно сохранять проверки узлов со стабильными тегами"
 assert "retainKnownTags" in cache_code, "Нет NodeCountryCache.retainKnownTags"
 
@@ -640,14 +667,17 @@ assert "HIDDEN_BADGE = \"🙈 скрыт\"" in read_text(f"{BASE}/ServerPickerMo
 
 # --- «Стоп скан» на вкладке серверов ---
 assert "const val ACTION_CANCEL_SCAN" in service, "В TunnelVpnService нет ACTION_CANCEL_SCAN"
-assert "ACTION_CANCEL_SCAN -> cancelGeminiScan()" in service, \
+assert "geminiScanner.cancelGeminiScan()" in service, \
     "ACTION_CANCEL_SCAN не обрабатывается в onStartCommand"
-assert "private fun cancelGeminiScan()" in service, "Нет отмены скана Gemini"
-assert "workers.cancel(WORKER_SCAN)" in service, \
+assert "fun cancelGeminiScan()" in gemini_scanner_code, "Нет отмены скана Gemini"
+assert "workers.cancel(WORKER_SCAN)" in gemini_scanner_code, \
     "Отмена скана должна прерывать только поток scanThread"
-cancel_body = service.split("private fun cancelGeminiScan()")[1][:600]
+cancel_body = gemini_scanner_code.split("fun cancelGeminiScan()")[1][:600]
 assert "TunnelState.scanFinished()" in cancel_body, \
     "После отмены скана прогресс должен гаснуть"
+# Скан и сетевые пробы не должны запускаться «в никуда»: только через BackgroundWorkers.
+assert "}.start()" not in service, \
+    "Неуправляемые Thread { ... }.start() в сервисе должны идти через BackgroundWorkers"
 workers_code = read_text(f"{BASE}/BackgroundWorkers.kt")
 assert "fun cancel(name: String)" in workers_code, "BackgroundWorkers не умеет гасить один слот"
 assert "TunnelVpnService.ACTION_CANCEL_SCAN" in servers_code, \
