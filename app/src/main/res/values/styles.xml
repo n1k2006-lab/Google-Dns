@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Строка списка серверов в уведомлении: RemoteViews поддерживает
-         только фиксированный набор строк, содержимое ставится из кода. -->
+         только фиксированный набор строк, содержимое ставится из кода.
+         Цвет текста здесь литеральный: уведомление рисует SystemUI, атрибуты
+         темы приложения (?attr/...) там не разрешаются, а поверхность шторки
+         тёмная в обеих темах. -->
     <style name="ServerPickerRow">
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">wrap_content</item>
@@ -21,6 +24,7 @@
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">wrap_content</item>
         <item name="android:layout_marginTop">20dp</item>
+        <item name="android:textColor">@color/app_text_primary</item>
         <item name="android:textSize">15sp</item>
         <item name="android:textStyle">bold</item>
     </style>
@@ -36,6 +40,7 @@
     <style name="CardTitle">
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">wrap_content</item>
+        <item name="android:textColor">@color/app_text_primary</item>
         <item name="android:textSize">16sp</item>
         <item name="android:textStyle">bold</item>
     </style>
@@ -45,6 +50,7 @@
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">wrap_content</item>
         <item name="android:layout_marginTop">4dp</item>
+        <item name="android:textColor">@color/app_text_secondary</item>
         <item name="android:textSize">13sp</item>
     </style>
 

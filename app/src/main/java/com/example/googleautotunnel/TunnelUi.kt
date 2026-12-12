@@ -10,6 +10,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.HapticFeedbackConstants
+import android.view.View
 import android.view.accessibility.AccessibilityManager
 import android.widget.Toast
 import androidx.core.content.ContextCompat
@@ -32,6 +34,30 @@ object TunnelUi {
 
     /** Метка узла, который не ответил на пинг: он всё равно не подключится. */
     const val DEAD_BADGE = "⛔ не отвечает"
+
+    /**
+     * Лёгкий тактильный отклик при переключении тумблеров, избранного и выборе строки.
+     * CLOCK_TICK — короткий «тик» без вибрации мотора на всю мощность.
+     */
+    fun hapticTap(view: View) {
+        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+    }
+
+    /**
+     * Более выраженный отклик для подтверждения основного действия
+     * (включение/выключение VPN, «Доверять серверу»).
+     *
+     * CONFIRM появился в Android 11; на старых версиях остаётся KEYBOARD_TAP,
+     * который есть с API 1 и тоже заметен.
+     */
+    fun hapticConfirm(view: View) {
+        val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            HapticFeedbackConstants.CONFIRM
+        } else {
+            HapticFeedbackConstants.KEYBOARD_TAP
+        }
+        view.performHapticFeedback(code)
+    }
 
     /** Настройки туннеля (`tunnel_prefs`): избранное, чёрный список, режимы. */
     fun tunnelPrefs(context: Context) =

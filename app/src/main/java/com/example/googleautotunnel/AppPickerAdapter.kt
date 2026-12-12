@@ -51,7 +51,11 @@ class AppPickerAdapter(
             // Чекбокс не кликабелен: тап по всей строке переключает выбор,
             // и промахнуться по маленькой галочке невозможно.
             binding.appCheck.isChecked = entry.selected
-            binding.root.setOnClickListener { onToggle(entry) }
+            binding.root.setOnClickListener {
+                // Выбор приложения — точечное действие: лёгкий тик вместо вибрации.
+                TunnelUi.hapticTap(it)
+                onToggle(entry)
+            }
         }
     }
 

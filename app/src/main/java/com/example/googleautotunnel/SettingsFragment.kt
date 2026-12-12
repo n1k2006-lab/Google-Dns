@@ -4,21 +4,29 @@ import android.app.Activity
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.net.VpnService
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.TypedValue
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.widget.doAfterTextChanged
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.setFragmentResultListener
 import com.example.googleautotunnel.databinding.FragmentSettingsBinding
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
 
 /**
@@ -488,7 +496,7 @@ class SettingsFragment : Fragment() {
             "Оптимизация батареи",
             "Настройки приложения"
         )
-        android.app.AlertDialog.Builder(requireContext())
+        MaterialAlertDialogBuilder(requireContext())
             .setTitle("Разрешения")
             .setItems(items) { _, which ->
                 when (which) {
@@ -525,7 +533,7 @@ class SettingsFragment : Fragment() {
             "Копировать текстом",
             "Вставить текстом"
         )
-        android.app.AlertDialog.Builder(requireContext())
+        MaterialAlertDialogBuilder(requireContext())
             .setTitle("Экспорт / Импорт (JSON)")
             .setItems(items) { _, which ->
                 when (which) {
@@ -635,15 +643,17 @@ class SettingsFragment : Fragment() {
         } else {
             buildBackupJson().toString(2)
         }
-        val input = android.widget.EditText(requireContext()).apply {
+        val input = EditText(requireContext()).apply {
             setText(prefill)
             minLines = 6
             maxLines = 12
             setTextIsSelectable(true)
         }
-        android.app.AlertDialog.Builder(requireContext())
+        MaterialAlertDialogBuilder(requireContext())
             .setTitle("Вставить JSON")
-            .setView(input)
+            // M3-диалог не добавляет отступов кастомному View: без контейнера
+            // EditText прилипал бы к скруглённым краям карточки.
+            .setView(dialogContent(input))
             .setPositiveButton("Импортировать") { _, _ ->
                 importBackup(input.text.toString())
             }
@@ -785,7 +795,7 @@ class SettingsFragment : Fragment() {
         AppLog.init(requireContext().applicationContext)
         val dump = AppLog.dump()
         if (dump.isBlank()) {
-            android.app.AlertDialog.Builder(requireContext())
+            MaterialAlertDialogBuilder(requireContext())
                 .setTitle("Логи")
                 .setMessage(
                     "Лог пока пуст: приложение ещё не писало событий.\n" +
@@ -798,23 +808,39 @@ class SettingsFragment : Fragment() {
 
         val prepared = LogSharing.prepare(dump, buildLogHeader())
 
-        val textView = android.widget.TextView(requireContext()).apply {
+        val density = resources.displayMetrics.density
+        val innerPadding = (12 * density).toInt()
+        val textView = TextView(requireContext()).apply {
             text = prepared.text
-            typeface = android.graphics.Typeface.MONOSPACE
+            typeface = Typeface.MONOSPACE
             textSize = 11f
+            // Выделение текста сохранено: лог можно скопировать вручную.
             setTextIsSelectable(true)
-            setPadding(24, 16, 24, 16)
+            setPadding(innerPadding, innerPadding, innerPadding, innerPadding)
+            // Мягкий фон блока лога (?attr/colorSurfaceContainerHigh) со скруглением:
+            // читается и на светлой, и на тёмной теме, не «белое пятно».
+            background = GradientDrawable().apply {
+                cornerRadius = 12 * density
+                setColor(
+                    themeColor(
+                        com.google.android.material.R.attr.colorSurfaceContainerHigh,
+                        0
+                    )
+                )
+            }
         }
-        val scroll = android.widget.ScrollView(requireContext()).apply { addView(textView) }
+        val scroll = ScrollView(requireContext()).apply { addView(textView) }
         val sizeNote = if (prepared.truncated) {
             "показаны последние строки (всего ${prepared.totalChars} символов)"
         } else {
             "весь лог (${prepared.totalChars} символов)"
         }
+        // Блок лога — не выше половины экрана, иначе кнопки диалога уезжают вниз.
+        val logHeight = (resources.displayMetrics.heightPixels * 0.45f).toInt()
 
-        android.app.AlertDialog.Builder(requireContext())
+        MaterialAlertDialogBuilder(requireContext())
             .setTitle("Логи: $sizeNote")
-            .setView(scroll)
+            .setView(dialogContent(scroll, logHeight))
             .setPositiveButton("Поделиться") { _, _ -> shareLogText(prepared.text) }
             .setNeutralButton("Копировать") { _, _ ->
                 if (copyLogsToClipboard(prepared.text)) {
@@ -891,6 +917,39 @@ class SettingsFragment : Fragment() {
                 if (copied) "Меню «Поделиться» не открылось — логи уже в буфере"
                 else "Не удалось ни поделиться, ни скопировать"
             )
+        }
+    }
+
+    /**
+     * Кастомное содержимое M3-диалога в аккуратном контейнере.
+     *
+     * Material-диалог добавляет отступы только кнопкам, поэтому EditText и
+     * ScrollView с логами прилипали к скруглённым краям карточки. Здесь —
+     * 20dp по бокам и 12dp сверху; высоту можно ограничить (блок логов).
+     */
+    private fun dialogContent(
+        content: View,
+        height: Int = ViewGroup.LayoutParams.WRAP_CONTENT
+    ): View {
+        val density = resources.displayMetrics.density
+        content.layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            height
+        )
+        val horizontal = (20 * density).toInt()
+        return FrameLayout(requireContext()).apply {
+            setPadding(horizontal, (12 * density).toInt(), horizontal, 0)
+            addView(content)
+        }
+    }
+
+    /** Цвет текущей темы (светлой/ночной) по атрибуту Material3. */
+    private fun themeColor(attrRes: Int, fallback: Int): Int {
+        val value = TypedValue()
+        return if (requireContext().theme.resolveAttribute(attrRes, value, true)) {
+            value.data
+        } else {
+            fallback
         }
     }
 

@@ -1,7 +1,6 @@
 package com.example.googleautotunnel
 
 import android.Manifest
-import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -10,9 +9,14 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.updatePadding
 import androidx.fragment.app.commit
 import com.example.googleautotunnel.databinding.ActivityMainBinding
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
 
 /**
@@ -29,8 +33,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Edge-to-Edge: контент уходит под статус-бар и полосу навигации,
+        // а отступы расставляет applySystemBarInsets() по реальным инсетам.
+        enableEdgeToEdge()
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        applySystemBarInsets()
 
         requestNotificationPermissionIfNeeded()
         requestIgnoreBatteryOptimizationIfNeeded()
@@ -47,6 +55,59 @@ class MainActivity : AppCompatActivity() {
             showTab(R.id.nav_home)
             // Из другого приложения пришла подписка или ключ (ACTION_SEND / ACTION_VIEW).
             handleIncomingIntent(intent)
+        }
+    }
+
+    /**
+     * Отступы Edge-to-Edge: контент не заезжает под системные бары, а клавиатура
+     * не перекрывает поле подписки и поиск серверов.
+     *
+     * Инсеты не превращаются в `CONSUMED`: слушатель возвращает их дальше, поэтому
+     * IME по-прежнему доставляется дочерним View (вместе с
+     * `android:windowSoftInputMode="adjustResize"` в манифесте).
+     *
+     * У панели `BottomNavigationView` есть собственный обработчик нижнего инсета —
+     * он добавил бы отступ второй раз. Поэтому слушатель ставится прямо на панель
+     * и считает padding от исходного значения из XML: панель остаётся ровно над
+     * полосой навигации и в портретной, и в ландшафтной ориентации с вырезом.
+     */
+    private fun applySystemBarInsets() {
+        val container = binding.fragmentContainer
+        val containerLeft = container.paddingLeft
+        val containerTop = container.paddingTop
+        val containerRight = container.paddingRight
+        val containerBottom = container.paddingBottom
+
+        val bottomNav = binding.bottomNav
+        val navLeft = bottomNav.paddingLeft
+        val navRight = bottomNav.paddingRight
+        val navBottom = bottomNav.paddingBottom
+
+        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { _, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            // В edge-to-edge окно не сжимается под клавиатуру: поднимаем контент
+            // сами ровно на ту часть IME, что выходит за системную панель.
+            val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            val barsBottom = insets.getInsets(WindowInsetsCompat.Type.systemBars()).bottom
+            container.updatePadding(
+                left = containerLeft + bars.left,
+                top = containerTop + bars.top,
+                right = containerRight + bars.right,
+                bottom = containerBottom + (imeBottom - barsBottom).coerceAtLeast(0)
+            )
+            insets
+        }
+
+        ViewCompat.setOnApplyWindowInsetsListener(bottomNav) { _, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            bottomNav.updatePadding(
+                left = navLeft + bars.left,
+                right = navRight + bars.right,
+                bottom = navBottom + bars.bottom
+            )
+            insets
         }
     }
 
@@ -82,7 +143,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             sources.take(3).joinToString("\n") + "\n… ещё ${sources.size - 3}"
         }
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Добавить подписку/ключ в список?")
             .setMessage(preview)
             .setPositiveButton("Добавить") { _, _ -> addSources(sources) }

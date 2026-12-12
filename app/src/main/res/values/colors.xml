@@ -12,4 +12,13 @@
     <color name="ping_fast">#2E7D32</color>
     <color name="ping_medium">#F9A825</color>
     <color name="ping_slow">#C62828</color>
+
+    <!-- Палитра поверхностей и текста (светлые значения).
+         Тёмные аналоги — в res/values-night/colors.xml; имена обязаны совпадать. -->
+    <color name="app_background">#F7F9FC</color>
+    <color name="app_surface">#FFFFFF</color>
+    <color name="app_surface_card">#FFFFFF</color>
+    <color name="app_outline">#D9DEE7</color>
+    <color name="app_text_primary">#1B1F27</color>
+    <color name="app_text_secondary">#5A6473</color>
 </resources>

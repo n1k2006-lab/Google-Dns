@@ -18,6 +18,7 @@
             android:id="@+id/serversSummary"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:fontFeatureSettings="tnum"
             android:text="Серверы не загружены"
             android:textSize="14sp"
             android:textStyle="bold" />
@@ -45,6 +46,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="8dp"
+                android:fontFeatureSettings="tnum"
                 android:text="0/0 · ✅ 0"
                 android:textSize="12sp" />
         </LinearLayout>

@@ -1,5 +1,6 @@
 package com.example.googleautotunnel
 
+import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -64,13 +65,24 @@ class ServerAdapter(
             // приглушаем «доверять», чтобы не путать с рабочим выбором.
             binding.rowTrust.alpha = if (row.isBlacklisted) 0.4f else 1f
 
-            binding.root.setOnClickListener { onSelect(row) }
+            binding.root.setOnClickListener {
+                TunnelUi.hapticTap(it)
+                onSelect(row)
+            }
             binding.root.setOnLongClickListener {
+                // Долгое нажатие прячет узел в чёрный список — отклик как у системного long-press.
+                it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 onLongPress(row)
                 true
             }
-            binding.rowFavorite.setOnClickListener { onFavorite(row) }
-            binding.rowTrust.setOnClickListener { onTrust(row) }
+            binding.rowFavorite.setOnClickListener {
+                TunnelUi.hapticTap(it)
+                onFavorite(row)
+            }
+            binding.rowTrust.setOnClickListener {
+                TunnelUi.hapticTap(it)
+                onTrust(row)
+            }
         }
     }
 

@@ -5,6 +5,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.view.View
+import android.view.animation.DecelerateInterpolator
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -21,8 +22,8 @@ import kotlinx.coroutines.withTimeoutOrNull
  *
  * Раньше это был полностью невидимый экран: пользователь видел пустоту до 7 секунд,
  * пока фоновый поток каждые 150 мс опрашивал `TunnelVpnService.isReady`, и не мог ни
- * отменить запуск, ни открыть Gemini сразу. Теперь внизу экрана висит компактная
- * полупрозрачная карточка с живым статусом из [TunnelState], кнопкой «Отмена»
+ * отменить запуск, ни открыть Gemini сразу. Теперь внизу экрана висит карточка в
+ * стиле нативного Bottom Sheet с живым статусом из [TunnelState], кнопкой «Отмена»
  * (гасит незавершённый запуск) и кнопкой «Открыть сейчас».
  *
  * Ожидание — не поллинг, а подписка: как только сервис публикует готовность,
@@ -38,6 +39,9 @@ class GeminiLauncherActivity : AppCompatActivity() {
         private const val READY_TIMEOUT_MS = 7000L
         /** Пауза после готовности TUN: маршруты должны устаканиться. */
         private const val ROUTES_SETTLE_MS = 350L
+        /** Появление карточки: сдвиг снизу на 32dp + alpha 0→1. */
+        private const val CARD_ANIMATION_MS = 220L
+        private const val CARD_ANIMATION_OFFSET_DP = 32f
     }
 
     private lateinit var binding: ActivityGeminiLauncherBinding
@@ -75,6 +79,11 @@ class GeminiLauncherActivity : AppCompatActivity() {
         AppLog.init(applicationContext)
         binding = ActivityGeminiLauncherBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        // Карточка появляется плавно только при первом создании: при повороте
+        // экрана она уже на месте и анимация не должна проигрываться заново.
+        if (savedInstanceState == null) {
+            animateCardIn()
+        }
         // Тап мимо карточки закрывает ярлык — не нужно ждать таймаута, чтобы уйти.
         setFinishOnTouchOutside(true)
 
@@ -90,6 +99,23 @@ class GeminiLauncherActivity : AppCompatActivity() {
         } else {
             startVpnAndLaunchGemini()
         }
+    }
+
+    /**
+     * Карточка не «выпрыгивает» резко на экран: сдвиг снизу на 32dp и проявление
+     * за 220 мс с DecelerateInterpolator — как появление нативного Bottom Sheet.
+     */
+    private fun animateCardIn() {
+        val card = binding.geminiCard
+        val offsetPx = CARD_ANIMATION_OFFSET_DP * resources.displayMetrics.density
+        card.translationY = offsetPx
+        card.alpha = 0f
+        card.animate()
+            .translationY(0f)
+            .alpha(1f)
+            .setDuration(CARD_ANIMATION_MS)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
     }
 
     /**

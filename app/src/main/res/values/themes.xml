@@ -1,9 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.GoogleAutoTunnel" parent="Theme.Material3.DayNight.NoActionBar" />
+    <!-- Базовая тема — DayNight: светлая и тёмная палитры приходят из Material3,
+         а цвета системных баров выставляет enableEdgeToEdge() в MainActivity.
+         Здесь намеренно нет statusBarColor / navigationBarColor / windowLightStatusBar:
+         захардкоженные значения ломали тёмную тему. -->
+    <style name="Theme.GoogleAutoTunnel" parent="Theme.Material3.DayNight.NoActionBar">
+        <!-- Фон окна (и полос за системными барами при Edge-to-Edge): в values-night
+             подменяется на глубокий графит, чтобы запуск не мигал белым. -->
+        <item name="android:windowBackground">@color/app_background</item>
+    </style>
 
     <!-- Тема ярлыка Gemini: окно прозрачное (виден рабочий стол позади карточки),
-         карточка рисуется снизу в activity_gemini_launcher.xml. -->
+         карточка рисуется снизу в activity_gemini_launcher.xml. Фон карточки —
+         ?attr/colorSurfaceContainerHigh, поэтому жёстких светлых цветов нет. -->
     <style name="Theme.GoogleAutoTunnel.Prompt" parent="Theme.GoogleAutoTunnel">
         <item name="android:windowIsTranslucent">true</item>
         <item name="android:windowBackground">@android:color/transparent</item>

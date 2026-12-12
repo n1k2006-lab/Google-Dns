@@ -9,6 +9,7 @@
 # сервиса, но сами требования (probe-селектор, дедлайн, отчёты, «Стоп скан») сохранены.
 
 import os
+import re
 
 BASE = "app/src/main/java/com/example/googleautotunnel"
 
@@ -808,4 +809,149 @@ assert "REQ_VPN" not in launcher_code, "Код запроса REQ_VPN больш
 assert "override fun onActivityResult" not in launcher_code, \
     "Колбэк onActivityResult заменён ActivityResultContracts"
 
-print("OK: вкладки (главная/серверы/настройки), список серверов, режимы и шторка согласованы")
+# --- UI-полировка: Edge-to-Edge, ночная палитра, M3-диалоги, tnum и хаптика ---
+# Тёмная тема не должна оставлять «белых пятен»: каждый цвет из values/colors.xml
+# обязан иметь ночной аналог с тем же именем (иначе Android возьмёт светлый).
+night_colors_path = "app/src/main/res/values-night/colors.xml"
+assert os.path.exists(night_colors_path), \
+    "Нет values-night/colors.xml: в тёмной теме останутся светлые «пятна»"
+colors_xml = read_text("app/src/main/res/values/colors.xml")
+night_colors_xml = read_text(night_colors_path)
+light_color_names = set(re.findall(r'<color name="([^"]+)"', colors_xml))
+night_color_names = set(re.findall(r'<color name="([^"]+)"', night_colors_xml))
+assert light_color_names, "В values/colors.xml нет ни одного цвета"
+missing_night_colors = sorted(light_color_names - night_color_names)
+assert not missing_night_colors, \
+    f"В values-night/colors.xml нет цветов: {', '.join(missing_night_colors)}"
+for night_value in (
+    "#7CE8A6", "#143524", "#FFD166", "#3B2B0D", "#B4BCC8", "#262A30",
+    "#6EE7A8", "#FBBF24", "#F87171",
+):
+    assert night_value in night_colors_xml, f"В тёмной палитре нет {night_value}"
+
+themes_xml = read_text("app/src/main/res/values/themes.xml")
+assert "Theme.Material3.DayNight.NoActionBar" in themes_xml, \
+    "Базовая тема должна наследоваться от DayNight"
+for hardcoded_bar in ("android:statusBarColor", "android:navigationBarColor",
+                      "android:windowLightStatusBar"):
+    assert hardcoded_bar not in themes_xml, \
+        f"{hardcoded_bar} мешает enableEdgeToEdge(): цвета баров задаются в коде"
+
+# Светлые литералы в экранных layout'ах — прямой источник «белых пятен» в ночном
+# режиме. Уведомление и виджет рисует SystemUI (RemoteViews), там литералы допустимы.
+for layout_name in (
+    "activity_main",
+    "fragment_home",
+    "fragment_servers",
+    "fragment_settings",
+    "item_server",
+    "item_app",
+    "dialog_app_picker",
+    "activity_gemini_launcher",
+):
+    layout_text = read_text(f"app/src/main/res/layout/{layout_name}.xml")
+    for light_color in ("#FFFFFF", "#ffffff", "#F5F5F5", "#000000",
+                        "@android:color/white", "@android:color/black"):
+        assert light_color not in layout_text, \
+            f"{layout_name}.xml: захардкожен светлый цвет {light_color}"
+
+# Edge-to-Edge: контент живёт под барами, отступы считаются из живых инсетов.
+assert "import androidx.activity.enableEdgeToEdge" in main_code, \
+    "Нет импорта enableEdgeToEdge в MainActivity"
+assert "enableEdgeToEdge()" in main_code, "MainActivity не включает Edge-to-Edge"
+assert "activity-ktx:1.9.2" in build_gradle, \
+    "enableEdgeToEdge приходит из androidx.activity:activity-ktx:1.9.2"
+assert "ViewCompat.setOnApplyWindowInsetsListener(binding.root)" in main_code, \
+    "Инсеты системных баров не применяются к контейнеру вкладок"
+assert "ViewCompat.setOnApplyWindowInsetsListener(bottomNav)" in main_code, \
+    "Нижняя панель должна получать инсет сама, без двойного отступа"
+assert "WindowInsetsCompat.Type.displayCutout()" in main_code, \
+    "Вырез экрана не учитывается в отступах"
+assert "WindowInsetsCompat.CONSUMED" not in main_code, \
+    "Инсеты нельзя «съедать»: сломается клавиатура в полях ввода"
+assert 'android:windowSoftInputMode="adjustResize"' in manifest_code, \
+    "MainActivity должен ресайзиться под клавиатуру (adjustResize)"
+
+# Все диалоги — Material3: android.app.AlertDialog в приложении больше нет.
+for dialog_source_path in (main_path, settings_path):
+    assert "android.app.AlertDialog" not in read_text(dialog_source_path), \
+        f"{dialog_source_path}: остался android.app.AlertDialog вместо Material3"
+assert "MaterialAlertDialogBuilder(" in main_code, \
+    "Диалог подтверждения подписки должен идти через MaterialAlertDialogBuilder"
+assert settings_code.count("MaterialAlertDialogBuilder(") >= 4, \
+    "Все диалоги настроек должны идти через MaterialAlertDialogBuilder"
+assert "private fun dialogContent(" in settings_code, \
+    "Кастомные View диалогов (JSON и логи) не обёрнуты в контейнер с отступами"
+assert "dialogContent(input)" in settings_code and \
+    "dialogContent(scroll, logHeight)" in settings_code, \
+    "Контейнер с отступами не применён к EditText и логам"
+assert "colorSurfaceContainerHigh" in settings_code, \
+    "У блока логов нет мягкого фона (?attr/colorSurfaceContainerHigh)"
+assert "Typeface.MONOSPACE" in settings_code and \
+    "setTextIsSelectable(true)" in settings_code, \
+    "Логи должны остаться моноширинными и с выделением текста"
+
+gemini_layout = read_text("app/src/main/res/layout/activity_gemini_launcher.xml")
+
+# Табличные цифры: живые метрики не «дёргаются» по горизонтали при обновлении.
+def assert_tnum(layout_text, view_id, layout_name):
+    marker = f"@+id/{view_id}"
+    start = layout_text.find(marker)
+    assert start >= 0, f"В {layout_name} нет {view_id}"
+    end = layout_text.find("/>", start)
+    if end == -1:
+        end = layout_text.find("</", start)
+    element = layout_text[start:end]
+    assert 'android:fontFeatureSettings="tnum"' in element, \
+        f"{layout_name}: у {view_id} нет табличных цифр (fontFeatureSettings=tnum)"
+
+
+assert_tnum(home_layout, "connPing", "fragment_home.xml")
+assert_tnum(home_layout, "connSpeed", "fragment_home.xml")
+assert_tnum(home_layout, "scanText", "fragment_home.xml")
+assert_tnum(servers_layout, "serversSummary", "fragment_servers.xml")
+assert_tnum(servers_layout, "serversScanText", "fragment_servers.xml")
+assert_tnum(item_layout, "rowPing", "item_server.xml")
+assert_tnum(gemini_layout, "geminiStatus", "activity_gemini_launcher.xml")
+
+# Хаптика: лёгкий тик на переключениях и подтверждение основного действия.
+assert "fun hapticTap(view: View)" in helper_code, "Нет TunnelUi.hapticTap"
+assert "fun hapticConfirm(view: View)" in helper_code, "Нет TunnelUi.hapticConfirm"
+assert "HapticFeedbackConstants.CLOCK_TICK" in helper_code, \
+    "Лёгкий отклик должен идти через CLOCK_TICK"
+assert "HapticFeedbackConstants.CONFIRM" in helper_code, \
+    "Подтверждение действия должно идти через CONFIRM"
+assert "TunnelUi.hapticConfirm(" in home_code, \
+    "Вкл/Выкл VPN и «Доверять» должны давать тактильный отклик"
+assert "TunnelUi.hapticTap(" in adapter_code, \
+    "Строки списка серверов должны давать тактильный отклик"
+assert "HapticFeedbackConstants.LONG_PRESS" in adapter_code, \
+    "Долгое нажатие (чёрный список) должно давать отклик LONG_PRESS"
+assert "TunnelUi.hapticTap(" in app_adapter_code, \
+    "Выбор приложения должен давать тактильный отклик"
+
+# Карточка ярлыка Gemini — как нативный Bottom Sheet (28dp, поверхность, обводка).
+assert 'app:cardCornerRadius="28dp"' in gemini_layout, \
+    "Карточка ярлыка Gemini должна быть скруглена на 28dp"
+assert 'app:cardBackgroundColor="?attr/colorSurfaceContainerHigh"' in gemini_layout, \
+    "Фон карточки Gemini должен быть ?attr/colorSurfaceContainerHigh"
+assert 'app:strokeColor="?attr/colorOutlineVariant"' in gemini_layout, \
+    "У карточки Gemini нет обводки ?attr/colorOutlineVariant"
+assert 'app:strokeWidth="1dp"' in gemini_layout, "Обводка карточки Gemini — 1dp"
+assert "@drawable/ic_tunnel" in gemini_layout, \
+    "Рядом с заголовком нет иконки ic_tunnel"
+assert 'style="@style/Widget.Material3.Button.TextButton"' in gemini_layout, \
+    "«Отмена» должна быть TextButton"
+assert 'style="@style/Widget.Material3.Button.TonalButton"' in gemini_layout, \
+    "«Открыть сейчас» должна быть TonalButton"
+for view_id in ("geminiStatus", "geminiProgress", "geminiCancel", "geminiOpenNow"):
+    assert f"@+id/{view_id}" in gemini_layout, f"В ярлыке Gemini нет {view_id}"
+assert "animateCardIn()" in launcher_code, "Карточка Gemini появляется без анимации"
+assert "savedInstanceState == null" in launcher_code, \
+    "Анимация должна играть только при первом создании Activity"
+assert "DecelerateInterpolator" in launcher_code, \
+    "Появление карточки должно идти с DecelerateInterpolator"
+assert "CARD_ANIMATION_MS = 220L" in launcher_code, "Длительность появления — 220 мс"
+
+print("OK: вкладки (главная/серверы/настройки), список серверов, режимы, шторка, "
+      "Edge-to-Edge, ночная палитра, M3-диалоги и хаптика согласованы")

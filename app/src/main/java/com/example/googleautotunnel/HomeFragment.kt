@@ -59,12 +59,19 @@ class HomeFragment : Fragment() {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
         binding.setupVpnPermissionButton.setOnClickListener { requestVpnPermission() }
-        binding.vpnToggleCard.setOnClickListener { onToggleCardClick() }
+        binding.vpnToggleCard.setOnClickListener {
+            // Главное действие экрана: тактильное подтверждение, что тап принят.
+            TunnelUi.hapticConfirm(it)
+            onToggleCardClick()
+        }
         binding.quickSwitchServer.setOnClickListener {
             // Смена сервера — это осознанный выбор из списка, а не случайный NEXT.
             (activity as? MainActivity)?.openTab(R.id.nav_servers)
         }
-        binding.quickTrust.setOnClickListener { trustCurrentNode() }
+        binding.quickTrust.setOnClickListener {
+            TunnelUi.hapticConfirm(it)
+            trustCurrentNode()
+        }
         binding.quickOpenGemini.setOnClickListener {
             startActivity(Intent(requireContext(), GeminiLauncherActivity::class.java))
         }

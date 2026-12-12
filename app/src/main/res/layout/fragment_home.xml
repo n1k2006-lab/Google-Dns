@@ -186,6 +186,7 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
+                        android:fontFeatureSettings="tnum"
                         android:text="Пинг: —"
                         android:textSize="13sp" />
 
@@ -193,6 +194,7 @@
                         android:id="@+id/connSpeed"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:fontFeatureSettings="tnum"
                         android:text="↓ — · ↑ —"
                         android:textSize="13sp" />
                 </LinearLayout>
@@ -212,6 +214,7 @@
                 android:id="@+id/scanText"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
+                android:fontFeatureSettings="tnum"
                 android:text="Проверяю Gemini: 0/0"
                 android:textSize="12sp" />
 

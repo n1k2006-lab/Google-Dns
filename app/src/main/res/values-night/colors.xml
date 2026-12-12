@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Тёмная палитра: те же имена, что в res/values/colors.xml, иначе часть
+     элементов осталась бы светлой («белые пятна» в ночном режиме).
+     Контраст текста на своих контейнерах — не ниже WCAG AA (4.5:1). -->
+<resources>
+    <!-- Состояние туннеля: карточка Вкл/Выкл и подписи. -->
+    <color name="state_running">#7CE8A6</color>
+    <color name="state_running_container">#143524</color>
+    <color name="state_starting">#FFD166</color>
+    <color name="state_starting_container">#3B2B0D</color>
+    <color name="state_stopped">#B4BCC8</color>
+    <color name="state_stopped_container">#262A30</color>
+
+    <!-- Пинг узла в списке серверов. -->
+    <color name="ping_fast">#6EE7A8</color>
+    <color name="ping_medium">#FBBF24</color>
+    <color name="ping_slow">#F87171</color>
+
+    <!-- Поверхности и текст: фон экрана, карточки, обводки, основной/вторичный текст. -->
+    <color name="app_background">#111318</color>
+    <color name="app_surface">#111318</color>
+    <color name="app_surface_card">#1A1D24</color>
+    <color name="app_outline">#2D323D</color>
+    <color name="app_text_primary">#E8ECF2</color>
+    <color name="app_text_secondary">#9AA3B2</color>
+</resources>
