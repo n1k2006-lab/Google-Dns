@@ -957,6 +957,8 @@ class TunnelVpnService : VpnService() {
                 NodeCountryCache.serialize(entries, System.currentTimeMillis())
             )
             .apply()
+        // Экран серверов перечитает кэш по этому событию, а не опросом раз в 2 секунды.
+        TunnelState.notifyCacheUpdated()
     }
 
     /** Кэш читают и пишут несколько потоков (скан, статус, «доверять») — пишем атомарно. */

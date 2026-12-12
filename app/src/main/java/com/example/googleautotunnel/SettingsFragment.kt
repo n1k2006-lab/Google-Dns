@@ -127,6 +127,36 @@ class SettingsFragment : Fragment() {
         updatePermissionsStatus()
     }
 
+    /**
+     * Вкладки переключаются через show/hide (`MainActivity.showTab`), поэтому уход
+     * с экрана приходит в onHiddenChanged, а не в onPause.
+     *
+     * При скрытии недописанные подписки сохраняются сразу (отложенный Runnable иначе
+     * ждал бы возврата на вкладку), а при показе подтягиваем статусы и поле подписки:
+     * ссылку могли добавить из другого приложения (`ACTION_SEND`/`ACTION_VIEW`),
+     * и поле осталось бы со старым текстом.
+     */
+    override fun onHiddenChanged(hidden: Boolean) {
+        super.onHiddenChanged(hidden)
+        if (_binding == null) return
+        if (hidden) {
+            saveHandler.removeCallbacks(saveSubscriptionRunnable)
+            saveSubscriptionNow()
+            return
+        }
+        updatePermissionsStatus()
+        updateSubscriptionSummary()
+        val saved = Prefs.getProxyUri(requireContext())
+        if (saved != binding.proxyInput.text?.toString().orEmpty()) {
+            suppressListeners = true
+            try {
+                binding.proxyInput.setText(saved)
+            } finally {
+                suppressListeners = false
+            }
+        }
+    }
+
     override fun onDestroyView() {
         saveHandler.removeCallbacks(saveSubscriptionRunnable)
         super.onDestroyView()
@@ -673,8 +703,10 @@ class SettingsFragment : Fragment() {
     }
 
     /**
-     * Логи: показываем их в диалоге и сразу копируем в буфер — кнопка не «молчит»,
-     * даже если меню «Поделиться» на прошивке недоступно или текст слишком большой.
+     * Логи: показываем их в диалоге, а копируем/делимся только по явному нажатию.
+     *
+     * Раньше кнопка сразу клала весь лог в буфер обмена и показывала тост — буфер
+     * затирался без спроса, а на длинном логе тост ещё и перекрывал диалог.
      */
     private fun shareLogs() {
         AppLog.init(requireContext().applicationContext)
@@ -692,13 +724,6 @@ class SettingsFragment : Fragment() {
         }
 
         val prepared = LogSharing.prepare(dump, buildLogHeader())
-        val copied = copyLogsToClipboard(prepared.text)
-        val toastText = if (copied) {
-            "Логи уже в буфере обмена — можно вставить в чат"
-        } else {
-            "Не удалось скопировать автоматически, нажмите «Копировать»"
-        }
-        toast(toastText)
 
         val textView = android.widget.TextView(requireContext()).apply {
             text = prepared.text

@@ -115,6 +115,29 @@ class TunnelStateTest {
         assertEquals(48, snapshot.pingMs)
     }
 
+    /**
+     * Кэш стран обновляется отдельным счётчиком: на него подписан только экран
+     * серверов, поэтому снимок туннеля (главная, плитка, виджет) не меняется.
+     */
+    @Test
+    fun cacheVersionGrowsWithoutTouchingSnapshot() {
+        val snapshotBefore = TunnelState.snapshot()
+        val versionBefore = TunnelState.cacheVersion.value
+
+        TunnelState.notifyCacheUpdated()
+
+        assertEquals(
+            "версия кэша стран должна увеличиться ровно на единицу",
+            versionBefore + 1L,
+            TunnelState.cacheVersion.value
+        )
+        assertEquals(
+            "обновление кэша не должно менять снимок туннеля",
+            snapshotBefore,
+            TunnelState.snapshot()
+        )
+    }
+
     @Test
     fun scanProgressIsVisibleWhileScanRuns() {
         TunnelState.scanStarted(total = 12)

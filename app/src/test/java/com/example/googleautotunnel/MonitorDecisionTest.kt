@@ -23,14 +23,16 @@ class MonitorDecisionTest {
         monitorActive: Boolean = false,
         tunnelRunning: Boolean = false,
         startedByMonitor: Boolean = false,
-        ignoredPackages: Set<String> = ignore
+        ignoredPackages: Set<String> = ignore,
+        splitMode: String = SplitMode.INCLUDE
     ) = MonitorDecision.decide(
         eventPackage = eventPackage,
         targetPackages = targets,
         ignoredPackages = ignoredPackages,
         monitorActive = monitorActive,
         tunnelRunning = tunnelRunning,
-        startedByMonitor = startedByMonitor
+        startedByMonitor = startedByMonitor,
+        splitMode = splitMode
     )
 
     @Test
@@ -233,6 +235,48 @@ class MonitorDecisionTest {
                 monitorActive = true,
                 tunnelRunning = true,
                 startedByMonitor = false
+            )
+        )
+    }
+
+    /**
+     * Режим EXCLUDE: в target_packages лежат ИСКЛЮЧЁННЫЕ приложения (весь телефон,
+     * кроме выбранных, идёт через VPN). Раньше монитор принимал их за триггер и
+     * включал туннель при входе в исключённое приложение — и выключал при выходе.
+     */
+    @Test
+    fun excludeModeIgnoresExcludedPackageInsteadOfEnabling() {
+        assertEquals(
+            "в exclude-режиме вход в исключённое приложение не поднимает VPN",
+            MonitorDecision.Action.IGNORE,
+            decide("com.google.android.apps.bard", splitMode = SplitMode.EXCLUDE)
+        )
+    }
+
+    @Test
+    fun excludeModeReleasesMonitorTunnelOnWindowChange() {
+        // Режим переключили на EXCLUDE, пока монитор считал туннель своим:
+        // при смене окна он отпускает туннель и не ставит таймер остановки.
+        assertEquals(
+            "в exclude-режиме монитор отпускает туннель, а не планирует автостоп",
+            MonitorDecision.Action.RELEASE,
+            decide(
+                "com.android.chrome",
+                monitorActive = true,
+                tunnelRunning = true,
+                startedByMonitor = true,
+                splitMode = SplitMode.EXCLUDE
+            )
+        )
+        // Даже переход в само исключённое приложение ничего не меняет.
+        assertEquals(
+            MonitorDecision.Action.RELEASE,
+            decide(
+                "com.google.android.apps.bard",
+                monitorActive = true,
+                tunnelRunning = true,
+                startedByMonitor = true,
+                splitMode = SplitMode.EXCLUDE
             )
         )
     }

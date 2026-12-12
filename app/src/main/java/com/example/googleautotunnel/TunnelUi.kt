@@ -240,16 +240,25 @@ object TunnelUi {
      */
     fun pingAllNodes(context: Context, names: List<String>): Map<String, Int> {
         val delays = ConcurrentHashMap<String, Int>()
-        if (names.isEmpty()) return delays
+        if (names.isEmpty() || Thread.currentThread().isInterrupted) return delays
         val pool = Executors.newFixedThreadPool(5)
         try {
             for (name in names) {
-                pool.execute { delays[name] = pingNode(context, name) }
+                pool.execute {
+                    // Отменённая корутина (уход с экрана / остановка туннеля) не должна
+                    // держать по три секунды таймаута на каждый оставшийся узел.
+                    if (!Thread.currentThread().isInterrupted) {
+                        delays[name] = pingNode(context, name)
+                    }
+                }
             }
             pool.shutdown()
             pool.awaitTermination(45, TimeUnit.SECONDS)
         } catch (_: InterruptedException) {
             pool.shutdownNow()
+            Thread.currentThread().interrupt()
+        } finally {
+            if (!pool.isTerminated) pool.shutdownNow()
         }
         return delays
     }

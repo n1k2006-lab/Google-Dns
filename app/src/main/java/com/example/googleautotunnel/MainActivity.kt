@@ -117,17 +117,41 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Переключение вкладки через add/show/hide, а не replace.
+     *
+     * `replace` уничтожал ServersFragment при каждом переходе, и вместе с ним терялись
+     * результаты пингов, поиск, фильтр и прокрутка — при возврате список грузился
+     * и пинговался заново. Теперь фрагменты живут в контейнере под своими тегами,
+     * а вкладка лишь скрывает остальные.
+     *
+     * Диалоги (например [AppPickerDialogFragment]) идут без id контейнера, поэтому
+     * цикл их не трогает: скрываются только вкладки в `fragmentContainer`.
+     */
     private fun showTab(tabId: Int) {
-        val target = when (tabId) {
+        val tag = when (tabId) {
+            R.id.nav_servers -> "tab_servers"
+            R.id.nav_settings -> "tab_settings"
+            else -> "tab_home"
+        }
+        val fm = supportFragmentManager
+        val target = fm.findFragmentByTag(tag) ?: when (tabId) {
             R.id.nav_servers -> ServersFragment()
             R.id.nav_settings -> SettingsFragment()
             else -> HomeFragment()
         }
-        val current = supportFragmentManager.findFragmentById(R.id.fragmentContainer)
-        if (current != null && current::class.java == target::class.java) return
-        supportFragmentManager.commit {
+        fm.commit {
             setReorderingAllowed(true)
-            replace(R.id.fragmentContainer, target)
+            for (fragment in fm.fragments) {
+                if (fragment.id == R.id.fragmentContainer && fragment != target && !fragment.isHidden) {
+                    hide(fragment)
+                }
+            }
+            if (target.isAdded) {
+                show(target)
+            } else {
+                add(R.id.fragmentContainer, target, tag)
+            }
         }
     }
 

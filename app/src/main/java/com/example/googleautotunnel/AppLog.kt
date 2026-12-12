@@ -7,6 +7,8 @@ import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Логи приложения: пишем в logcat + кольцевой буфер в памяти + файл.
@@ -23,6 +25,15 @@ object AppLog {
 
     private val buffer = ArrayDeque<String>(MAX_LINES)
     private val timeFormat = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
+
+    /**
+     * Файл пишется одним фоновым потоком: `AppLog.i/w/e` вызываются с главного потока
+     * (обработчики UI, сервис), и синхронная запись с ротацией подвешивала кадры.
+     */
+    private val fileLock = Any()
+    private val fileExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "appLogWriter").apply { isDaemon = true }
+    }
 
     @Volatile
     private var logFile: File? = null
@@ -47,12 +58,18 @@ object AppLog {
 
     /** Всё, что есть в файле (включая прошлые запуски); иначе — кольцевой буфер. */
     fun dump(): String {
+        // Сначала дожидаемся уже поставленных в очередь записей: иначе последние
+        // события (часто именно причина сбоя) не попадут в выгрузку.
+        try {
+            fileExecutor.submit {}.get(500L, TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
+        }
         val file = logFile
         if (file != null) {
             try {
                 // Чтение идёт под тем же замком, что и запись с ротацией:
                 // иначе можно прочитать файл ровно между renameTo и appendText.
-                val text = synchronized(this) {
+                val text = synchronized(fileLock) {
                     if (file.exists() && file.length() > 0L) file.readText() else null
                 }
                 if (text != null) return text
@@ -85,16 +102,18 @@ object AppLog {
             buffer.addLast(line)
         }
         val file = logFile ?: return
-        try {
-            synchronized(this) {
-                if (file.length() > MAX_FILE_BYTES) {
-                    val old = File(file.parentFile, OLD_FILE_NAME)
-                    old.delete()
-                    file.renameTo(old)
+        fileExecutor.execute {
+            try {
+                synchronized(fileLock) {
+                    if (file.length() > MAX_FILE_BYTES) {
+                        val old = File(file.parentFile, OLD_FILE_NAME)
+                        old.delete()
+                        file.renameTo(old)
+                    }
+                    file.appendText(line + "\n")
                 }
-                file.appendText(line + "\n")
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
         }
     }
 }

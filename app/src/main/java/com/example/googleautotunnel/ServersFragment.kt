@@ -19,8 +19,11 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.example.googleautotunnel.databinding.FragmentServersBinding
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withContext
 
 /**
  * Вкладка «Серверы»: полноценный экран вместо старого AlertDialog.
@@ -47,6 +50,15 @@ class ServersFragment : Fragment() {
     private var pinging = false
     private var loading = false
     private var startAfterPermission = false
+
+    /** Пул пингов: отменяется при уходе с экрана и остановке туннеля. */
+    private var pingJob: Job? = null
+
+    /** Разбор кэша стран: новый снимок отменяет предыдущий разбор. */
+    private var cacheJob: Job? = null
+
+    /** Текущий узел из [TunnelState]: меняем подсветку, только когда он реально сменился. */
+    private var lastCurrentNode: String = ""
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -106,23 +118,61 @@ class ServersFragment : Fragment() {
         binding.serversStartVpn.setOnClickListener { onStartVpnClicked() }
 
         observeTunnelState()
-        observePeriodicRefresh()
+        observeCacheUpdates()
     }
 
     override fun onResume() {
         super.onResume()
         if (_binding == null) return
+        // Скрытая вкладка остаётся RESUMED (show/hide), поэтому onResume приходит
+        // и ей: обновляться будет onHiddenChanged в момент показа, а не парсинг
+        // кэша на каждом возврате приложения.
+        if (isHidden) return
         refreshCacheSnapshot()
         updateEmptyState()
-        if (TunnelVpnService.isRunning) loadServers() else renderScan(TunnelState.snapshot())
+        // Список уже загружен — возврат из шторки не должен перезапускать загрузку
+        // и автопинг: иначе пинги и фильтр сбрасывались бы при каждом возврате.
+        if (TunnelVpnService.isRunning && !state.isLoaded()) {
+            loadServers()
+        } else {
+            renderScan(TunnelState.snapshot())
+        }
+    }
+
+    /**
+     * Вкладки живут в MainActivity через show/hide, поэтому при переключении вкладок
+     * вызывается onHiddenChanged, а не onResume. Здесь догоняем то, что пропустили,
+     * пока экран был скрыт (кэш стран, загрузка списка, пинги).
+     */
+    override fun onHiddenChanged(hidden: Boolean) {
+        super.onHiddenChanged(hidden)
+        if (hidden || _binding == null) return
+        refreshCacheSnapshotAsync()
+        updateEmptyState()
+        if (TunnelVpnService.isRunning && !state.isLoaded()) {
+            loadServers()
+        } else if (state.isLoaded()) {
+            refreshRows()
+        }
     }
 
     override fun onDestroyView() {
+        // Фоновые задачи держат ссылки на View и пул потоков: без отмены пинги
+        // продолжали бы жить после ухода с экрана.
+        pingJob?.cancel()
+        cacheJob?.cancel()
+        ui.removeCallbacksAndMessages(null)
         super.onDestroyView()
         _binding = null
     }
 
-    /** Скан Gemini и фаза туннеля: кнопка «Стоп скан», прогресс и пустое состояние. */
+    /**
+     * Скан Gemini, фаза туннеля и активный узел.
+     *
+     * Кроме прогресса скана здесь ловятся события, которые приходят извне экрана
+     * (запуск/остановка из шторки или ярлыка Gemini, смена узла сервисом): список
+     * подтягивается сам, а пинги остановленного туннеля больше не висят.
+     */
     private fun observeTunnelState() {
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -130,34 +180,59 @@ class ServersFragment : Fragment() {
                     if (_binding == null) return@collect
                     renderScan(snapshot)
                     updateEmptyState()
+                    if (TunnelVpnService.isRunning) {
+                        if (!state.isLoaded()) {
+                            loadServers()
+                        } else if (snapshot.currentNode.isNotEmpty() &&
+                            snapshot.currentNode != lastCurrentNode
+                        ) {
+                            // Узел сменили из шторки, скана Gemini или автопереключением:
+                            // подсветка строки должна догнать сервис.
+                            lastCurrentNode = snapshot.currentNode
+                            state.setCurrent(snapshot.currentNode)
+                            refreshRows()
+                        }
+                    } else {
+                        // Туннель выключили: пинги по Clash API уже бессмысленны,
+                        // а автопинг должен сработать после следующего запуска.
+                        pingJob?.cancel()
+                        autoPingStarted = false
+                        lastCurrentNode = ""
+                    }
                 }
             }
         }
     }
 
     /**
-     * Раз в 2 секунды подтягиваем свежие вердикты Gemini из кэша сервиса: метки
-     * появляются сами после проверки. Перерисовка идёт через DiffUtil, поэтому
-     * прокрутка и позиция списка не сбрасываются.
+     * Кэш стран обновил сервис (смена узла, скан Gemini, «доверять») — перечитываем
+     * его по событию [TunnelState.cacheVersion]. Раньше экран каждые 2 секунды
+     * парсил JSON на главном потоке, даже когда ничего не менялось.
      */
-    private fun observePeriodicRefresh() {
+    private fun observeCacheUpdates() {
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                while (true) {
-                    delay(2_000L)
-                    if (_binding == null) continue
-                    if (TunnelVpnService.isRunning) {
-                        if (state.isLoaded()) {
-                            refreshCacheSnapshot()
-                            refreshRows()
-                        } else {
-                            loadServers()
-                        }
-                    } else {
-                        updateEmptyState()
-                    }
+                TunnelState.cacheVersion.collect {
+                    refreshCacheSnapshotAsync()
                 }
             }
+        }
+    }
+
+    /** Разбор кэша стран в фоне: JSON не парсится на главном потоке. */
+    private fun refreshCacheSnapshotAsync() {
+        val appContext = context?.applicationContext ?: return
+        cacheJob?.cancel()
+        cacheJob = viewLifecycleOwner.lifecycleScope.launch {
+            val parsed = withContext(Dispatchers.Default) {
+                NodeCountryCache.parse(
+                    TunnelUi.tunnelPrefs(appContext)
+                        .getString(TunnelVpnService.KEY_NODE_COUNTRY_CACHE, null)
+                )
+            }
+            if (_binding == null) return@launch
+            state.setCache(parsed)
+            if (state.isLoaded()) refreshRows()
         }
     }
 
@@ -238,6 +313,13 @@ class ServersFragment : Fragment() {
         pingAllServers()
     }
 
+    /**
+     * Пинг всех узлов — отменяемая корутина вместо голого Thread.
+     *
+     * [runInterruptible] прерывает блокирующие сокеты Clash API при отмене: уход
+     * с экрана или остановка туннеля больше не оставляют пул на 80 узлов жить
+     * до 45 секунд и не блокируют кнопку «Пинги».
+     */
     private fun pingAllServers() {
         // Атомарный захват «пингую»: два быстрых нажатия не запускают два пула потоков.
         if (!state.tryBeginPing()) return
@@ -250,21 +332,28 @@ class ServersFragment : Fragment() {
         pinging = true
         binding.pingButton.isEnabled = false
         toast("Проверяю пинги: ${names.size} узлов")
-        Thread {
-            val delays = TunnelUi.pingAllNodes(appContext, names)
-            // Слот освобождаем всегда, иначе «Пинги» остались бы заблокированы.
-            state.endPing()
-            ui.post {
-                if (_binding == null) return@post
-                pinging = false
-                binding.pingButton.isEnabled = !TunnelState.snapshot().scanActive
+        pingJob?.cancel()
+        pingJob = viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                val delays = runInterruptible(Dispatchers.IO) {
+                    TunnelUi.pingAllNodes(appContext, names)
+                }
+                if (_binding == null) return@launch
                 // Задержки и метки «⛔ не отвечает» применяются одним обновлением.
                 state.applyDelays(delays)
                 refreshRows()
                 val alive = delays.count { it.value > 0 }
                 toast("Ответили $alive из ${names.size}")
+            } finally {
+                // Слот освобождаем всегда, иначе «Пинги» остались бы заблокированы
+                // (в том числе после отмены корутины при остановке VPN).
+                state.endPing()
+                pinging = false
+                if (_binding != null) {
+                    binding.pingButton.isEnabled = !TunnelState.snapshot().scanActive
+                }
             }
-        }.start()
+        }
     }
 
     /** «Проверить Gemini» запускает полный проход, во время скана — отменяет его. */

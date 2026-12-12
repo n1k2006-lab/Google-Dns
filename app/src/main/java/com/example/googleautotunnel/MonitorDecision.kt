@@ -11,7 +11,9 @@ package com.example.googleautotunnel
  *  - системные окна и клавиатуры не считаются «ушли из приложения»;
  *  - туннель, запущенный вручную, монитор не выключает никогда;
  *  - если пользователь вручную переключил сервер, туннель перестаёт быть «своим»
- *    ([Action.RELEASE]), и автостоп по таймеру уже не срабатывает.
+ *    ([Action.RELEASE]), и автостоп по таймеру уже не срабатывает;
+ *  - в режиме Split Tunneling [SplitMode.EXCLUDE] список приложений — это исключения,
+ *    а не триггер включения, поэтому монитор не трогает туннель вовсе.
  */
 object MonitorDecision {
 
@@ -39,6 +41,8 @@ object MonitorDecision {
      * @param monitorActive монитор уже поднял туннель и считает его своим.
      * @param tunnelRunning `TunnelVpnService.isRunning`.
      * @param startedByMonitor `TunnelVpnService.startedByMonitor`.
+     * @param splitMode режим Split Tunneling ([SplitMode]). В [SplitMode.EXCLUDE]
+     *   [targetPackages] описывает исключения, а не приложения с VPN.
      */
     fun decide(
         eventPackage: String?,
@@ -46,8 +50,14 @@ object MonitorDecision {
         ignoredPackages: Set<String>,
         monitorActive: Boolean,
         tunnelRunning: Boolean,
-        startedByMonitor: Boolean
+        startedByMonitor: Boolean,
+        splitMode: String = SplitMode.INCLUDE
     ): Action {
+        // В режиме exclude targetPackages — это исключения (весь телефон идёт через VPN).
+        // Автоматически включать/выключать туннель по списку исключений нельзя.
+        if (SplitMode.isExclude(splitMode)) {
+            return if (monitorActive) Action.RELEASE else Action.IGNORE
+        }
         if (eventPackage.isNullOrBlank()) return Action.IGNORE
         if (eventPackage in ignoredPackages) return Action.IGNORE
 

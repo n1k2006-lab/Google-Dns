@@ -61,6 +61,21 @@ object TunnelState {
     /** Поток снимков для подписки из UI (плитка, виджет, ярлык Gemini). */
     val state: StateFlow<Snapshot> = live.asStateFlow()
 
+    /**
+     * Версия кэша стран — отдельный поток, а не поле [Snapshot]: экран серверов
+     * перерисовывается по событию записи кэша, а главная и ярлык Gemini не получают
+     * лишних обновлений (и равенство снимков в [TunnelStateTest] не ломается).
+     */
+    private val cacheVersionFlow = MutableStateFlow(0L)
+
+    /** Счётчик обновлений кэша стран: на него подписан только [ServersFragment]. */
+    val cacheVersion: StateFlow<Long> = cacheVersionFlow.asStateFlow()
+
+    /** Кэш стран записан сервисом: экран серверов перечитает его без опроса по таймеру. */
+    fun notifyCacheUpdated() {
+        cacheVersionFlow.update { it + 1L }
+    }
+
     /** Текущий снимок без подписки (плитка и виджет спрашивают его при перерисовке). */
     fun snapshot(): Snapshot = live.value
 

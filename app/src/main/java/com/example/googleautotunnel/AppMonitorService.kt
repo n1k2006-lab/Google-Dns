@@ -89,7 +89,10 @@ class AppMonitorService : AccessibilityService() {
             ignoredPackages = ignoredPackages,
             monitorActive = isTunnelActive,
             tunnelRunning = vpnRunningForDecision(),
-            startedByMonitor = vpnStartedByMonitorForDecision()
+            startedByMonitor = vpnStartedByMonitorForDecision(),
+            // В режиме EXCLUDE список приложений — исключения, а не триггер:
+            // монитор не должен включать/выключать туннель при входе в них.
+            splitMode = Prefs.getSplitMode(this)
         )
 
         when (action) {

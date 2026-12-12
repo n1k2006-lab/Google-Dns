@@ -1,5 +1,6 @@
 package com.example.googleautotunnel
 
+import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -46,7 +47,20 @@ class TunnelTileService : TileService() {
                 val mainIntent = Intent(this, MainActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                startActivityAndCollapse(mainIntent)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    // Android 14+ (API 34): startActivityAndCollapse(Intent) объявлен
+                    // deprecated — используем перегрузку с PendingIntent.
+                    val pending = PendingIntent.getActivity(
+                        this,
+                        0,
+                        mainIntent,
+                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                    )
+                    startActivityAndCollapse(pending)
+                } else {
+                    @Suppress("DEPRECATION")
+                    startActivityAndCollapse(mainIntent)
+                }
             } else {
                 val startIntent = Intent(this, TunnelVpnService::class.java).apply {
                     action = TunnelVpnService.ACTION_START

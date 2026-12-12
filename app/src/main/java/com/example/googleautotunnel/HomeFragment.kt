@@ -83,6 +83,18 @@ class HomeFragment : Fragment() {
         render(TunnelState.snapshot())
     }
 
+    /**
+     * Вкладки переключаются через show/hide (см. `MainActivity.showTab`), поэтому
+     * при возврате на «Главную» вызывается onHiddenChanged, а не onResume: без этого
+     * карточка разрешений оставалась бы в состоянии до выдачи VPN-разрешения.
+     */
+    override fun onHiddenChanged(hidden: Boolean) {
+        super.onHiddenChanged(hidden)
+        if (hidden || _binding == null) return
+        refreshSetupCard()
+        render(TunnelState.snapshot())
+    }
+
     override fun onDestroyView() {
         super.onDestroyView()
         _binding = null
