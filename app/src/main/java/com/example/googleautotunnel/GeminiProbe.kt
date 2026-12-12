@@ -82,7 +82,12 @@ object GeminiProbe {
             if (redirect.isEmpty()) return Verdict.UNKNOWN
             val redirectLower = redirect.lowercase()
             if (stubLocationMarkers.any { redirectLower.contains(it) }) return Verdict.BLOCKED
-            if (okLocationHosts.any { redirectLower.contains(it) }) return Verdict.OK
+            // Сравниваем именно хост: `https://example.com/?next=https://gemini.google.com`
+            // раньше давал ложный OK, хотя редирект ведёт совсем не в Google.
+            val host = extractHost(redirect)
+            if (host != null && okLocationHosts.any { host == it || host.endsWith(".$it") }) {
+                return Verdict.OK
+            }
             return Verdict.UNKNOWN
         }
 
@@ -91,6 +96,13 @@ object GeminiProbe {
         }
 
         return Verdict.UNKNOWN
+    }
+
+    /** Хост из Location-заголовка; null — битый или относительный адрес. */
+    private fun extractHost(url: String): String? = try {
+        java.net.URI(url).host?.lowercase()?.takeIf { it.isNotEmpty() }
+    } catch (_: Exception) {
+        null
     }
 
     /**

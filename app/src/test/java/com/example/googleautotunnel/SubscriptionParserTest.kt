@@ -31,8 +31,19 @@ class SubscriptionParserTest {
         id: String = uuid
     ): String = "vless://$id@$host:$port?$query#$remark"
 
-    private fun node(index: Int, configJson: String): JSONObject =
-        JSONObject(configJson).getJSONArray("outbounds").getJSONObject(index)
+    /**
+     * Узел из собранного конфига по порядку среди узлов: `selector`, `urltest` и
+     * probe-селектор в начало outbounds добавлены служебно и в нумерацию не входят.
+     */
+    private fun node(index: Int, configJson: String): JSONObject {
+        val outbounds = JSONObject(configJson).getJSONArray("outbounds")
+        val nodes = ArrayList<JSONObject>()
+        for (i in 0 until outbounds.length()) {
+            val obj = outbounds.getJSONObject(i)
+            if (obj.has("server")) nodes.add(obj)
+        }
+        return nodes[index]
+    }
 
     /** Стабильный тег узла: код страны и 8 hex-символов SHA-256 (см. NodeId). */
     private val stableTag = Regex("^[A-Z]{2}-[0-9a-f]{8}$")
@@ -102,7 +113,7 @@ class SubscriptionParserTest {
         assertEquals("selector", outbounds.getJSONObject(0).getString("type"))
         assertEquals("urltest", outbounds.getJSONObject(1).getString("type"))
 
-        val proxy = outbounds.getJSONObject(2)
+        val proxy = node(0, result.configJson)
         assertEquals("vless", proxy.getString("type"))
         assertTrue(
             "тег узла стабилен: <CODE>-<hash8>",
@@ -169,7 +180,7 @@ class SubscriptionParserTest {
             "type=ws&security=tls&sni=example.com&path=%2Fws&host=cdn.example.com&fp=firefox",
             remark = "DE-1 Frankfurt"
         )
-        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+        val proxy = node(0, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
 
         val transport = proxy.getJSONObject("transport")
         assertEquals("ws", transport.getString("type"))
@@ -187,7 +198,7 @@ class SubscriptionParserTest {
             "type=grpc&security=tls&sni=example.com&serviceName=mygrpc",
             remark = "NL-1 Amsterdam"
         )
-        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+        val proxy = node(0, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
 
         assertEquals("grpc", proxy.getJSONObject("transport").getString("type"))
         assertEquals("mygrpc", proxy.getJSONObject("transport").getString("service_name"))
@@ -196,7 +207,7 @@ class SubscriptionParserTest {
     @Test
     fun parsesIpv6HostAndPort() {
         val raw = "vless://$uuid@[fd00::1]:8443?type=tcp&security=none#PL-2"
-        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+        val proxy = node(0, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
 
         assertEquals("fd00::1", proxy.getString("server"))
         assertEquals(8443L, proxy.getInt("server_port").toLong())
@@ -408,7 +419,7 @@ class SubscriptionParserTest {
             "type=grpc&security=tls&serviceName=svc&mode=multi&authority=cdn.example.com",
             remark = "NL-3 Amsterdam"
         )
-        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+        val proxy = node(0, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
 
         val transport = proxy.getJSONObject("transport")
         assertEquals("grpc", transport.getString("type"))
@@ -426,7 +437,7 @@ class SubscriptionParserTest {
             remark = "DE-4 Frankfurt",
             port = 8443
         )
-        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+        val proxy = node(0, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
 
         val transport = proxy.getJSONObject("transport")
         assertEquals("snake_case_svc", transport.getString("service_name"))
@@ -440,7 +451,7 @@ class SubscriptionParserTest {
             "type=tcp&security=tls&sni=example.com&flow=xtls-rprx-vision",
             remark = "DE-5 Berlin"
         )
-        val visionProxy = node(2, SubscriptionParser.fetchAndBuildConfig(vision).configJson)
+        val visionProxy = node(0, SubscriptionParser.fetchAndBuildConfig(vision).configJson)
         assertEquals("xtls-rprx-vision", visionProxy.getString("flow"))
 
         // Старый flow sing-box не понимает: узел должен остаться, но без flow.
@@ -449,7 +460,7 @@ class SubscriptionParserTest {
             remark = "DE-6 Berlin",
             port = 8443
         )
-        val legacyProxy = node(2, SubscriptionParser.fetchAndBuildConfig(legacy).configJson)
+        val legacyProxy = node(0, SubscriptionParser.fetchAndBuildConfig(legacy).configJson)
         assertFalse("неизвестный flow ломает конфиг целиком", legacyProxy.has("flow"))
 
         // С ws vision несовместим — иначе sing-box отверг бы весь конфиг.
@@ -458,7 +469,7 @@ class SubscriptionParserTest {
             remark = "DE-7 Berlin",
             port = 9443
         )
-        val wsProxy = node(2, SubscriptionParser.fetchAndBuildConfig(ws).configJson)
+        val wsProxy = node(0, SubscriptionParser.fetchAndBuildConfig(ws).configJson)
         assertEquals("ws", wsProxy.getJSONObject("transport").getString("type"))
         assertFalse(wsProxy.has("flow"))
     }
@@ -469,7 +480,7 @@ class SubscriptionParserTest {
             "type=tcp&security=tls&sni=example.com&fingerprint=Firefox",
             remark = "DE-8 Berlin"
         )
-        val fp = node(2, SubscriptionParser.fetchAndBuildConfig(firefox).configJson)
+        val fp = node(0, SubscriptionParser.fetchAndBuildConfig(firefox).configJson)
             .getJSONObject("tls").getJSONObject("utls").getString("fingerprint")
         assertEquals("firefox", fp)
 
@@ -479,7 +490,7 @@ class SubscriptionParserTest {
             remark = "DE-9 Berlin",
             port = 9443
         )
-        val fallback = node(2, SubscriptionParser.fetchAndBuildConfig(weird).configJson)
+        val fallback = node(0, SubscriptionParser.fetchAndBuildConfig(weird).configJson)
             .getJSONObject("tls").getJSONObject("utls").getString("fingerprint")
         assertEquals("chrome", fallback)
     }
@@ -491,7 +502,7 @@ class SubscriptionParserTest {
             remark = "PL-4 Warsaw",
             port = 2053
         )
-        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+        val proxy = node(0, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
 
         val transport = proxy.getJSONObject("transport")
         assertEquals("cdn.example.com", transport.getJSONObject("headers").getString("Host"))
@@ -521,7 +532,7 @@ class SubscriptionParserTest {
     fun parsesIpv6HostWithGrpcTransport() {
         val raw =
             "vless://$uuid@[fd00::2]:8443?type=grpc&security=tls&sni=example.com&serviceName=grpc6#PL-5"
-        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+        val proxy = node(0, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
 
         assertEquals("fd00::2", proxy.getString("server"))
         assertEquals(8443L, proxy.getInt("server_port").toLong())
@@ -531,7 +542,7 @@ class SubscriptionParserTest {
     @Test
     fun defaultsToTlsPortWithoutPortInUri() {
         val raw = "vless://$uuid@example.com?type=tcp&security=tls&sni=example.com#DE-3 Berlin"
-        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+        val proxy = node(0, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
 
         assertEquals(443L, proxy.getInt("server_port").toLong())
         assertEquals("example.com", proxy.getString("server"))
@@ -651,7 +662,7 @@ class SubscriptionParserTest {
             "?sni=cdn.example.com&fp=firefox#DE-1 Frankfurt"
 
         val result = SubscriptionParser.fetchAndBuildConfig(raw)
-        val proxy = node(2, result.configJson)
+        val proxy = node(0, result.configJson)
 
         assertEquals("trojan", proxy.getString("type"))
         assertEquals("trojan.example.com", proxy.getString("server"))
@@ -673,7 +684,7 @@ class SubscriptionParserTest {
         val raw = "trojan://secret@ws.example.com:8443?sni=edge.example.com" +
             "&type=ws&path=%2Ftrojan&host=cdn.example.com#NL-1 Amsterdam"
 
-        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+        val proxy = node(0, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
 
         assertEquals(8443L, proxy.getInt("server_port").toLong())
         val transport = proxy.getJSONObject("transport")
@@ -688,7 +699,7 @@ class SubscriptionParserTest {
         val raw = "trojan://secret@grpc.example.com:443?sni=grpc.example.com" +
             "&type=grpc&serviceName=trojan-grpc#PL-2 Warsaw"
 
-        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+        val proxy = node(0, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
 
         val transport = proxy.getJSONObject("transport")
         assertEquals("grpc", transport.getString("type"))
@@ -700,7 +711,7 @@ class SubscriptionParserTest {
     fun trojanKeepsPlusInPasswordAndFallsBackToChrome() {
         val raw = "trojan://pa%2Bss+word@example.com:443#FI-1 Helsinki"
 
-        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+        val proxy = node(0, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
 
         assertEquals("pa+ss+word", proxy.getString("password"))
         // sni в ссылке нет — TLS-имя берётся из адреса узла.
@@ -737,7 +748,7 @@ class SubscriptionParserTest {
         val raw = "ss://${ssBase64("aes-256-gcm:pa55word")}@ss.example.com:8388#DE-2 Berlin"
 
         val result = SubscriptionParser.fetchAndBuildConfig(raw)
-        val proxy = node(2, result.configJson)
+        val proxy = node(0, result.configJson)
 
         assertEquals("shadowsocks", proxy.getString("type"))
         assertEquals("ss.example.com", proxy.getString("server"))
@@ -756,7 +767,7 @@ class SubscriptionParserTest {
         // Старый формат: ss://base64(method:password@host:port)#remark
         val raw = "ss://${ssBase64("chacha20-ietf-poly1305:s3cret@legacy.example.com:8443")}#NL-2"
 
-        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+        val proxy = node(0, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
 
         assertEquals("shadowsocks", proxy.getString("type"))
         assertEquals("chacha20-ietf-poly1305", proxy.getString("method"))
@@ -771,7 +782,7 @@ class SubscriptionParserTest {
         val raw =
             "ss://${ssBase64("2022-blake3-aes-256-gcm:$key")}@ss.example.com:443#SE-2 Stockholm"
 
-        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+        val proxy = node(0, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
 
         assertEquals("2022-blake3-aes-256-gcm", proxy.getString("method"))
         assertEquals(key, proxy.getString("password"))
@@ -811,7 +822,7 @@ class SubscriptionParserTest {
             "&obfs=salamander&obfs-password=obfspass&insecure=1#DE-3 Berlin"
 
         val result = SubscriptionParser.fetchAndBuildConfig(raw)
-        val proxy = node(2, result.configJson)
+        val proxy = node(0, result.configJson)
 
         assertEquals("hysteria2", proxy.getString("type"))
         assertEquals("hy.example.com", proxy.getString("server"))
@@ -835,7 +846,7 @@ class SubscriptionParserTest {
     fun parsesHy2AliasWithoutObfs() {
         val raw = "hy2://pa%2Bss@alias.example.com:8443?sni=edge.example.com#PL-4 Warsaw"
 
-        val proxy = node(2, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+        val proxy = node(0, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
 
         assertEquals("hysteria2", proxy.getString("type"))
         assertEquals("alias.example.com", proxy.getString("server"))
@@ -850,12 +861,12 @@ class SubscriptionParserTest {
     @Test
     fun ignoresUnknownObfsAndObfsWithoutPassword() {
         val gecko = "hysteria2://pass@a.example.com:443?obfs=gecko&obfs-password=x#DE-6 Berlin"
-        val geckoProxy = node(2, SubscriptionParser.fetchAndBuildConfig(gecko).configJson)
+        val geckoProxy = node(0, SubscriptionParser.fetchAndBuildConfig(gecko).configJson)
         // sing-box v1.10.7 знает только salamander — иначе конфиг не соберётся.
         assertFalse(geckoProxy.has("obfs"))
 
         val noPassword = "hysteria2://pass@b.example.com:443?obfs=salamander#DE-7 Berlin"
-        val noPasswordProxy = node(2, SubscriptionParser.fetchAndBuildConfig(noPassword).configJson)
+        val noPasswordProxy = node(0, SubscriptionParser.fetchAndBuildConfig(noPassword).configJson)
         assertFalse("obfs без пароля sing-box отвергает целиком", noPasswordProxy.has("obfs"))
     }
 
@@ -875,7 +886,7 @@ class SubscriptionParserTest {
 
         assertEquals(4L, result.nodeCount.toLong())
         assertStableTags(result)
-        val types = (0 until 4).map { node(it + 2, result.configJson).getString("type") }
+        val types = (0 until 4).map { node(it, result.configJson).getString("type") }
         assertEquals(listOf("vless", "trojan", "shadowsocks", "hysteria2"), types)
     }
 
@@ -912,5 +923,145 @@ class SubscriptionParserTest {
         assertEquals(1, tagsWithCode(result, "DE").size)
         assertFalse(result.configJson.contains("\"RU-"))
         assertFalse(result.configJson.contains("\"CN-"))
+    }
+
+    // --- probe-селектор, локальный DNS и маршрутизация ---
+
+    @Test
+    fun routesLocalProxyThroughProbeSelector() {
+        val root = JSONObject(
+            SubscriptionParser.fetchAndBuildConfig(
+                uri("type=tcp&security=tls&sni=example.com", remark = "DE-1 Berlin")
+            ).configJson
+        )
+
+        val outbounds = root.getJSONArray("outbounds")
+        assertEquals("selector", outbounds.getJSONObject(0).getString("type"))
+        assertEquals("proxy", outbounds.getJSONObject(0).getString("tag"))
+        assertEquals("urltest", outbounds.getJSONObject(1).getString("type"))
+        val probe = outbounds.getJSONObject(2)
+        assertEquals("selector", probe.getString("type"))
+        assertEquals(SubscriptionParser.PROBE_OUTBOUND_TAG, probe.getString("tag"))
+        assertEquals("auto", probe.getString("default"))
+        // Первый пункт — auto, дальше все узлы: рабочему селектору probe не мешает.
+        val probeNodes = probe.getJSONArray("outbounds")
+        assertEquals("auto", probeNodes.getString(0))
+        assertEquals(2, probeNodes.length())
+
+        val rules = root.getJSONObject("route").getJSONArray("rules")
+        val all = (0 until rules.length()).map { rules.getJSONObject(it) }
+        val httpRule = all.first { it.has("inbound") }
+        assertEquals("http-in", httpRule.getJSONArray("inbound").getString(0))
+        assertEquals(SubscriptionParser.PROBE_OUTBOUND_TAG, httpRule.getString("outbound"))
+        // Локальные подсети — мимо туннеля (важно для Split Tunneling EXCLUDE).
+        val privateRule = all.first { it.optBoolean("ip_is_private", false) }
+        assertEquals("direct", privateRule.getString("outbound"))
+        assertEquals("proxy", root.getJSONObject("route").getString("final"))
+    }
+
+    @Test
+    fun addsLocalDnsServerAndOutboundRule() {
+        val dns = JSONObject(
+            SubscriptionParser.fetchAndBuildConfig(
+                uri("type=tcp&security=tls&sni=example.com", remark = "DE-2 Berlin")
+            ).configJson
+        ).getJSONObject("dns")
+
+        val servers = dns.getJSONArray("servers")
+        assertEquals(2, servers.length())
+        val remote = servers.getJSONObject(0)
+        assertEquals("remote", remote.getString("tag"))
+        assertEquals("1.1.1.1", remote.getString("address"))
+        assertEquals("proxy", remote.getString("detour"))
+        // Домены прокси-серверов резолвит локальный резолвер напрямую: без DNS-loop.
+        val local = servers.getJSONObject(1)
+        assertEquals("local", local.getString("tag"))
+        assertEquals("local", local.getString("address"))
+        assertEquals("direct", local.getString("detour"))
+
+        val rule = dns.getJSONArray("rules").getJSONObject(0)
+        assertEquals("any", rule.getString("outbound"))
+        assertEquals("local", rule.getString("server"))
+    }
+
+    @Test
+    fun dropsUnsupportedTransports() {
+        // xhttp/httpupgrade/splithttp sing-box v1.10.7 не знает: такой узел молча
+        // ходил бы обычным TCP, поэтому в конфиг он попадать не должен.
+        val httpUpgrade = uri(
+            "type=httpupgrade&security=tls&sni=example.com",
+            remark = "DE-1 Berlin",
+            port = 25001
+        )
+        val xhttp = uri(
+            "type=xhttp&security=tls&sni=example.com",
+            remark = "DE-2 Berlin",
+            port = 25002
+        )
+        val trojan = "trojan://pass@t.example.com:25003?sni=t.example.com&type=httpupgrade#DE-3 Berlin"
+        val valid = uri(
+            "type=ws&security=tls&sni=example.com&path=%2Fws",
+            remark = "DE-4 Berlin",
+            port = 25004
+        )
+
+        val result = SubscriptionParser.fetchAndBuildConfig(
+            listOf(httpUpgrade, xhttp, trojan, valid).joinToString("\n")
+        )
+
+        assertEquals(1L, result.nodeCount.toLong())
+        assertFalse(result.configJson.contains("25001"))
+        assertFalse(result.configJson.contains("25002"))
+        assertFalse(result.configJson.contains("25003"))
+        assertTrue(result.configJson.contains("25004"))
+    }
+
+    @Test
+    fun dropsRealityWithBrokenShortId() {
+        // Нечётная длина или не-hex символы в sid ломают конфиг sing-box целиком.
+        val odd = uri("type=tcp&security=reality&sni=example.com&pbk=${realityKey()}&sid=abc")
+        try {
+            SubscriptionParser.fetchAndBuildConfig(odd)
+            fail("Ожидалось IllegalStateException: нечётная длина short_id")
+        } catch (e: IllegalStateException) {
+        }
+
+        val nonHex = uri(
+            "type=tcp&security=reality&sni=example.com&pbk=${realityKey()}&sid=zz",
+            remark = "DE-5 Berlin",
+            port = 25011
+        )
+        try {
+            SubscriptionParser.fetchAndBuildConfig(nonHex)
+            fail("Ожидалось IllegalStateException: short_id не из hex")
+        } catch (e: IllegalStateException) {
+        }
+
+        val ok = uri(
+            "type=tcp&security=reality&sni=example.com&pbk=${realityKey()}&sid=abcd",
+            remark = "DE-6 Berlin",
+            port = 25012
+        )
+        assertEquals(1L, SubscriptionParser.fetchAndBuildConfig(ok).nodeCount.toLong())
+    }
+
+    @Test
+    fun acceptsInsecureForVlessTlsOnly() {
+        val tls = uri("type=tcp&security=tls&sni=example.com&insecure=1", remark = "DE-7 Berlin")
+        val tlsNode = node(0, SubscriptionParser.fetchAndBuildConfig(tls).configJson)
+        assertTrue(
+            "insecure=1 должен попасть в tls",
+            tlsNode.getJSONObject("tls").getBoolean("insecure")
+        )
+
+        // reality проверяет сертификат по public_key: insecure туда не переносим.
+        val reality = uri(
+            "type=tcp&security=reality&sni=example.com&pbk=${realityKey()}&sid=ab&insecure=1",
+            remark = "DE-8 Berlin",
+            port = 25021
+        )
+        val realityTls = node(0, SubscriptionParser.fetchAndBuildConfig(reality).configJson)
+            .getJSONObject("tls")
+        assertFalse(realityTls.has("insecure"))
     }
 }

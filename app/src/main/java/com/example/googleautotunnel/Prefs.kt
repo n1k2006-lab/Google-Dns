@@ -18,6 +18,7 @@ object Prefs {
     private const val KEY_LAST_FETCH = "last_fetch_time"
     private const val KEY_NODE_COUNT = "last_node_count"
     private const val KEY_CLASH_SECRET = "clash_secret"
+    private const val KEY_PROXY_PASSWORD = "local_proxy_password"
     private const val KEY_BATTERY_PROMPT_DONE = "battery_prompt_done"
     private const val KEY_MONITOR_STOP_DELAY_SEC = "monitor_stop_delay_sec"
 
@@ -123,7 +124,10 @@ object Prefs {
         // Храним нормализованный список: по одной ссылке в строке, без пустых строк.
         val normalized = SubscriptionParser.splitSourceUrls(uri).joinToString("\n")
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        val previous = prefs.getString(KEY_PROXY_URI, null).orEmpty()
+        // Сравниваем с нормализованным текущим значением, а не с сырым из prefs:
+        // при первом сохранении дефолтной подписки KEY_PROXY_URI ещё пуст, и раньше
+        // это выставляло ложный KEY_FORCE_REFRESH = true (лишний перезабор конфига).
+        val previous = getProxyUri(context)
         // Перечитываем подписки только когда они реально изменились: иначе обычное
         // «Сохранить настройки» (и выбор приложений галочками) сбрасывало кэш конфига,
         // а вместе с ним — результаты проверок регионов.
@@ -181,8 +185,8 @@ object Prefs {
     }
 
     /**
-     * Секрет Clash API (127.0.0.1:9090) и пароль локального HTTP-прокси (127.0.0.1:2080).
-     * Без него любое приложение на устройстве могло бы переключать узлы и читать соединения.
+     * Секрет Clash API (127.0.0.1:9090). Без него любое приложение на устройстве
+     * могло бы переключать узлы и читать соединения.
      * Генерируется один раз и сохраняется в настройках.
      */
     fun getClashSecret(context: Context): String {
@@ -191,6 +195,16 @@ object Prefs {
         if (!existing.isNullOrBlank()) return existing
         val generated = UUID.randomUUID().toString().replace("-", "")
         prefs.edit().putString(KEY_CLASH_SECRET, generated).apply()
+        return generated
+    }
+
+    /** Отдельный пароль локального HTTP-прокси (127.0.0.1:2080), не связанный с секретом Clash API. */
+    fun getLocalProxyPassword(context: Context): String {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val existing = prefs.getString(KEY_PROXY_PASSWORD, null)
+        if (!existing.isNullOrBlank()) return existing
+        val generated = UUID.randomUUID().toString().replace("-", "")
+        prefs.edit().putString(KEY_PROXY_PASSWORD, generated).apply()
         return generated
     }
 

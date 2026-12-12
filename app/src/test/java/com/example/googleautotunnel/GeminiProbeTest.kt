@@ -91,6 +91,17 @@ class GeminiProbeTest {
             GeminiProbe.Verdict.UNKNOWN,
             GeminiProbe.verdict(302, "https://example.com/", "")
         )
+        // Подстрока «gemini.google.com» в query чужого редиректа — ещё не успех:
+        // проверяется именно хост, иначе любой трекер-редирект давал ложный OK.
+        assertEquals(
+            GeminiProbe.Verdict.UNKNOWN,
+            GeminiProbe.verdict(302, "https://evil.com/?next=https://gemini.google.com", "")
+        )
+        // Похожий хост-обманка тоже не должен считаться безопасным редиректом.
+        assertEquals(
+            GeminiProbe.Verdict.UNKNOWN,
+            GeminiProbe.verdict(302, "https://gemini.google.com.evil.com/app", "")
+        )
     }
 
     /**

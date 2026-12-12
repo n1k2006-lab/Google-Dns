@@ -51,6 +51,12 @@ object SubscriptionParser {
     const val CLASH_API_ADDRESS = "127.0.0.1:9090"
     const val LOCAL_PROXY_USER = "auto-tunnel"
 
+    /**
+     * Отдельный селектор для проб: локальный HTTP-прокси (`http-in`) ходит строго через
+     * него, поэтому скан узлов не дёргает рабочий `proxy` и не рвёт соединения пользователя.
+     */
+    const val PROBE_OUTBOUND_TAG = "probe"
+
     private const val VLESS_SCHEME = "vless://"
     private const val TROJAN_SCHEME = "trojan://"
     private const val SS_SCHEME = "ss://"
@@ -72,6 +78,13 @@ object SubscriptionParser {
     private const val TRANSPORT_TCP = "tcp"
     private const val TRANSPORT_WS = "ws"
     private const val TRANSPORT_GRPC = "grpc"
+
+    /**
+     * Транспорты, которые собирает этот парсер. Всё остальное (`xhttp`, `httpupgrade`,
+     * `splithttp`, …) в sing-box v1.10.7 не поддержано: такой узел молча ходил бы
+     * обычным TCP и выглядел живым, но не работал — его отбрасываем на разборе.
+     */
+    private val SUPPORTED_TRANSPORTS = setOf(TRANSPORT_TCP, TRANSPORT_WS, TRANSPORT_GRPC)
 
     /** obfs, который понимает sing-box v1.10.7 (`hysteria2.ObfsTypeSalamander`). */
     private const val OBFS_SALAMANDER = "salamander"
@@ -105,6 +118,9 @@ object SubscriptionParser {
 
     /** Максимум узлов в конфиге (несколько подписок дают больше выбора). */
     private const val MAX_NODES = 80
+
+    /** Больше 4 МБ подписка быть не может: защита от «бесконечного» ответа сервера. */
+    private const val MAX_SUBSCRIPTION_BYTES = 4 * 1024 * 1024
 
     /** Хватит собирать узлы, когда их столько: остальное — лишний балласт. */
     private const val MAX_COLLECTED = 60
@@ -140,8 +156,10 @@ object SubscriptionParser {
         val sources = primarySources + backupSources
         val primaryCount = primarySources.size
 
-        val collected = LinkedHashSet<NodeSource>()
-        val unknownNodes = LinkedHashSet<NodeSource>()
+        // Дедупликацию делает seenServers, поэтому здесь достаточно списка:
+        // LinkedHashSet тратил память на хэши и не давал никакого выигрыша.
+        val collected = ArrayList<NodeSource>()
+        val unknownNodes = ArrayList<NodeSource>()
         // Один и тот же сервер часто приходит из нескольких подписок с разными тегами.
         val seenServers = HashSet<String>()
         var lastError: Exception? = null
@@ -246,6 +264,21 @@ object SubscriptionParser {
             put("default", "auto")
         }
 
+        // Отдельный селектор для проб: http-in смотрит только сюда, поэтому переключение
+        // узла при проверке (Clash API /proxies/probe) не трогает рабочий `proxy`.
+        val probeOutbounds = JSONArray().apply {
+            put("auto")
+            for (i in 0 until nodeTags.length()) {
+                put(nodeTags.getString(i))
+            }
+        }
+        val probeSelector = JSONObject().apply {
+            put("type", "selector")
+            put("tag", PROBE_OUTBOUND_TAG)
+            put("outbounds", probeOutbounds)
+            put("default", "auto")
+        }
+
         val urltest = JSONObject().apply {
             put("type", "urltest")
             put("tag", "auto")
@@ -258,6 +291,7 @@ object SubscriptionParser {
         val finalOutbounds = JSONArray().apply {
             put(selector)
             put(urltest)
+            put(probeSelector)
             for (i in 0 until outbounds.length()) {
                 put(outbounds.getJSONObject(i))
             }
@@ -285,6 +319,19 @@ object SubscriptionParser {
                             )
                             .put("detour", "proxy")
                     )
+                    // Резолв доменов самих прокси-серверов идёт напрямую: иначе запрос
+                    // уходил бы в туннель, которому ещё нужно знать адрес сервера (DNS-loop).
+                    // ConfigDnsPatcher трогает только 1.1.1.1 ↔ 94.140.14.14, так что
+                    // сервер `local` и это правило AdGuard-режим не ломает.
+                    put(
+                        JSONObject()
+                            .put("tag", "local")
+                            .put("address", "local")
+                            .put("detour", "direct")
+                    )
+                })
+                put("rules", JSONArray().apply {
+                    put(JSONObject().put("outbound", "any").put("server", "local"))
                 })
             })
             put("inbounds", JSONArray().apply {
@@ -318,6 +365,16 @@ object SubscriptionParser {
             put("route", JSONObject().apply {
                 put("rules", JSONArray().apply {
                     put(JSONObject().put("protocol", "dns").put("outbound", "dns-out"))
+                    // Локальный прокси (пробы скана) ходит строго через probe: рабочий
+                    // селектор `proxy` при этом не меняется и соединения не рвутся.
+                    put(
+                        JSONObject()
+                            .put("inbound", JSONArray().put("http-in"))
+                            .put("outbound", PROBE_OUTBOUND_TAG)
+                    )
+                    // Локальные подсети — мимо туннеля: критично для Split Tunneling EXCLUDE,
+                    // иначе запросы к 192.168.x.x/10.x.x.x заворачивались бы в VPN.
+                    put(JSONObject().put("ip_is_private", true).put("outbound", "direct"))
                 })
                 put("final", "proxy")
             })
@@ -497,13 +554,43 @@ object SubscriptionParser {
         value
     }
 
+    /**
+     * Скачивание подписки: таймауты, понятная ошибка на не-2xx, лимит размера и
+     * гарантированный [HttpURLConnection.disconnect] — иначе сокет висел бы до GC.
+     */
     private fun downloadText(urlStr: String): String {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 8000
-            readTimeout = 8000
+            connectTimeout = 8_000
+            readTimeout = 8_000
+            instanceFollowRedirects = true
             requestMethod = "GET"
+            // Некоторые панели отдают подписку только «обычному» клиенту.
+            setRequestProperty("User-Agent", "GoogleAutoTunnel/1.0")
         }
-        return conn.inputStream.bufferedReader().use { it.readText() }
+        return try {
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                conn.errorStream?.close()
+                throw IllegalStateException("HTTP $code при загрузке подписки")
+            }
+            conn.inputStream.use { input ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(8 * 1024)
+                var total = 0
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > MAX_SUBSCRIPTION_BYTES) {
+                        throw IllegalStateException("Подписка превышает лимит 4 МБ")
+                    }
+                    out.write(buf, 0, read)
+                }
+                out.toString(Charsets.UTF_8.name())
+            }
+        } finally {
+            conn.disconnect()
+        }
     }
 
     /**
@@ -545,12 +632,18 @@ object SubscriptionParser {
         /** `mode` для gRPC: `gun` или `multi`. */
         val grpcMode: String,
         val publicKey: String,
-        val shortId: String
+        val shortId: String,
+        /** `insecure=1` / `allowInsecure=1`: самоподписанный сертификат узла. */
+        val insecure: Boolean = false
     )
 
     private fun parseVlessUri(uriStr: String): VlessUri? {
         val link = parseLink(uriStr, VLESS_SCHEME, 443) ?: return null
         val params = link.params
+        // Неподдерживаемый транспорт (xhttp, httpupgrade, splithttp, …) в конфиг
+        // не пускаем: sing-box собрал бы из него мёртвый TCP-узел.
+        val transport = transportOf(params)
+        if (transport !in SUPPORTED_TRANSPORTS) return null
         // `authority` (Xray gRPC) — это то же, что SNI для TLS: без него Google/TLS-хост
         // получает запрос с чужим именем и соединение рвётся.
         val authority = params["authority"]?.trim() ?: ""
@@ -565,7 +658,7 @@ object SubscriptionParser {
             // Панели пишут отпечаток и как `fp`, и как `fingerprint`.
             fingerprint = fingerprintOf(params),
             flow = params["flow"]?.trim()?.lowercase() ?: "",
-            type = transportOf(params),
+            type = transport,
             path = params["path"] ?: "/",
             wsHost = params["host"]?.trim() ?: tlsName,
             // serviceName пишут и в camelCase, и в snake_case.
@@ -573,7 +666,8 @@ object SubscriptionParser {
             authority = authority,
             grpcMode = params["mode"]?.trim()?.lowercase() ?: "",
             publicKey = params["pbk"] ?: "",
-            shortId = params["sid"] ?: ""
+            shortId = params["sid"] ?: "",
+            insecure = insecureOf(params)
         )
     }
 
@@ -781,6 +875,9 @@ object SubscriptionParser {
     private fun parseTrojanUri(uriStr: String): TrojanUri? {
         val link = parseLink(uriStr, TROJAN_SCHEME, 443) ?: return null
         val params = link.params
+        // Как и у VLESS: xhttp/httpupgrade/splithttp в sing-box v1.10.7 нет.
+        val transport = transportOf(params)
+        if (transport !in SUPPORTED_TRANSPORTS) return null
         val tlsName = tlsServerName(params, link.host)
         return TrojanUri(
             password = link.userInfo,
@@ -788,7 +885,7 @@ object SubscriptionParser {
             port = link.port,
             sni = tlsName,
             fingerprint = fingerprintOf(params),
-            type = transportOf(params),
+            type = transport,
             path = params["path"]?.takeIf { it.isNotEmpty() } ?: "/",
             // `host` из ссылки — значение заголовка Host для WebSocket.
             wsHost = params["host"]?.trim()?.takeIf { it.isNotEmpty() } ?: tlsName,
@@ -930,6 +1027,19 @@ object SubscriptionParser {
         return decoded != null && decoded.size == 32
     }
 
+    /**
+     * reality `short_id` — hex-строка до 16 символов (8 байт). sing-box отвергает весь
+     * конфиг при нечётной длине или не-hex символах, поэтому такой узел не пускаем.
+     * Пустой short_id допустим: сервер сам решает, требовать ли его.
+     */
+    private fun isValidRealityShortId(raw: String): Boolean {
+        val sid = raw.trim()
+        if (sid.isEmpty()) return true
+        return sid.length <= 16 && sid.length % 2 == 0 && sid.all {
+            it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F'
+        }
+    }
+
     private fun buildVlessOutbound(uri: VlessUri, tag: String): JSONObject? {
         val fp = if (uri.fingerprint in validFingerprints) uri.fingerprint else "chrome"
         val tlsEnabled = uri.security == "tls" || uri.security == "reality"
@@ -953,8 +1063,10 @@ object SubscriptionParser {
                 put("server_name", uri.sni)
                 put("utls", JSONObject().put("enabled", true).put("fingerprint", fp))
             }
+            // insecure=1 без reality: самоподписанный сертификат обычного TLS.
+            if (uri.insecure && uri.security == "tls") tls.put("insecure", true)
             if (uri.security == "reality") {
-                if (!isValidRealityKey(uri.publicKey)) return null
+                if (!isValidRealityKey(uri.publicKey) || !isValidRealityShortId(uri.shortId)) return null
                 tls.put("reality", JSONObject().apply {
                     put("enabled", true)
                     put("public_key", uri.publicKey.trim())
