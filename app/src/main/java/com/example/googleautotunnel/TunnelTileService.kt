@@ -27,7 +27,7 @@ class TunnelTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
-        updateTileState()
+        renderTile()
     }
 
     override fun onClick() {
@@ -37,8 +37,9 @@ class TunnelTileService : TileService() {
                 action = TunnelVpnService.ACTION_STOP
             }
             startService(stopIntent)
-            qsTile?.state = Tile.STATE_INACTIVE
-            qsTile?.updateTile()
+            // Плитка отвечает сразу: ждать, пока сервис закроет TUN и опубликует STOPPED,
+            // пользователю не нужно. Снимок догонит через requestUpdate из сервиса.
+            renderTile(TunnelState.Phase.STOPPED)
         } else {
             val prep = VpnService.prepare(this)
             if (prep != null) {
@@ -55,16 +56,34 @@ class TunnelTileService : TileService() {
                 } else {
                     startService(startIntent)
                 }
-                qsTile?.state = Tile.STATE_ACTIVE
-                qsTile?.updateTile()
+                // Туннель поднимается не мгновенно: без этой строки плитка успевала
+                // показать «Выкл» поверх уже начавшегося запуска.
+                renderTile(TunnelState.Phase.STARTING)
             }
         }
     }
 
-    private fun updateTileState() {
+    /**
+     * Перерисовывает плитку по снимку [TunnelState].
+     *
+     * [override] — фаза для мгновенного отклика на нажатие; null — берём актуальную фазу
+     * с поправкой на флаги сервиса (снимок может быть старше, если сервис поднялся раньше).
+     */
+    private fun renderTile(override: TunnelState.Phase? = null) {
         val tile = qsTile ?: return
+        val snapshot = TunnelState.snapshot()
+        val phase = override ?: TunnelState.effectivePhase(
+            snapshot,
+            TunnelVpnService.isRunning,
+            TunnelVpnService.isReady
+        )
         tile.label = "Auto-Tunnel"
-        tile.state = if (TunnelVpnService.isRunning) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        // STARTING тоже «активна»: нажатие на поднимающийся туннель должен его выключать.
+        tile.state = if (phase == TunnelState.Phase.STOPPED) Tile.STATE_INACTIVE else Tile.STATE_ACTIVE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // Android 10+: подзаголовок «🇩🇪 64 мс» вместо безликого ON/OFF.
+            tile.subtitle = TunnelState.tileSubtitle(snapshot, phase)
+        }
         tile.updateTile()
     }
 }

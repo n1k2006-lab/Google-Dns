@@ -120,6 +120,11 @@ class TunnelVpnService : VpnService() {
         private const val IDLE_TIMEOUT_MS = 180_000L
         private const val STATS_INTERVAL_MS = 3_000L
         private const val STATS_INTERVAL_SCREEN_OFF_MS = 15_000L
+        /**
+         * Тик монитора — раз в 3 секунды, но плитке и виджету столько обновлений не нужно:
+         * скорость уходит в SystemUI не чаще раза в 5 секунд (смена узла/пинга — сразу).
+         */
+        private const val UI_SPEED_REFRESH_MS = 5_000L
         private const val CLASH_API_BASE = "http://127.0.0.1:9090"
         /** Сколько узлов максимум проверяем по стране за один скан. */
         private const val MAX_GEMINI_PROBES = 20
@@ -216,6 +221,10 @@ class TunnelVpnService : VpnService() {
     private var lastTrafficBytes = -1L
     @Volatile
     private var idleSinceMs = 0L
+
+    /** Когда последний раз обновляли SystemUI из-за скорости (не чаще [UI_SPEED_REFRESH_MS]). */
+    @Volatile
+    private var lastSpeedUiAt = 0L
 
     private fun getStopMode(): String {
         return getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
@@ -432,6 +441,10 @@ class TunnelVpnService : VpnService() {
         isRunning = true
         isReady = false
         ignoredNodes.clear()
+        // Плитка и виджет получают фазу STARTING сразу: до этого они показывали «Выкл»
+        // всё время, пока грузилась подписка и поднимался libbox.
+        TunnelState.starting(nodeCount = Prefs.getLastNodeCount(this))
+        requestTileAndWidget()
         registerSystemWatchers()
         installLocalProxyAuth()
         // last_node и favorite_node приводим к одному узлу до чтения конфига: иначе
@@ -440,8 +453,6 @@ class TunnelVpnService : VpnService() {
         syncNodePrefsOnStart()
         startForegroundNotification("Запуск туннеля...")
         startProMonitor()
-        TunnelTileService.requestUpdate(this)
-        TunnelWidgetProvider.requestUpdate(this)
 
         Thread {
             try {
@@ -525,6 +536,11 @@ class TunnelVpnService : VpnService() {
                 service.start()
 
                 isReady = true
+                // Туннель реально работает: плитка, виджет и ярлык Gemini узнают об этом
+                // событием из TunnelState, а не опросом флага раз в 150 мс.
+                TunnelState.nodeCount(nodeCount)
+                TunnelState.ready()
+                requestTileAndWidget()
                 startForegroundNotification(
                     when {
                         isPinMode() && isGeminiOnlyEnabled() ->
@@ -545,6 +561,10 @@ class TunnelVpnService : VpnService() {
                     Toast.makeText(applicationContext, "Ошибка туннеля: ${e.message}", Toast.LENGTH_LONG).show()
                 }
                 stopTunnel()
+                // Причину оставляем в снимке: ярлык Gemini показывает её в карточке,
+                // иначе пользователь видел бы только «Ожидаю запуск туннеля...».
+                TunnelState.failure("Ошибка туннеля: ${e.message}")
+                requestTileAndWidget()
             }
         }.start()
     }
@@ -745,6 +765,26 @@ class TunnelVpnService : VpnService() {
         }
     }
 
+    /**
+     * Перерисовать плитку и виджет. Раньше вызовы были разбросаны по сервису, и после
+     * смены узла/страны UI оставался с прошлым флагом до следующего открытия шторки.
+     */
+    private fun requestTileAndWidget() {
+        TunnelTileService.requestUpdate(this)
+        TunnelWidgetProvider.requestUpdate(this)
+    }
+
+    /**
+     * Обновление из-за скорости: тик монитора идёт раз в 3 секунды, а RemoteViews и плитка
+     * в SystemUI — дорогие; чаще раза в [UI_SPEED_REFRESH_MS] их не трогаем.
+     */
+    private fun requestSpeedUi() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastSpeedUiAt < UI_SPEED_REFRESH_MS) return
+        lastSpeedUiAt = now
+        requestTileAndWidget()
+    }
+
     private fun loadCountryCache(): MutableMap<String, NodeCountryCache.Entry> =
         NodeCountryCache.parse(
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_NODE_COUNTRY_CACHE, null)
@@ -845,6 +885,12 @@ class TunnelVpnService : VpnService() {
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
             .putString(NodeSelection.KEY_LAST_NODE, node)
             .apply()
+        // Смена узла видна в UI сразу: флаг берём из тега (реальную страну уточнит проба).
+        TunnelState.nodeChanged(
+            node = node,
+            country = GeminiRegions.codeOfTag(node).ifEmpty { null }
+        )
+        requestTileAndWidget()
         // Даём sing-box пересоздать соединения, иначе проба уйдёт через прежний узел.
         try {
             Thread.sleep(WARMUP_DELAY_MS)
@@ -1144,6 +1190,16 @@ class TunnelVpnService : VpnService() {
         pageVerified: Boolean = false
     ) {
         if (!isRunning) return
+        // Вердикт Gemini и реальная страна выхода уходят в общий снимок: плитка и виджет
+        // показывают «🇩🇪 64 мс», а не безликое «Активен».
+        TunnelState.nodeChanged(
+            node = node,
+            country = country,
+            geminiStatus = status,
+            pageVerified = pageVerified,
+            delayMs = delay
+        )
+        requestTileAndWidget()
         val label = if (country != null) GeminiRegions.label(country) else formatNodeLabel(node, delay)
         val pingStr = if (delay > 0) " (${delay} мс)" else ""
         // Сводка проверки: в шторке сразу видно, сколько серверов реально работает с Gemini.
@@ -1253,6 +1309,8 @@ class TunnelVpnService : VpnService() {
         if (!force && now - lastAutoGeminiScanAt < GEMINI_AUTO_RESCAN_MS) return
         lastAutoGeminiScanAt = now
         geminiScanActive = true
+        // Живой прогресс для ярлыка Gemini: карточка показывает «Проверяю Gemini: 3/12».
+        TunnelState.scanStarted()
         // Слот scanThread: stopTunnel() прерывает скан, чтобы после выключения VPN
         // не осталось ни сетевых проб, ни строк «Проверяю Gemini...» в шторке.
         workers.start(WORKER_SCAN) {
@@ -1262,6 +1320,7 @@ class TunnelVpnService : VpnService() {
                 AppLog.w(TAG, "Не удалось проверить регионы Gemini", e)
             } finally {
                 geminiScanActive = false
+                TunnelState.scanFinished()
             }
         }
     }
@@ -1360,6 +1419,8 @@ class TunnelVpnService : VpnService() {
         }
 
         val probeLimit = if (sweepAll) MAX_GEMINI_SWEEP else MAX_GEMINI_PROBES
+        // Всего к проверке: прогресс в карточке ярлыка Gemini считается от этого числа.
+        TunnelState.scanStarted(toCheck.size)
         val closedCountries = linkedSetOf<String>()
         var probeFailures = 0
         var checked = 0
@@ -1384,6 +1445,7 @@ class TunnelVpnService : VpnService() {
                 AppLog.w(TAG, "Узел ${candidate.name}: ни страну, ни страницу Gemini определить не удалось")
                 // Проверка не работает сразу у нескольких живых узлов — дальше бессмысленно.
                 if (probeFailures >= MAX_PROBE_FAILURES) break
+                TunnelState.scanProgress(checked, toCheck.size, okCount)
                 if (sweepAll) notifySweepProgress(checked, toCheck.size, okCount, blockedCount, unknownCount)
                 continue
             }
@@ -1404,6 +1466,7 @@ class TunnelVpnService : VpnService() {
                 }
                 GeminiRegions.Status.UNKNOWN -> unknownCount++
             }
+            TunnelState.scanProgress(checked, toCheck.size, okCount)
             if (sweepAll) notifySweepProgress(checked, toCheck.size, okCount, blockedCount, unknownCount)
         }
 
@@ -1446,6 +1509,8 @@ class TunnelVpnService : VpnService() {
     /** Запоминает выбранный узел и показывает страну в шторке. */
     private fun finishGeminiPick(node: String, country: String?, delay: Int, pageVerified: Boolean) {
         ignoredNodes.clear()
+        // Рабочий узел найден — прежняя ошибка скана больше не актуальна.
+        TunnelState.failure(null)
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
             .putString(NodeSelection.KEY_LAST_NODE, node)
             .apply()
@@ -1497,6 +1562,8 @@ class TunnelVpnService : VpnService() {
             Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
         }
         AppLog.w(TAG, message)
+        // Причина остаётся в снимке: ярлык Gemini показывает её в карточке, а не молчит.
+        TunnelState.failure(message)
         refreshPickerIfVisible()
     }
 
@@ -2005,12 +2072,16 @@ class TunnelVpnService : VpnService() {
         // Токен остановки: если за время закрытия ресурсов пользователь успел нажать
         // «Старт», stopSelf() нового сервиса не касается (иначе VPN гас сразу после старта).
         val stopToken = lifecycle.beginStop()
+        // Снимок сбрасываем сразу: плитка, виджет и ярлык Gemini не должны показывать
+        // страну и пинг уже выключенного туннеля.
+        TunnelState.stopped()
         // Прерываем фоновые потоки до всех проверок: скан (scanThread), переключение сервера
         // (switchThread) и синхронизацию страны (countrySyncThread). Иначе после выключения VPN
         // они продолжали сетевые пробы, переключали узлы и показывали тосты «Проверяю регион».
         workers.cancelAll()
         if (!isRunning && boxService == null && tunInterface == null) {
             startedByMonitor = false
+            requestTileAndWidget()
             stopSelf()
             return
         }
@@ -2022,8 +2093,7 @@ class TunnelVpnService : VpnService() {
         stopProMonitor()
         stopGeminiHealthWatch()
         stopForeground(STOP_FOREGROUND_REMOVE)
-        TunnelTileService.requestUpdate(this)
-        TunnelWidgetProvider.requestUpdate(this)
+        requestTileAndWidget()
 
         // Забираем ресурсы под тем же замком, под которым их публикует запуск:
         // либо здесь уже лежит готовый boxService, либо запуск увидит, что устарел.
@@ -2544,6 +2614,8 @@ class TunnelVpnService : VpnService() {
             var lastPingMs = -1
             var failCount = 0
             var tick = 0
+            /** Последний пинг, уже отправленный в SystemUI (чтобы не дёргать его зря). */
+            var publishedPing = -1
 
             while (proMonitorActive && isRunning) {
                 val pm = getSystemService(POWER_SERVICE) as? android.os.PowerManager
@@ -2624,6 +2696,18 @@ class TunnelVpnService : VpnService() {
                             )
                         }
                     }
+                }
+
+                // Живой снимок для плитки и виджета: пинг и скорости идут в TunnelState.
+                // Пинг меняется редко и сразу виден пользователю — обновляем SystemUI
+                // немедленно; чистая скорость ждёт троттлинга (не чаще [UI_SPEED_REFRESH_MS]).
+                TunnelState.traffic(lastRxRate, lastTxRate)
+                TunnelState.ping(lastPingMs)
+                if (lastPingMs != publishedPing) {
+                    publishedPing = lastPingMs
+                    requestTileAndWidget()
+                } else {
+                    requestSpeedUi()
                 }
 
                 val pingStr = if (lastPingMs > 0) " | ${lastPingMs} мс" else ""

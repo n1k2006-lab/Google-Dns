@@ -52,6 +52,10 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
+    // Живое состояние туннеля (TunnelState): плитка/виджет/ярлык Gemini подписаны на StateFlow,
+    // а не опрашивают флаги сервиса по таймеру. lifecycle-runtime-ktx даёт lifecycleScope.
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
     // Автоматически подключит libbox.aar, если положишь его в app/libs/
     implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar", "*.jar"))))
 
