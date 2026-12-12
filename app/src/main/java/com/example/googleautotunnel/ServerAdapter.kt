@@ -57,7 +57,7 @@ class ServerAdapter(
             binding.rowBadge.text = "${row.badge} · ${row.name}"
             binding.rowPing.text = if (row.delayMs > 0) "${row.delayMs} мс" else "—"
             binding.rowPing.setTextColor(
-                ContextCompat.getColor(context, pingColor(row.delayMs))
+                ContextCompat.getColor(context, TunnelUi.pingColor(row.delayMs))
             )
             binding.rowFavorite.text = if (row.isFavorite) "⭐" else "☆"
             // Скрытый узел доступен вручную, но в автопереключении не участвует —
@@ -71,13 +71,6 @@ class ServerAdapter(
             }
             binding.rowFavorite.setOnClickListener { onFavorite(row) }
             binding.rowTrust.setOnClickListener { onTrust(row) }
-        }
-
-        private fun pingColor(delayMs: Int): Int = when {
-            delayMs <= 0 -> R.color.state_stopped
-            delayMs < 120 -> R.color.ping_fast
-            delayMs < 250 -> R.color.ping_medium
-            else -> R.color.ping_slow
         }
     }
 

@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.example.googleautotunnel.databinding.ActivityGeminiLauncherBinding
@@ -31,7 +32,6 @@ class GeminiLauncherActivity : AppCompatActivity() {
 
     companion object {
         private const val TAG = "GeminiLauncher"
-        private const val REQ_VPN = 2001
         private const val GEMINI_PKG = "com.google.android.apps.bard"
         private const val GOOGLE_PKG = "com.google.android.googlequicksearchbox"
         /** Сколько ждём готовности туннеля, прежде чем открыть Gemini «как есть». */
@@ -41,6 +41,24 @@ class GeminiLauncherActivity : AppCompatActivity() {
     }
 
     private lateinit var binding: ActivityGeminiLauncherBinding
+
+    /**
+     * Запрос VPN-разрешения через Activity Result API: устаревший API запроса
+     * больше не используется, а колбэк получает результат даже после пересоздания Activity.
+     */
+    private val vpnPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            AppLog.i(TAG, "VPN-разрешение выдано пользователем")
+            startVpnAndLaunchGemini()
+        } else {
+            // Toast через applicationContext: Activity может быть уже уничтожена.
+            AppLog.w(TAG, "VPN-разрешение не выдано (resultCode=${result.resultCode})")
+            Toast.makeText(applicationContext, "Нужно VPN-разрешение", Toast.LENGTH_SHORT).show()
+            finish()
+        }
+    }
 
     /** Ожидание готовности туннеля: отменяется кнопками «Отмена» / «Открыть сейчас». */
     private var waitJob: Job? = null
@@ -68,25 +86,9 @@ class GeminiLauncherActivity : AppCompatActivity() {
         val prep = VpnService.prepare(this)
         if (prep != null) {
             AppLog.i(TAG, "Нет VPN-разрешения — показываем системный запрос")
-            @Suppress("DEPRECATION")
-            startActivityForResult(prep, REQ_VPN)
+            vpnPermissionLauncher.launch(prep)
         } else {
             startVpnAndLaunchGemini()
-        }
-    }
-
-    @Deprecated("Deprecated in Java")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != REQ_VPN) return
-        if (resultCode == RESULT_OK) {
-            AppLog.i(TAG, "VPN-разрешение выдано пользователем")
-            startVpnAndLaunchGemini()
-        } else {
-            // Toast через applicationContext: Activity может быть уже уничтожена.
-            AppLog.w(TAG, "VPN-разрешение не выдано (resultCode=$resultCode)")
-            Toast.makeText(applicationContext, "Нужно VPN-разрешение", Toast.LENGTH_SHORT).show()
-            finish()
         }
     }
 

@@ -11,6 +11,25 @@ android {
             keyAlias = "androiddebugkey"
             keyPassword = "android"
         }
+        create("release") {
+            // Ключ приходит только из CI (GitHub Secrets). Локальная сборка без
+            // секретов не падает: конфиг остаётся пустым, а release подписывается debug-ключом.
+            val ksPath = System.getenv("RELEASE_KEYSTORE_PATH")
+            val ksStorePass = System.getenv("RELEASE_STORE_PASSWORD")
+            val ksAlias = System.getenv("RELEASE_KEY_ALIAS")
+            val ksKeyPass = System.getenv("RELEASE_KEY_PASSWORD")
+            if (!ksPath.isNullOrBlank() &&
+                !ksStorePass.isNullOrBlank() &&
+                !ksAlias.isNullOrBlank() &&
+                !ksKeyPass.isNullOrBlank() &&
+                file(ksPath).exists()
+            ) {
+                storeFile = file(ksPath)
+                storePassword = ksStorePass
+                keyAlias = ksAlias
+                keyPassword = ksKeyPass
+            }
+        }
     }
 
     namespace = "com.example.googleautotunnel"
@@ -22,11 +41,25 @@ android {
         targetSdk = 34
         versionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1)
         versionName = "1.0.${System.getenv("GITHUB_RUN_NUMBER") ?: "1"}"
+        // libbox.aar собран gomobile только под android/arm64: другие ABI
+        // тянули бы пустые jniLibs и ломали загрузку нативного кода.
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // R8 вырезает неиспользуемый код и ресурсы; правила для JNI/рефлексии
+            // libbox лежат в proguard-rules.pro.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            val releaseSigning = signingConfigs.getByName("release")
+            signingConfig = if (releaseSigning.storeFile != null) {
+                releaseSigning
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

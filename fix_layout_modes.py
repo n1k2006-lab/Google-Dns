@@ -135,6 +135,30 @@ assert "viewBinding = true" in build_gradle, "ViewBinding не включён"
 assert "fragment-ktx:1.8.2" in build_gradle, "Нет androidx.fragment:fragment-ktx:1.8.2"
 assert "recyclerview:1.3.2" in build_gradle, "Нет androidx.recyclerview:recyclerview:1.3.2"
 
+# --- Release-сборка: R8, ABI libbox.aar и защита JNI/рефлексии ---
+assert "isMinifyEnabled = true" in build_gradle, "Release должен собираться с включённым R8"
+assert "isShrinkResources = true" in build_gradle, \
+    "Release должен сжимать неиспользуемые ресурсы"
+assert 'abiFilters += "arm64-v8a"' in build_gradle, \
+    "libbox.aar собран только под arm64-v8a — ABI нужно зафиксировать"
+assert 'create("release")' in build_gradle, \
+    "Нет release signingConfig из переменных окружения"
+for env_var in (
+    "RELEASE_KEYSTORE_PATH",
+    "RELEASE_STORE_PASSWORD",
+    "RELEASE_KEY_ALIAS",
+    "RELEASE_KEY_PASSWORD",
+):
+    assert env_var in build_gradle, f"Release-подпись не читает {env_var}"
+# R8 не видит JNI-биндинги gomobile, динамический Proxy PlatformInterface и
+# рефлексию updateDefaultInterface: без keep-правил туннель упадёт только в release.
+proguard_rules = read_text("app/proguard-rules.pro")
+for keep_rule in ("-keep class go.**", "-keep class io.nekohasekai.**"):
+    assert keep_rule in proguard_rules, \
+        f"В proguard-rules.pro нет {keep_rule}: R8 сломает JNI/Proxy/рефлексию libbox"
+assert "-keepattributes SourceFile,LineNumberTable" in proguard_rules, \
+    "Без SourceFile/LineNumberTable стектрейсы в AppLog нечитаемы"
+
 # --- Настройки: группировка по карточкам и режим автоотключения ---
 assert "MaterialCardView" in settings_layout, "Настройки должны быть сгруппированы в карточки"
 assert "private fun setupStopModeSelector()" in settings_code, \
@@ -213,7 +237,18 @@ for view_id in (
 ):
     assert f"@+id/{view_id}" in item_layout, f"В item_server.xml нет {view_id}"
 for color in ("ping_fast", "ping_medium", "ping_slow"):
-    assert f"R.color.{color}" in adapter_code, f"Пинг не окрашивается через {color}"
+    assert f"R.color.{color}" in helper_code, f"Пинг не окрашивается через {color}"
+# Цвет пинга живёт в одном месте (TunnelUi): два одинаковых метода в экранах
+# расходились при правках порогов.
+assert "fun pingColor(delayMs: Int): Int" in helper_code, \
+    "Цвет пинга должен считаться в TunnelUi.pingColor"
+assert "TunnelUi.pingColor(row.delayMs)" in adapter_code, \
+    "Строка списка серверов должна брать цвет пинга из TunnelUi"
+assert "TunnelUi.pingColor(snapshot.pingMs)" in home_code, \
+    "Главная должна брать цвет пинга из TunnelUi"
+for screen_code, screen_name in ((home_code, "HomeFragment.kt"), (adapter_code, "ServerAdapter.kt")):
+    assert "private fun pingColor(" not in screen_code, \
+        f"{screen_name}: pingColor продублирован — используйте TunnelUi.pingColor"
 assert "setOnLongClickListener" in adapter_code, "Долгое нажатие не переключает чёрный список"
 assert "serverSearch.doAfterTextChanged" in servers_code, "Поиск не фильтрует список"
 
@@ -683,5 +718,17 @@ assert "fun cancel(name: String)" in workers_code, "BackgroundWorkers не ум�
 assert "TunnelVpnService.ACTION_CANCEL_SCAN" in servers_code, \
     "Кнопка «Стоп скан» не отправляет ACTION_CANCEL_SCAN"
 assert '"Стоп скан"' in servers_code, "Кнопка во время скана должна называться «Стоп скан»"
+
+# --- Ярлык Gemini: VPN-разрешение через Activity Result API, без устаревшего API ---
+launcher_code = read_text(f"{BASE}/GeminiLauncherActivity.kt")
+assert "ActivityResultContracts.StartActivityForResult()" in launcher_code, \
+    "Запрос VPN-разрешения в ярлыке должен идти через Activity Result API"
+assert "vpnPermissionLauncher.launch(prep)" in launcher_code, \
+    "Системный запрос VPN не запускается через лаунчер"
+assert "startActivityForResult" not in launcher_code, \
+    "Устаревший startActivityForResult в ярлыке больше не используется"
+assert "REQ_VPN" not in launcher_code, "Код запроса REQ_VPN больше не нужен"
+assert "override fun onActivityResult" not in launcher_code, \
+    "Колбэк onActivityResult заменён ActivityResultContracts"
 
 print("OK: вкладки (главная/серверы/настройки), список серверов, режимы и шторка согласованы")

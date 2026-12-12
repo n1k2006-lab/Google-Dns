@@ -204,7 +204,7 @@ class HomeFragment : Fragment() {
         binding.connPing.text =
             if (snapshot.pingMs > 0) "Пинг: ${snapshot.pingMs} мс" else "Пинг: —"
         binding.connPing.setTextColor(
-            ContextCompat.getColor(requireContext(), pingColor(snapshot.pingMs))
+            ContextCompat.getColor(requireContext(), TunnelUi.pingColor(snapshot.pingMs))
         )
         binding.connSpeed.text = "↓ ${TunnelState.formatSpeed(snapshot.rxBytesPerSec)}" +
             " · ↑ ${TunnelState.formatSpeed(snapshot.txBytesPerSec)}"
@@ -238,14 +238,6 @@ class HomeFragment : Fragment() {
             GeminiRegions.Status.UNSUPPORTED -> "🚫 Gemini недоступен в этом регионе"
             GeminiRegions.Status.UNKNOWN -> "❔ ещё не проверено"
         }
-    }
-
-    /** Цвет пинга: зелёный <120 мс, жёлтый <250 мс, красный >=250 мс. */
-    private fun pingColor(delayMs: Int): Int = when {
-        delayMs <= 0 -> R.color.state_stopped
-        delayMs < 120 -> R.color.ping_fast
-        delayMs < 250 -> R.color.ping_medium
-        else -> R.color.ping_slow
     }
 
     private fun toast(text: String) {

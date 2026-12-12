@@ -56,14 +56,31 @@ jobs:
       - name: Run unit tests
         run: gradle testDebugUnitTest --stacktrace
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --stacktrace
+      # secrets.* нельзя использовать в if: (GitHub Actions не разрешает это
+      # в ряде контекстов), поэтому наличие секрета проверяется внутри bash.
+      - name: Decode release keystore (if configured)
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "${RELEASE_KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > /tmp/release.keystore
+            echo "RELEASE_KEYSTORE_PATH=/tmp/release.keystore" >> "$GITHUB_ENV"
+          else
+            echo "RELEASE_KEYSTORE_BASE64 is not set; using fallback signing."
+          fi
+
+      - name: Build Release APK
+        env:
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: gradle assembleRelease --stacktrace
 
       - name: Rename APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk GoogleAutoTunnel-debug.apk
+        run: cp app/build/outputs/apk/release/app-release.apk GoogleAutoTunnel-release.apk
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: GoogleAutoTunnel-APK
-          path: GoogleAutoTunnel-debug.apk
+          path: GoogleAutoTunnel-release.apk

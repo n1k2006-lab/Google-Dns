@@ -159,6 +159,14 @@ object TunnelUi {
         return "$country · $nodeTag"
     }
 
+    /** Цвет пинга: зелёный <120 мс, жёлтый <250 мс, красный >=250 мс. */
+    fun pingColor(delayMs: Int): Int = when {
+        delayMs <= 0 -> R.color.state_stopped
+        delayMs < 120 -> R.color.ping_fast
+        delayMs < 250 -> R.color.ping_medium
+        else -> R.color.ping_slow
+    }
+
     /** Включает или выключает туннель — кнопка Вкл/Выкл и пустое состояние списка. */
     fun toggleTunnel(context: Context) {
         val action = if (TunnelVpnService.isRunning) {
