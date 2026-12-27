@@ -10,6 +10,11 @@
 # Часть 5: проверяем экономию батареи в urltest (interval/idle_timeout), чистые классы
 # ConnectivityWatchdog и SubscriptionHealthPolicy (плюс их JVM-тесты), склейку
 # SubscriptionAutoRefresh и опциональность Спецвозможностей (autoMonitorSwitch).
+# Часть 7: проверяем активность отдельных ссылок подписок — чистую модель
+# SubscriptionSourcesState (тумблер, «Оставить только эту», сериализация), выдачу
+# только активных источников из Prefs/TunnelVpnService/SubscriptionAutoRefresh,
+# отсутствие подмешивания FALLBACK_SUB_URLS при рабочей своей ссылке и UI списка
+# источников в SettingsFragment (тумблер + ⋮ меню).
 
 import os
 import re
@@ -832,6 +837,7 @@ for path in (
     "NodeQuotaSelector.kt",
     "ConfigRoutePatcher.kt",
     "SubscriptionSourceFormatter.kt",
+    "SubscriptionSourcesState.kt",
 ):
     assert os.path.exists(f"{BASE}/{path}"), f"Нет {path}"
 for path in (
@@ -855,6 +861,7 @@ for path in (
     "NodeQuotaSelectorTest.kt",
     "ConfigRoutePatcherTest.kt",
     "SubscriptionSourceFormatterTest.kt",
+    "SubscriptionSourcesStateTest.kt",
 ):
     assert os.path.exists(f"app/src/test/java/com/example/googleautotunnel/{path}"), \
         f"Нет тестов {path}"
@@ -887,9 +894,13 @@ assert "byPage" in status_view and "по гео-IP" in status_view, \
 
 # --- Подписка перечитывается только при реальном изменении ---
 prefs_code = read_text(f"{BASE}/Prefs.kt")
-assert "sameSourceList" in prefs_code, "setProxyUri должен сравнивать список подписок"
-assert "putBoolean(KEY_FORCE_REFRESH, true)" not in prefs_code, \
-    "force_refresh нельзя ставить безусловно: это стирает кэш при каждом сохранении"
+# Часть 7: сравнивается не текст поля, а реально активный набор источников:
+# выключенная тумблером подписка кэш конфига не сбрасывает.
+assert "sameActiveSources" in prefs_code, \
+    "setProxyUri/setDisabledSources должны сравнивать активные подписки"
+assert "putBoolean(KEY_FORCE_REFRESH, changed)" in prefs_code and \
+    "if (changed) editor.putBoolean(KEY_FORCE_REFRESH, true)" in prefs_code, \
+    "force_refresh ставится только при реальном изменении активного набора"
 assert "sameSourceList" in read_text(f"{BASE}/SubscriptionParser.kt"), \
     "Нет сравнения списков подписок (sameSourceList)"
 
@@ -1883,6 +1894,123 @@ for expected in (
     "fun redactSecrets_masksWholeVmessLink(",
 ):
     assert expected in log_sharing_test_code, f"LogSharingTest: нет {expected}"
+
+
+# --- Часть 7: активность отдельных ссылок подписок (тумблер и «Оставить только эту») ---
+# Чистая модель без Android API: тумблер, «оставить только эту» и сериализация
+# выключенных источников проверяются JVM-тестами, а не эмулятором.
+sources_state_path = f"{BASE}/SubscriptionSourcesState.kt"
+assert os.path.exists(sources_state_path), "Нет SubscriptionSourcesState.kt"
+sources_state_code = read_text(sources_state_path)
+assert "import android" not in sources_state_code, \
+    "SubscriptionSourcesState должен быть без Android API (иначе не проверить на JVM)"
+for expected in (
+    "fun activeSources(",
+    "fun prune(",
+    "fun toggle(",
+    "fun solo(",
+    "fun enableAll(",
+    "fun serializeDisabled(",
+    "fun parseDisabled(",
+    "fun sameActiveSources(",
+):
+    assert expected in sources_state_code, f"В SubscriptionSourcesState нет {expected}"
+
+assert 'const val KEY_DISABLED_SOURCES = "disabled_sources"' in prefs_code, \
+    "В Prefs нет KEY_DISABLED_SOURCES"
+for expected in (
+    "fun getAllSubscriptionUrls(",
+    "fun getDisabledSources(",
+    "fun setDisabledSources(",
+    "fun getActiveSubscriptionUrls(",
+    "fun getActiveProxyUri(",
+):
+    assert expected in prefs_code, f"Prefs не умеет {expected}"
+assert "SubscriptionSourcesState.prune(" in prefs_code and \
+    "SubscriptionSourcesState.sameActiveSources(" in prefs_code, \
+    "Prefs не сверяет активные источники перед сбросом кэша конфига"
+# Уже выставленный «перекачать» не сбрасывается повторным сохранением тумблеров.
+set_disabled_body = prefs_code.split("fun setDisabledSources(")[1].split(
+    "fun getActiveSubscriptionUrls(")[0]
+assert "if (changed) editor.putBoolean(KEY_FORCE_REFRESH, true)" in set_disabled_body, \
+    "setDisabledSources должен выставлять KEY_FORCE_REFRESH только при смене активного набора"
+
+# Сервис качает только активные источники и не подставляет дефолт вместо выключенных.
+assert "Prefs.getActiveProxyUri(this)" in service, \
+    "TunnelVpnService должен собирать конфиг из активных подписок"
+assert "Prefs.getSubscriptionUrls(this).joinToString" not in service, \
+    "Старт туннеля не должен брать все подписки вместе с выключенными"
+assert "const val ERROR_ALL_SUBSCRIPTIONS_DISABLED" in service, \
+    "Нет понятной ошибки «Все подписки выключены»"
+assert "Все подписки выключены — включите хотя бы одну в настройках" in service, \
+    "Текст ошибки про выключенные подписки потерян"
+assert "Prefs.getActiveSubscriptionUrls(this)" in service, \
+    "Снимок подписок для фонового обновления должен брать активные источники"
+assert "Prefs.FALLBACK_SUB_URLS" in service, \
+    "Резервные подписки остаются на случай, когда свои источники не дали узлов"
+
+# Автообновление «выгоревших» подписок смотрит только на активные ссылки.
+assert "Prefs.getActiveSubscriptionUrls(context)" in auto_refresh_code, \
+    "SubscriptionAutoRefresh должен проверять активные HTTP-подписки"
+
+# Бесплатные резервные подписки не подмешиваются к рабочей пользовательской ссылке:
+# раньше они доливались, как только своих узлов было меньше 60.
+assert "MAX_COLLECTED" not in parser_code, \
+    "Резервные подписки больше не ограничиваются числом узлов: при своих они не нужны"
+assert "srcIndex == primaryCount" in parser_code, \
+    "Резервные подписки должны качаться, только когда свои источники не дали узлов"
+for expected in (
+    "fun fallbackSubscriptionsAreNotMixedIntoWorkingUserSubscription(",
+    "fun fallbackSubscriptionsAreUsedWhenUserSourcesGiveNoNodes(",
+):
+    assert expected in parser_test_code, f"SubscriptionParserTest: нет {expected}"
+
+# UI: тумблер на каждую ссылку и меню «Оставить только эту / Включить все / Копировать / Удалить».
+for expected in (
+    "private fun toggleSourceEnabled(",
+    "private fun showSourceActions(",
+    "private fun soloSource(",
+    "private fun enableAllSources(",
+    "private fun copySource(",
+    "SubscriptionSourcesState.toggle(",
+    "SubscriptionSourcesState.solo(",
+    "SubscriptionSourcesState.enableAll()",
+    "Должна быть включена хотя бы одна подписка",
+    "Активна только эта подписка",
+    "Ссылка скопирована",
+):
+    assert expected in settings_code, f"SettingsFragment: нет {expected}"
+assert "R.drawable.ic_more_vert" in settings_code, \
+    "Кнопка меню подписки должна использовать иконку «⋮»"
+assert "MaterialCheckBox" in settings_code, "Строка подписки должна иметь тумблер включения"
+assert "alpha = if (enabled) 1f else 0.5f" in settings_code, \
+    "Выключенная подписка должна приглушаться"
+assert "Активных подписок: " in settings_code, \
+    "Сводка должна показывать, сколько подписок активно"
+assert '"disabled_sources"' in settings_code and \
+    'obj.opt("disabled_sources")' in settings_code, \
+    "Экспорт/импорт бэкапа не сохраняет выключенные подписки"
+assert 'Snackbar.make(binding.root, "Источник удалён", Snackbar.LENGTH_LONG)' in settings_code and \
+    "Prefs.setDisabledSources(requireContext(), beforeDisabled)" in settings_code, \
+    "«Отменить» при удалении должен возвращать и набор выключенных подписок"
+assert "Квадрат слева включает и выключает подписку" in settings_layout, \
+    "Нет подсказки, что тумблер слева управляет подпиской"
+
+sources_state_test_code = read_text(
+    "app/src/test/java/com/example/googleautotunnel/SubscriptionSourcesStateTest.kt"
+)
+for expected in (
+    "fun activeSourcesKeepsOrderAndSkipsDisabled(",
+    "fun toggleReturnsNullForLastActiveSource(",
+    "fun soloLeavesOnlySelectedSourceActive(",
+    "fun pruneDropsRemovedSources(",
+    "fun serializeAndParseRoundTrip(",
+    "fun parseDisabledHandlesNullEmptyAndBrokenJson(",
+    "fun sameActiveSourcesDetectsChangedActiveSet(",
+    "fun sameActiveSourcesIgnoresDisabledReorder(",
+):
+    assert expected in sources_state_test_code, \
+        f"SubscriptionSourcesStateTest: нет {expected}"
 
 
 print("OK: вкладки (главная/серверы/настройки), список серверов, режимы, шторка, "

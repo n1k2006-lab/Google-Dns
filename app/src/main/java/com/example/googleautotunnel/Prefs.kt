@@ -19,6 +19,13 @@ object Prefs {
      * по умолчанию включён — локальные банки и госсервисы не должны тормозить через VPN.
      */
     const val KEY_BYPASS_LOCAL_DOMAINS = "bypass_local_domains"
+
+    /**
+     * Выключенные источники подписок (JSON-массив строк, см. [SubscriptionSourcesState]).
+     * Хранятся отдельно от списка ссылок: выключение не удаляет ссылку, её можно
+     * вернуть тумблером, а новые ссылки сразу активны.
+     */
+    const val KEY_DISABLED_SOURCES = "disabled_sources"
     private const val KEY_PROXY_URI = "proxy_uri"
     private const val KEY_FORCE_REFRESH = "force_refresh"
     private const val KEY_LAST_FETCH = "last_fetch_time"
@@ -226,10 +233,73 @@ object Prefs {
     }
 
     /** Все подписки из настроек: по одной ссылке в строке (пустые строки игнорируются). */
-    fun getSubscriptionUrls(context: Context): List<String> {
+    fun getAllSubscriptionUrls(context: Context): List<String> {
         val lines = SubscriptionParser.splitSourceUrls(getProxyUri(context))
         return if (lines.isEmpty()) listOf(DEFAULT_SUB_URL) else lines
     }
+
+    /**
+     * Выключенные пользователем источники. Набор всегда согласован со списком:
+     * удалённые из настроек ссылки из него вычищаются, иначе повторное добавление
+     * той же ссылки оставило бы её выключенной.
+     */
+    fun getDisabledSources(context: Context): Set<String> {
+        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_DISABLED_SOURCES, null)
+        return SubscriptionSourcesState.prune(
+            getAllSubscriptionUrls(context),
+            SubscriptionSourcesState.parseDisabled(raw)
+        )
+    }
+
+    /**
+     * Сохраняет набор выключенных источников.
+     *
+     * Кэш конфига перезабирается только когда поменялся реально активный набор:
+     * переключение тумблера — да, повторное сохранение того же состояния — нет.
+     * Уже выставленный [KEY_FORCE_REFRESH] здесь не сбрасывается: его снимет
+     * только успешная загрузка ([consumeForceRefresh]).
+     */
+    fun setDisabledSources(context: Context, disabled: Set<String>) {
+        val all = getAllSubscriptionUrls(context)
+        val prevDisabled = getDisabledSources(context)
+        val nextDisabled = SubscriptionSourcesState.prune(all, disabled)
+        val changed = !SubscriptionSourcesState.sameActiveSources(
+            all,
+            prevDisabled,
+            all,
+            nextDisabled
+        )
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val editor = prefs.edit()
+            .putString(
+                KEY_DISABLED_SOURCES,
+                SubscriptionSourcesState.serializeDisabled(nextDisabled)
+            )
+        if (changed) editor.putBoolean(KEY_FORCE_REFRESH, true)
+        editor.apply()
+    }
+
+    /**
+     * Только активные подписки: то, из чего собирается конфиг.
+     * Пустой список — все источники выключены (сервис покажет понятную ошибку
+     * вместо того, чтобы молча подставить [DEFAULT_SUB_URL]).
+     */
+    fun getActiveSubscriptionUrls(context: Context): List<String> =
+        SubscriptionSourcesState.activeSources(
+            getAllSubscriptionUrls(context),
+            getDisabledSources(context)
+        )
+
+    /**
+     * Список активных подписок — прежнее имя [getActiveSubscriptionUrls]:
+     * вызывающий код интересует именно то, что реально качается.
+     */
+    fun getSubscriptionUrls(context: Context): List<String> = getActiveSubscriptionUrls(context)
+
+    /** Активные источники текстом — вход [SubscriptionParser.fetchAndBuildConfig]. */
+    fun getActiveProxyUri(context: Context): String =
+        getActiveSubscriptionUrls(context).joinToString("\n")
 
     fun setProxyUri(context: Context, uri: String) {
         // Храним нормализованный список: по одной ссылке в строке, без пустых строк.
@@ -238,15 +308,35 @@ object Prefs {
         // Сравниваем с нормализованным текущим значением, а не с сырым из prefs:
         // при первом сохранении дефолтной подписки KEY_PROXY_URI ещё пуст, и раньше
         // это выставляло ложный KEY_FORCE_REFRESH = true (лишний перезабор конфига).
-        val previous = getProxyUri(context)
-        // Перечитываем подписки только когда они реально изменились: иначе обычное
-        // «Сохранить настройки» (и выбор приложений галочками) сбрасывало кэш конфига,
-        // а вместе с ним — результаты проверок регионов.
-        val changed = !SubscriptionParser.sameSourceList(previous, normalized)
+        val previousAll = getAllSubscriptionUrls(context)
+        val previousDisabled = getDisabledSources(context)
+        val nextAll = allSubscriptionUrlsOf(normalized)
+        // Удалённые ссылки уходят из выключенных, новые (из буфера/ACTION_SEND)
+        // автоматически активны: их в наборе выключенных просто нет.
+        val nextDisabled = SubscriptionSourcesState.prune(nextAll, previousDisabled)
+        // Перечитываем подписки только когда реально поменялся активный набор: иначе
+        // обычное «Сохранить настройки» (и выбор приложений галочками) сбрасывало кэш
+        // конфига, а вместе с ним — результаты проверок регионов.
+        val changed = !SubscriptionSourcesState.sameActiveSources(
+            previousAll,
+            previousDisabled,
+            nextAll,
+            nextDisabled
+        )
         prefs.edit()
             .putString(KEY_PROXY_URI, normalized)
+            .putString(
+                KEY_DISABLED_SOURCES,
+                SubscriptionSourcesState.serializeDisabled(nextDisabled)
+            )
             .putBoolean(KEY_FORCE_REFRESH, changed)
             .apply()
+    }
+
+    /** Источники так, как их увидит [getAllSubscriptionUrls] после сохранения [normalized]. */
+    private fun allSubscriptionUrlsOf(normalized: String): List<String> {
+        val lines = SubscriptionParser.splitSourceUrls(normalized)
+        return if (lines.isEmpty()) listOf(DEFAULT_SUB_URL) else lines
     }
 
     /**

@@ -25,7 +25,9 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.widget.ImageButton
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -66,6 +68,12 @@ class SettingsFragment : Fragment(), TabScrollable {
         /** Файловые менеджеры метят `.json` по-разному — принимаем все частые типы. */
         private val BACKUP_MIME_TYPES =
             arrayOf("application/json", "text/plain", "application/octet-stream")
+
+        /** Пункты компактного меню подписки (⋮): id однозначно опознают действие. */
+        private const val MENU_ACTION_SOLO = 1
+        private const val MENU_ACTION_ENABLE_ALL = 2
+        private const val MENU_ACTION_COPY = 3
+        private const val MENU_ACTION_DELETE = 4
     }
 
     private var _binding: FragmentSettingsBinding? = null
@@ -660,14 +668,23 @@ class SettingsFragment : Fragment(), TabScrollable {
     /**
      * Перерисовывает список источников из prefs. Секретные query-токены, UUID и
      * пароли в подписях не показываются — их выносит [SubscriptionSourceFormatter].
+     *
+     * Слева у каждой строки — тумблер активности: выключенная подписка остаётся
+     * в списке (её легко вернуть), но в конфиг больше не попадает.
      */
     private fun renderSourcesList() {
         if (_binding == null || !isAdded) return
-        val sources = SubscriptionParser.splitSourceUrls(Prefs.getProxyUri(requireContext()))
+        val sources = Prefs.getAllSubscriptionUrls(requireContext())
+        val disabled = Prefs.getDisabledSources(requireContext())
         val container = binding.sourcesListContainer
         container.removeAllViews()
         for (raw in sources) {
-            container.addView(buildSourceRow(SubscriptionSourceFormatter.format(raw)))
+            container.addView(
+                buildSourceRow(
+                    SubscriptionSourceFormatter.format(raw),
+                    enabled = raw !in disabled
+                )
+            )
         }
         container.isVisible = sources.isNotEmpty()
         // Многострочное поле показываем, только когда список опустел (или его
@@ -679,16 +696,39 @@ class SettingsFragment : Fragment(), TabScrollable {
         }
     }
 
-    /** Одна строка списка: название, приглушённый подзаголовок и «✕». */
-    private fun buildSourceRow(item: SubscriptionSourceFormatter.SourceItem): View {
+    /**
+     * Одна строка списка: тумблер активности, название с приглушённым подзаголовком
+     * и «⋮» с действиями («Оставить только эту», «Включить все», «Копировать», «Удалить»).
+     * Тап по текстовой области открывает то же меню.
+     */
+    private fun buildSourceRow(item: SubscriptionSourceFormatter.SourceItem, enabled: Boolean): View {
         val density = resources.displayMetrics.density
         val row = LinearLayout(requireContext()).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = (48 * density).toInt()
         }
+        val check = MaterialCheckBox(requireContext()).apply {
+            isChecked = enabled
+            contentDescription = if (enabled) "Подписка включена" else "Подписка выключена"
+            setOnClickListener { button ->
+                if (!toggleSourceEnabled(item.raw)) {
+                    // Последнюю активную подписку выключить нельзя — откатываем тумблер.
+                    (button as MaterialCheckBox).isChecked = true
+                }
+            }
+        }
+        row.addView(check)
         val texts = LinearLayout(requireContext()).apply {
             orientation = LinearLayout.VERTICAL
+            // Выключенная подписка приглушается целиком: статус виден и без тумблера.
+            alpha = if (enabled) 1f else 0.5f
+            val padding = (6 * density).toInt()
+            setPadding(padding, padding, padding, padding)
+            background = rippleBackground()
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { showSourceActions(item, this) }
         }
         val title = TextView(requireContext()).apply {
             text = item.title
@@ -714,34 +754,56 @@ class SettingsFragment : Fragment(), TabScrollable {
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
 
-        val remove = TextView(requireContext()).apply {
-            text = "✕"
-            textSize = 16f
-            gravity = Gravity.CENTER
-            contentDescription = "Удалить источник"
-            setTextColor(
+        val more = ImageButton(requireContext()).apply {
+            setImageResource(R.drawable.ic_more_vert)
+            contentDescription = "Действия с подпиской"
+            background = rippleBackground()
+            imageTintList = ColorStateList.valueOf(
                 themeColor(com.google.android.material.R.attr.colorOnSurfaceVariant, 0)
             )
-            val padding = (12 * density).toInt()
-            setPadding(padding, padding, padding, padding)
-            background = rippleBackground()
-            isClickable = true
-            isFocusable = true
-            setOnClickListener { removeSource(item.raw) }
+            setOnClickListener { showSourceActions(item, this) }
         }
-        row.addView(remove)
+        val moreSize = (40 * density).toInt()
+        row.addView(more, LinearLayout.LayoutParams(moreSize, moreSize))
         return row
+    }
+
+    /**
+     * Включает/выключает одну подписку. @return false — выключить нельзя: это
+     * последняя активная ссылка, туннелю нечего качать (см. [SubscriptionSourcesState.toggle]).
+     */
+    private fun toggleSourceEnabled(raw: String): Boolean {
+        if (_binding == null || !isAdded) return true
+        val all = Prefs.getAllSubscriptionUrls(requireContext())
+        val disabled = Prefs.getDisabledSources(requireContext())
+        val next = SubscriptionSourcesState.toggle(all, disabled, raw) ?: run {
+            toast("Должна быть включена хотя бы одна подписка")
+            return false
+        }
+        Prefs.setDisabledSources(requireContext(), next)
+        updateSubscriptionSummary()
+        renderSourcesList()
+        promptApplyRestart()
+        return true
     }
 
     /** Удаление с «Отменить»: список и prefs возвращаются к прежнему состоянию. */
     private fun removeSource(raw: String) {
         if (_binding == null || !isAdded) return
-        val before = SubscriptionParser.splitSourceUrls(Prefs.getProxyUri(requireContext()))
+        val before = Prefs.getAllSubscriptionUrls(requireContext())
+        val beforeDisabled = Prefs.getDisabledSources(requireContext())
         val after = before.filterNot { it == raw }
         if (after.size == before.size) return
         applySources(after)
         Snackbar.make(binding.root, "Источник удалён", Snackbar.LENGTH_LONG)
-            .setAction("Отменить") { applySources(before) }
+            .setAction("Отменить") {
+                applySources(before)
+                // Отмена возвращает и прежний набор выключенных подписок: иначе
+                // удаление молча включило бы то, что пользователь отключил.
+                Prefs.setDisabledSources(requireContext(), beforeDisabled)
+                updateSubscriptionSummary()
+                renderSourcesList()
+            }
             .show()
     }
 
@@ -764,7 +826,73 @@ class SettingsFragment : Fragment(), TabScrollable {
         promptApplyRestart()
     }
 
-    /** Фон «✕» с ripple из темы: без литеральных цветов и без «плоской» кнопки. */
+    /**
+     * Компактное меню действий над подпиской. Пункты, которые сейчас ничего
+     * не дают («Оставить только эту» у единственной активной ссылки, «Включить все»
+     * без выключенных), просто не показываются.
+     */
+    private fun showSourceActions(item: SubscriptionSourceFormatter.SourceItem, anchor: View) {
+        if (_binding == null || !isAdded) return
+        val all = Prefs.getAllSubscriptionUrls(requireContext())
+        val disabled = Prefs.getDisabledSources(requireContext())
+        val activeCount = SubscriptionSourcesState.activeSources(all, disabled).size
+        val isActive = item.raw !in disabled
+
+        val menu = PopupMenu(requireContext(), anchor)
+        if (all.size > 1 && !(isActive && activeCount == 1)) {
+            menu.menu.add(0, MENU_ACTION_SOLO, 0, "Оставить только эту")
+        }
+        if (disabled.isNotEmpty()) {
+            menu.menu.add(0, MENU_ACTION_ENABLE_ALL, 1, "Включить все")
+        }
+        menu.menu.add(0, MENU_ACTION_COPY, 2, "Копировать")
+        menu.menu.add(0, MENU_ACTION_DELETE, 3, "Удалить")
+        menu.setOnMenuItemClickListener { entry ->
+            when (entry.itemId) {
+                MENU_ACTION_SOLO -> soloSource(item.raw)
+                MENU_ACTION_ENABLE_ALL -> enableAllSources()
+                MENU_ACTION_COPY -> copySource(item.raw)
+                MENU_ACTION_DELETE -> removeSource(item.raw)
+                else -> return@setOnMenuItemClickListener false
+            }
+            true
+        }
+        menu.show()
+    }
+
+    /** «Оставить только эту»: все остальные источники выключаются одним действием. */
+    private fun soloSource(raw: String) {
+        if (_binding == null || !isAdded) return
+        val all = Prefs.getAllSubscriptionUrls(requireContext())
+        Prefs.setDisabledSources(requireContext(), SubscriptionSourcesState.solo(all, raw))
+        updateSubscriptionSummary()
+        renderSourcesList()
+        toast("Активна только эта подписка")
+        promptApplyRestart()
+    }
+
+    /** «Включить все»: снимает все выключения разом. */
+    private fun enableAllSources() {
+        if (_binding == null || !isAdded) return
+        Prefs.setDisabledSources(requireContext(), SubscriptionSourcesState.enableAll())
+        updateSubscriptionSummary()
+        renderSourcesList()
+        promptApplyRestart()
+    }
+
+    /** «Копировать»: в буфер кладётся исходная строка (с токеном), а не подпись из списка. */
+    private fun copySource(raw: String) {
+        val clipboard = requireContext()
+            .getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        if (clipboard == null) {
+            toast("Буфер обмена недоступен")
+            return
+        }
+        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("vpn_source", raw))
+        toast("Ссылка скопирована")
+    }
+
+    /** Фон «⋮» и текстовой области с ripple из темы: без литеральных цветов. */
     private fun rippleBackground(): android.graphics.drawable.Drawable? {
         val value = TypedValue()
         return if (requireContext().theme.resolveAttribute(
@@ -886,7 +1014,11 @@ class SettingsFragment : Fragment(), TabScrollable {
     }
 
     private fun updateSubscriptionSummary() {
-        val sources = SubscriptionParser.splitSourceUrls(binding.proxyInput.text.toString())
+        // Счётчик берём из prefs: список источников и набор выключенных живут там,
+        // поэтому сводка не расходится с тумблерами в списке.
+        val all = Prefs.getAllSubscriptionUrls(requireContext())
+        val disabled = Prefs.getDisabledSources(requireContext())
+        val active = SubscriptionSourcesState.activeSources(all, disabled).size
         val cache = NodeCountryCache.parse(
             tunnelPrefs().getString(TunnelVpnService.KEY_NODE_COUNTRY_CACHE, null)
         )
@@ -899,8 +1031,12 @@ class SettingsFragment : Fragment(), TabScrollable {
         } else {
             ""
         }
-        binding.subscriptionSummary.text =
-            "Подписок: ${sources.size} · узлов в кэше проверок: ${cache.size}$fetched"
+        binding.subscriptionSummary.text = if (disabled.isNotEmpty()) {
+            "Активных подписок: $active из ${all.size} · " +
+                "узлов в кэше проверок: ${cache.size}$fetched"
+        } else {
+            "Подписок: ${all.size} · узлов в кэше проверок: ${cache.size}$fetched"
+        }
     }
 
     /**
@@ -1041,6 +1177,12 @@ class SettingsFragment : Fragment(), TabScrollable {
         return org.json.JSONObject().apply {
             put("packages", Prefs.getTargetPackages(requireContext()).joinToString("\n"))
             put("proxy_uri", Prefs.getProxyUri(requireContext()))
+            // Выключенные подписки: без них после импорта включились бы все ссылки,
+            // которые пользователь осознанно отключил.
+            put(
+                "disabled_sources",
+                org.json.JSONArray(Prefs.getDisabledSources(requireContext()).toList())
+            )
             put("mode", Prefs.getMode(requireContext()))
             // Режим Split Tunneling переживает переустановку и переносится на другое устройство.
             put("split_mode", Prefs.getSplitMode(requireContext()))
@@ -1207,6 +1349,15 @@ class SettingsFragment : Fragment(), TabScrollable {
                 Prefs.setProxyUri(requireContext(), proxy)
                 binding.proxyInput.setText(Prefs.getProxyUri(requireContext()))
             }
+            // Выключенные подписки восстанавливаем ПОСЛЕ списка ссылок: набор
+            // проверяется на существование источников. Старый бэкап этого поля
+            // не содержит — тогда все импортированные ссылки должны быть активны.
+            Prefs.setDisabledSources(
+                requireContext(),
+                SubscriptionSourcesState.parseDisabled(
+                    obj.opt("disabled_sources")?.toString()
+                )
+            )
             val mode = obj.optString("mode", "")
             if (mode.isNotEmpty()) {
                 Prefs.setMode(requireContext(), mode)

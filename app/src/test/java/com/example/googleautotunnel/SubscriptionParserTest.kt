@@ -559,7 +559,7 @@ class SubscriptionParserTest {
     fun keepsDirectKeysWhenSubscriptionUrlIsMixedIn() {
         // Подписка в поле вперемешку с личными ключами: ключ должен попасть в конфиг,
         // даже если ссылка на подписку недоступна. Раньше первая большая подписка
-        // отрезала личные ключи по лимиту MAX_COLLECTED.
+        // отрезала личные ключи по лимиту собранных узлов.
         val key = uri("type=tcp&security=tls&sni=example.com", remark = "PL-5 Warsaw")
         val mixed = listOf("http://127.0.0.1:1/sub", key).joinToString("\n")
 
@@ -1155,8 +1155,8 @@ class SubscriptionParserTest {
     }
 
     /** Подписка из [count] узлов каждой страны (порядок стран сохраняется). */
-    private fun subscriptionBody(pairs: List<Pair<String, Int>>): String {
-        var port = 30_000
+    private fun subscriptionBody(pairs: List<Pair<String, Int>>, startPort: Int = 30_000): String {
+        var port = startPort
         val lines = ArrayList<String>()
         for ((code, count) in pairs) {
             repeat(count) { index ->
@@ -1200,6 +1200,48 @@ class SubscriptionParserTest {
             assertEquals(15, tagsWithCode(result, "DE").size)
         } finally {
             server.close()
+        }
+    }
+
+    @Test
+    fun fallbackSubscriptionsAreNotMixedIntoWorkingUserSubscription() {
+        // Своя подписка отдала узлы — бесплатные резервные качать и доливать нельзя:
+        // иначе в списке серверов появились бы чужие узлы при рабочей своей ссылке.
+        val (primaryServer, primaryUrl) = serveSubscription(subscriptionBody(listOf("DE" to 3)))
+        val (fallbackServer, fallbackUrl) = serveSubscription(
+            subscriptionBody(listOf("NL" to 5), startPort = 40_000)
+        )
+        try {
+            val result = SubscriptionParser.fetchAndBuildConfig(
+                primaryUrl,
+                listOf(fallbackUrl)
+            )
+
+            assertEquals(3L, result.nodeCount.toLong())
+            assertEquals(3, tagsWithCode(result, "DE").size)
+            assertEquals(0, tagsWithCode(result, "NL").size)
+        } finally {
+            primaryServer.close()
+            fallbackServer.close()
+        }
+    }
+
+    @Test
+    fun fallbackSubscriptionsAreUsedWhenUserSourcesGiveNoNodes() {
+        // Своя ссылка недоступна: только тогда резервная подписка спасает запуск.
+        val (fallbackServer, fallbackUrl) = serveSubscription(
+            subscriptionBody(listOf("NL" to 4), startPort = 40_000)
+        )
+        try {
+            val result = SubscriptionParser.fetchAndBuildConfig(
+                "http://127.0.0.1:1/sub",
+                listOf(fallbackUrl)
+            )
+
+            assertEquals(4L, result.nodeCount.toLong())
+            assertEquals(4, tagsWithCode(result, "NL").size)
+        } finally {
+            fallbackServer.close()
         }
     }
 

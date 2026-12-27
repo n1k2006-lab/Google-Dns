@@ -271,7 +271,7 @@
                     style="@style/CardTitle"
                     android:text="Подписки" />
 
-                <!-- Список источников: компактные строки (название + путь/протокол).
+                <!-- Список источников: компактные строки (тумблер + название + ⋮).
                      Секретные токены query-параметров и UUID в списке не показываются. -->
                 <LinearLayout
                     android:id="@+id/sourcesListContainer"
@@ -279,6 +279,10 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
                     android:orientation="vertical" />
+
+                <TextView
+                    style="@style/CardHint"
+                    android:text="Квадрат слева включает и выключает подписку · «⋮» — оставить только эту, скопировать или удалить" />
 
                 <!-- Продвинутое массовое редактирование: по умолчанию поле скрыто,
                      если список источников не пуст (см. SettingsFragment). -->

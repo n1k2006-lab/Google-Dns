@@ -78,6 +78,14 @@ class TunnelVpnService : VpnService() {
         const val KEY_NODE_COUNTRY_CACHE = "node_country_cache"
         /** Включён ли AdGuard DNS (94.140.14.14) вместо обычного 1.1.1.1. */
         const val KEY_ADBLOCK_DNS = "adblock_dns"
+
+        /**
+         * Понятная причина, когда пользователь выключил все источники подписок
+         * (тумблерами в настройках или правкой бэкапа): молча подставлять
+         * [Prefs.DEFAULT_SUB_URL] нельзя — качалось бы то, что он отключил.
+         */
+        const val ERROR_ALL_SUBSCRIPTIONS_DISABLED =
+            "Все подписки выключены — включите хотя бы одну в настройках"
         const val MODE_SCREEN_OFF = "screen_off"
         const val MODE_IDLE = "idle"
         const val MODE_MANUAL = "manual"
@@ -540,6 +548,12 @@ class TunnelVpnService : VpnService() {
                     )
                 }
                 val cacheFile = File(filesDir, CACHE_FILE_NAME)
+                // Все источники выключены (например, после ручной правки бэкапа):
+                // молча качать DEFAULT_SUB_URL нельзя — пользователь их отключил.
+                val activeProxyUri = Prefs.getActiveProxyUri(this)
+                if (activeProxyUri.isBlank()) {
+                    throw IllegalStateException(ERROR_ALL_SUBSCRIPTIONS_DISABLED)
+                }
                 val forceRefresh = Prefs.consumeForceRefresh(this)
                 val lastFetch = Prefs.getLastFetchTime(this)
                 val now = System.currentTimeMillis()
@@ -556,7 +570,7 @@ class TunnelVpnService : VpnService() {
                     }
                 } else {
                     val result = SubscriptionParser.fetchAndBuildConfig(
-                        Prefs.getSubscriptionUrls(this).joinToString("\n"),
+                        activeProxyUri,
                         Prefs.FALLBACK_SUB_URLS,
                         clashSecret = Prefs.getClashSecret(this),
                         // Пароль локального прокси — отдельный, не секрет Clash API.
@@ -931,7 +945,13 @@ class TunnelVpnService : VpnService() {
     private fun refreshCacheInBackground(cacheFile: File) {
         // Запоминаем подписки на момент старта докачки: если пользователь изменил их,
         // старая загрузка не должна перетереть только что сохранённый список.
-        val urlsSnapshot = Prefs.getSubscriptionUrls(this)
+        val urlsSnapshot = Prefs.getActiveSubscriptionUrls(this)
+        // Все подписки выключены — качать нечего: старый кэш продолжает работать,
+        // а DEFAULT_SUB_URL вместо выключенных ссылок подставлять нельзя.
+        if (urlsSnapshot.isEmpty()) {
+            AppLog.i(TAG, "Фоновое обновление базы пропущено: все подписки выключены")
+            return
+        }
         workers.start(WORKER_CACHE_REFRESH) {
             try {
                 val result = SubscriptionParser.fetchAndBuildConfig(
@@ -943,7 +963,7 @@ class TunnelVpnService : VpnService() {
                     adBlockDns = isAdBlockDnsEnabled()
                 )
                 // VPN выключили или подписки поменяли, пока шла докачка — файл не трогаем.
-                if (isCancelled() || Prefs.getSubscriptionUrls(this) != urlsSnapshot) {
+                if (isCancelled() || Prefs.getActiveSubscriptionUrls(this) != urlsSnapshot) {
                     AppLog.i(TAG, "Фоновое обновление базы отменено: подписки или VPN изменились")
                     return@start
                 }
@@ -971,7 +991,17 @@ class TunnelVpnService : VpnService() {
         val cacheFile = File(filesDir, CACHE_FILE_NAME)
         // Снимок подписок: если пользователь поменяет их, пока идёт загрузка,
         // свежий (уже сохранённый) список не должен быть перетёрт старым.
-        val urlsSnapshot = Prefs.getSubscriptionUrls(this)
+        val urlsSnapshot = Prefs.getActiveSubscriptionUrls(this)
+        // Все источники выключены — пустой цикл загрузки не запускаем и молча
+        // не подставляем DEFAULT_SUB_URL: пользователь их отключил осознанно.
+        if (urlsSnapshot.isEmpty()) {
+            toast(TunnelVpnService.ERROR_ALL_SUBSCRIPTIONS_DISABLED)
+            TunnelState.failure(ERROR_ALL_SUBSCRIPTIONS_DISABLED)
+            notifications.onNodeStatusUpdated(
+                if (isPinMode()) "Туннель активен 🔒" else "Туннель активен"
+            )
+            return
+        }
         notifications.update("Обновляю подписки...")
         workers.start(WORKER_CACHE_REFRESH) {
             try {
@@ -986,7 +1016,7 @@ class TunnelVpnService : VpnService() {
                     useLocalProxyFallback = true
                 )
                 if (isCancelled()) return@start
-                if (Prefs.getSubscriptionUrls(this) != urlsSnapshot) {
+                if (Prefs.getActiveSubscriptionUrls(this) != urlsSnapshot) {
                     AppLog.i(TAG, "Обновление подписок отменено: список источников изменился")
                     toast("Подписки изменились — обновление отменено")
                     return@start

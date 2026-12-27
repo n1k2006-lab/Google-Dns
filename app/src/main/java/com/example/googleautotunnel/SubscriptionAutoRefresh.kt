@@ -33,7 +33,9 @@ object SubscriptionAutoRefresh {
         notify: (String) -> Unit
     ): Boolean {
         val now = System.currentTimeMillis()
-        val urls = Prefs.getSubscriptionUrls(context)
+        // Смотрим только на активные подписки: выключенная пользователем ссылка
+        // не повод качать подписки в фоне — качать нечего.
+        val urls = Prefs.getActiveSubscriptionUrls(context)
         val hasHttpSubscription = urls.any {
             it.startsWith("http://") || it.startsWith("https://")
         }
