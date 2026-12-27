@@ -2,6 +2,7 @@ package com.example.googleautotunnel
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -229,6 +230,25 @@ class ServerPickerModelTest {
 
         // «Германия» раньше «США», внутри одной страны — по пингу.
         assertEquals(listOf("DE-c", "DE-a", "US-b"), rows.map { it.name })
+    }
+
+    @Test
+    fun rowCountryComesFromCacheInsteadOfEuTag() {
+        val cache = mapOf(
+            // Узел проверен: реальная страна выхода — Германия, хотя тег `EU-…`.
+            "EU-0d666a1b" to NodeCountryCache.Entry("DE", now)
+        )
+        val rows = render(
+            servers = listOf(server("EU-0d666a1b", 40), server("EU-1a2b3c4d", 60)),
+            cache = cache
+        )
+
+        val checked = rows.first { it.name == "EU-0d666a1b" }
+        assertEquals("страна берётся из кэша, а не из тега EU", "DE", checked.countryCode)
+        assertEquals("✅ по гео-IP", checked.badge)
+
+        val unchecked = rows.first { it.name == "EU-1a2b3c4d" }
+        assertNull("непроверенный EU-узел не обещает страну", unchecked.countryCode)
     }
 
     @Test

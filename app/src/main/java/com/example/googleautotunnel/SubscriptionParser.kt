@@ -4,7 +4,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
-import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URL
 import java.net.URLDecoder
@@ -188,6 +187,9 @@ object SubscriptionParser {
 
     /** Больше 4 МБ подписка быть не может: защита от «бесконечного» ответа сервера. */
     private const val MAX_SUBSCRIPTION_BYTES = 4 * 1024 * 1024
+
+    /** Таймаут загрузки подписки: прямой запрос и повтор через локальный прокси. */
+    private const val SUBSCRIPTION_TIMEOUT_MS = 8_000
 
     /** Узлов без распознанной страны берём не больше этого числа и только как резерв. */
     private const val MAX_UNKNOWN_NODES = 20
@@ -447,7 +449,19 @@ object SubscriptionParser {
                     )
                 })
                 put("rules", JSONArray().apply {
+                    // Все DNS-запросы (в том числе от локального `http-in`, через который
+                    // сканер пробует узел в селекторе `probe`) резолвятся напрямую сервером
+                    // `local`. Иначе имя gemini.google.com резолвилось бы сервером `remote`
+                    // с `detour: proxy`, то есть через рабочий узел: пока он мёртв, проба
+                    // живого узла в `probe` ждала бы DNS от мёртвого `proxy`.
                     put(JSONObject().put("outbound", "any").put("server", "local"))
+                    // Явная страховка для входящего http-in: останется верной, даже если
+                    // общее правило выше когда-нибудь поменяют.
+                    put(
+                        JSONObject()
+                            .put("inbound", JSONArray().put("http-in"))
+                            .put("server", "local")
+                    )
                 })
             })
             put("inbounds", JSONArray().apply {
@@ -497,6 +511,91 @@ object SubscriptionParser {
         }
 
         return ParseResult(root.toString(), nodeTags.length(), tags)
+    }
+
+    /**
+     * Пароль локального `http-in` из готового конфига.
+     *
+     * `null` — блока `users` нет (прокси без авторизации) или конфиг не разобрался.
+     * Нужен, чтобы сверить пароль в старом кэше (`CACHE_FILE_NAME`) с настройками:
+     * расхождение даёт вечный `HTTP 407` на каждой пробе Gemini.
+     */
+    fun localProxyPasswordOf(configJson: String): String? {
+        val inbound = httpInboundOf(configJson) ?: return null
+        val users = inbound.optJSONArray("users") ?: return null
+        val user = users.optJSONObject(0) ?: return null
+        return user.optString("password", "").takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * Приводит `users` локального `http-in` к актуальному паролю из настроек.
+     *
+     * Возвращает **тот же** объект строки, если менять нечего: сервис по этой проверке
+     * понимает, что кэш конфига не нужно переписывать.
+     */
+    fun ensureLocalProxyPassword(configJson: String, password: String): String {
+        val inbound = httpInboundOf(configJson) ?: return configJson
+        val current = inbound.optJSONArray("users")
+        if (password.isEmpty()) {
+            // Пустой пароль = прокси без авторизации: блок users не нужен.
+            if (current == null) return configJson
+            inbound.remove("users")
+            return configJsonWith(configJson, inbound)
+        }
+        if (current != null && current.length() == 1) {
+            val user = current.optJSONObject(0)
+            if (user != null &&
+                user.optString("username", "") == LOCAL_PROXY_USER &&
+                user.optString("password", "") == password
+            ) {
+                return configJson
+            }
+        }
+        inbound.put(
+            "users",
+            JSONArray().put(
+                JSONObject()
+                    .put("username", LOCAL_PROXY_USER)
+                    .put("password", password)
+            )
+        )
+        return configJsonWith(configJson, inbound)
+    }
+
+    /** Inbound `http-in` из конфига: по типу `http`, а не по позиции в массиве. */
+    private fun httpInboundOf(configJson: String): JSONObject? {
+        val root = try {
+            JSONObject(configJson)
+        } catch (_: Exception) {
+            return null
+        }
+        val inbounds = root.optJSONArray("inbounds") ?: return null
+        for (index in 0 until inbounds.length()) {
+            val inbound = inbounds.optJSONObject(index) ?: continue
+            if (inbound.optString("type") == "http") return inbound
+        }
+        return null
+    }
+
+    /**
+     * Пересобирает JSON с изменённым inbound. `inbound` — живой объект внутри дерева
+     * `configJson`, поэтому достаточно сериализовать корень заново.
+     */
+    private fun configJsonWith(configJson: String, inbound: JSONObject): String {
+        val root = try {
+            JSONObject(configJson)
+        } catch (_: Exception) {
+            return configJson
+        }
+        val inbounds = root.optJSONArray("inbounds") ?: return configJson
+        for (index in 0 until inbounds.length()) {
+            val candidate = inbounds.optJSONObject(index) ?: continue
+            if (candidate.optString("type") == "http") {
+                inbounds.put(index, inbound)
+                return root.toString()
+            }
+        }
+        return configJson
     }
 
     /**
@@ -785,28 +884,36 @@ object SubscriptionParser {
     }
 
     /**
-     * Повтор через локальный HTTP-прокси sing-box. Пароль тот же, что у `http-in`
-     * (см. [LOCAL_PROXY_USER]); без него прокси ответил бы 407.
+     * Повтор через локальный HTTP-прокси sing-box.
+     *
+     * Идём своим `CONNECT`-туннелем ([LocalProxyHttpClient]): `HttpURLConnection` не
+     * отправляет `Proxy-Authorization` в первом `CONNECT` и получает от `http-in`
+     * `authentication failed, no Proxy-Authorization header` ещё до `Authenticator`.
+     * Пароль тот же, что у `http-in` (см. [LOCAL_PROXY_USER]): без него прокси ответил бы 407.
      */
     private fun downloadViaLocalProxy(urlStr: String, httpProxyPassword: String): String {
-        val proxy = Proxy(
-            Proxy.Type.HTTP,
-            InetSocketAddress("127.0.0.1", LOCAL_PROXY_PORT)
-        )
-        val conn = (URL(urlStr).openConnection(proxy) as HttpURLConnection).apply {
-            configureSubscriptionConnection()
-            // Прокси-соединение не переиспользуем: иначе keep-alive держал бы
-            // сокет после отключения туннеля.
-            setRequestProperty("Connection", "close")
-            LocalProxyAuth.authorize(this, LOCAL_PROXY_USER, httpProxyPassword)
+        val response = try {
+            LocalProxyHttpClient.get(
+                url = urlStr,
+                proxyPassword = httpProxyPassword,
+                timeoutMs = SUBSCRIPTION_TIMEOUT_MS,
+                headers = mapOf("User-Agent" to "GoogleAutoTunnel/1.0"),
+                followRedirects = true,
+                maxBodyBytes = MAX_SUBSCRIPTION_BYTES
+            )
+        } catch (e: java.io.IOException) {
+            throw IllegalStateException(e.message ?: "локальный прокси не ответил")
         }
-        return readSubscription(conn)
+        if (response.statusCode !in 200..299) {
+            throw IllegalStateException("HTTP ${response.statusCode} при загрузке подписки")
+        }
+        return response.body
     }
 
     /** Общие таймауты и заголовки подписки. */
     private fun HttpURLConnection.configureSubscriptionConnection() {
-        connectTimeout = 8_000
-        readTimeout = 8_000
+        connectTimeout = SUBSCRIPTION_TIMEOUT_MS
+        readTimeout = SUBSCRIPTION_TIMEOUT_MS
         instanceFollowRedirects = true
         requestMethod = "GET"
         // Некоторые панели отдают подписку только «обычному» клиенту.

@@ -1649,11 +1649,95 @@ assert "directNodes" in parser_code and "regionalNodes" in parser_code, \
     "Прямые ключи должны собираться отдельно от узлов подписок"
 assert "useLocalProxyFallback: Boolean = false" in parser_code, \
     "Нет резервной докачки через локальный прокси"
+# Резервная докачка идёт своим CONNECT-туннелем: HttpURLConnection не кладёт
+# Proxy-Authorization в первый CONNECT, и sing-box (`http-in`) рвёт сокет.
 assert "downloadViaLocalProxy(" in parser_code and \
-    "LocalProxyAuth.authorize(" in parser_code, \
-    "Докачка через локальный прокси не авторизуется"
-assert 'setRequestProperty("Connection", "close")' in parser_code, \
-    "Прокси-соединение должно закрываться после загрузки"
+    "LocalProxyHttpClient.get(" in parser_code, \
+    "Докачка через локальный прокси должна идти через LocalProxyHttpClient"
+download_proxy_body = parser_code.split("private fun downloadViaLocalProxy(", 1)[1] \
+    .split("private fun", 1)[0]
+assert "proxyPassword = httpProxyPassword" in download_proxy_body and \
+    "maxBodyBytes = MAX_SUBSCRIPTION_BYTES" in download_proxy_body, \
+    "Докачка обязана передавать пароль http-in и лимит размера подписки"
+assert "URL(urlStr).openConnection(proxy)" not in parser_code, \
+    "HttpURLConnection с NetProxy больше не используется: заголовок терялся в CONNECT"
+
+# --- Часть 12: ручной CONNECT-туннель и надёжность проб Gemini ---
+# HttpURLConnection не кладёт Proxy-Authorization в первый CONNECT: sing-box
+# (`http-in`) пишет «authentication failed, no Proxy-Authorization header» и рвёт
+# сокет, а Android отдавал «unexpected end of stream on null». Свой клиент пишет
+# CONNECT вручную и уходит в TLS только после ответа 200.
+proxy_client_path = f"{BASE}/LocalProxyHttpClient.kt"
+proxy_client_test_path = \
+    "app/src/test/java/com/example/googleautotunnel/LocalProxyHttpClientTest.kt"
+for part12_path in (proxy_client_path, proxy_client_test_path):
+    assert os.path.exists(part12_path), f"Часть 12: нет {part12_path}"
+proxy_client_code = read_text(proxy_client_path)
+assert "import android" not in proxy_client_code, \
+    "LocalProxyHttpClient должен быть без Android API (JVM-тесты)"
+assert "fun get(" in proxy_client_code and "followRedirects: Boolean = true" in proxy_client_code, \
+    "Нет LocalProxyHttpClient.get с поддержкой редиректов"
+assert 'append("CONNECT ")' in proxy_client_code and \
+    "append(LocalProxyAuth.HEADER)" in proxy_client_code, \
+    "CONNECT должен нести Proxy-Authorization уже в первом запросе"
+assert "readHeadBytes(" in proxy_client_code and "CONNECT_READ_LIMIT" in proxy_client_code, \
+    "Ответ прокси на CONNECT читается побайтово (после заголовков уже может идти TLS)"
+assert "SSLFactory" not in proxy_client_code and "SSLSocketFactory.getDefault()" in proxy_client_code, \
+    "После CONNECT сокет оборачивается в SSLSocket штатной фабрикой"
+assert "SNIHostName(" in proxy_client_code and \
+    "getDefaultHostnameVerifier().verify(" in proxy_client_code, \
+    "TLS-проба обязана выставлять SNI и проверять сертификат"
+assert "Transfer-Encoding" in proxy_client_code and "decodeChunked(" in proxy_client_code, \
+    "chunked-ответы должны раскодироваться"
+assert "HTTP 407" in proxy_client_code, "407 от прокси обязан быть IOException, а не телом"
+assert '"Connection: close"' in proxy_client_code or "Connection: close" in proxy_client_code, \
+    "Соединение закрывается после ответа"
+# Сканер проб и резервная докачка ходят только через свой клиент.
+assert "LocalProxyHttpClient.get(" in gemini_scanner_code and \
+    "openConnection(proxy)" not in gemini_scanner_code and \
+    "NetProxy" not in gemini_scanner_code, \
+    "GeminiScanner должен ходить через LocalProxyHttpClient, а не HttpURLConnection"
+assert "private fun fetchGeminiVerdict(" in gemini_scanner_code and \
+    "followRedirects = false" in gemini_scanner_code.split("private fun fetchGeminiVerdict(", 1)[1][:900], \
+    "fetchGeminiVerdict обязан видеть 3xx и Location (followRedirects = false)"
+assert "lastProbeError = describeProxyError(e, url)" in gemini_scanner_code, \
+    "Ошибка пробы Gemini должна сохраняться в lastProbeError"
+assert '"HTTP 407 (прокси-авторизация)"' in gemini_scanner_code, \
+    "407 должен называться понятной причиной, а не «unexpected end of stream»"
+assert 'lastProbeError = "Gemini HTTP $code"' in gemini_scanner_code, \
+    "403/429/5xx должны попадать в lastProbeError"
+# Стабильность проб: прогрев, таймауты и порог неудач.
+for const_line in (
+    "private const val PROBE_WARMUP_DELAY_MS = 400L",
+    "private const val COUNTRY_PROBE_TIMEOUT_MS = 6_000",
+    "private const val PAGE_PROBE_TIMEOUT_MS = 7_000",
+    "private const val MAX_PROBE_FAILURES = 8",
+):
+    assert const_line in gemini_scanner_code, f"GeminiScanner: нет {const_line}"
+assert "val failureLimit = if (sweepAll) Int.MAX_VALUE else MAX_PROBE_FAILURES" in \
+    gemini_scanner_code, \
+    "Полный проход не должен обрываться из-за нескольких неудачных узлов подряд"
+assert "ensureLocalProxyAuth()" in gemini_scanner_code and \
+    "installLocalProxyAuth()" in gemini_scanner_code and \
+    "geminiScanner.installLocalProxyAuth()" in service, \
+    "Авторизация локального прокси включается до первых проб"
+assert "alignLocalProxyPassword(configJson)" in service and \
+    "SubscriptionParser.ensureLocalProxyPassword(" in service, \
+    "Пароль http-in в конфиге (включая старый кэш) синхронизируется с настройками"
+assert "fun ensureLocalProxyPassword(" in parser_code and \
+    "fun localProxyPasswordOf(" in parser_code, \
+    "Нет сверки/исправления пароля http-in в готовом конфиге"
+# Показ реальной страны из кэша вместо «Европа».
+assert "val countryCode: String? = null" in picker_model_code, \
+    "ServerPickerModel.Row должен нести реальную страну из кэша"
+assert "countryCode = state.country" in picker_model_code, \
+    "Строка списка обязана заполнять countryCode из NodeStatusView.State"
+assert "row.countryCode" in adapter_code and \
+    "GeminiRegions.flagOf(countryCode)" in adapter_code and \
+    '"Страна не определена"' in adapter_code, \
+    "ServerAdapter должен показывать реальную страну, а EU — «Страна не определена»"
+assert "snapshot.countryCode" in home_code, \
+    "Главная должна брать реальную страну из снимка TunnelState"
 
 route_code = read_text(f"{BASE}/ConfigRoutePatcher.kt")
 assert 'val LOCAL_DOMAIN_SUFFIXES = listOf(".ru", ".by", ".su", ".xn--p1ai")' in route_code, \
@@ -1985,6 +2069,33 @@ for expected in (
     "fun tuicValidatesUuidPasswordAndAlpn(",
 ):
     assert expected in parser_test_code, f"SubscriptionParserTest: нет {expected}"
+
+# Тесты Части 12: ручной CONNECT-туннель, пароль http-in и реальная страна.
+for expected in (
+    "fun ensureLocalProxyPasswordFixesStaleConfigPassword(",
+    "fun ensureLocalProxyPasswordAddsUsersToLegacyConfig(",
+    "fun probeDnsResolvesLocallyWithoutWaitingForProxy(",
+):
+    assert expected in parser_test_code, f"SubscriptionParserTest: нет {expected}"
+
+proxy_client_test_code = read_text(proxy_client_test_path)
+for expected in (
+    "fun connectCarriesProxyAuthorizationInFirstRequest(",
+    "fun wrongPasswordGetsHttp407(",
+    "fun emptyPasswordSendsNoAuthorizationHeader(",
+    "fun plainHttpGetSendsAbsoluteUriAndParsesBody(",
+    "fun plainHttp407IsReportedAsIoError(",
+    "fun redirectIsFollowedOnlyWhenAsked(",
+    "fun chunkedBodyIsDecoded(",
+    "fun bodyIsLimitedByMaxBodyBytes(",
+):
+    assert expected in proxy_client_test_code, f"LocalProxyHttpClientTest: нет {expected}"
+
+picker_test_code = read_text(
+    "app/src/test/java/com/example/googleautotunnel/ServerPickerModelTest.kt"
+)
+assert "fun rowCountryComesFromCacheInsteadOfEuTag(" in picker_test_code, \
+    "ServerPickerModelTest: нет проверки реальной страны из кэша вместо EU-тега"
 formatter_test_code = read_text(
     "app/src/test/java/com/example/googleautotunnel/SubscriptionSourceFormatterTest.kt"
 )

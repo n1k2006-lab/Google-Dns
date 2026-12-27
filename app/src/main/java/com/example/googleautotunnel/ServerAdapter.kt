@@ -136,9 +136,22 @@ class ServerAdapter(
                 ColorStateList.valueOf(ContextCompat.getColor(context, R.color.state_running))
             )
 
-            binding.rowFlag.text = TunnelUi.flagOfTag(row.name)
-            binding.rowName.text =
-                TunnelUi.countryNameOfTag(row.name).ifEmpty { row.name }
+            // Реальная страна из кэша проверок важнее тега: узел `EU-…` мог выходить
+            // из Германии, и подпись «Европа» вводила в заблуждение.
+            val countryCode = row.countryCode?.takeIf { it.isNotEmpty() && it != "EU" }
+                ?: GeminiRegions.codeOfTag(row.name).takeIf { it.isNotEmpty() && it != "EU" }
+            if (countryCode != null) {
+                binding.rowFlag.text = GeminiRegions.flagOf(countryCode)
+                // Флаг уже стоит отдельным TextView: из названия его убираем.
+                binding.rowName.text = GeminiRegions.label(countryCode)
+                    .substringAfter(' ')
+                    .trim()
+                    .ifEmpty { row.name }
+            } else {
+                // Тег `EU-…` ничего не обещает: честная подпись вместо «Европы».
+                binding.rowFlag.text = "🌐"
+                binding.rowName.text = "Страна не определена"
+            }
             binding.rowTag.text = row.name
             binding.rowPing.text = if (row.delayMs > 0) "${row.delayMs} мс" else "—"
             binding.rowPing.setTextColor(

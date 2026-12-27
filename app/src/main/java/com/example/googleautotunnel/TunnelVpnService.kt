@@ -635,7 +635,7 @@ class TunnelVpnService : VpnService() {
                     )
                 }
                 val cacheFile = File(filesDir, CACHE_FILE_NAME)
-                val configJson: String
+                var configJson: String
                 val nodeCount: Int
                 /** Выбранный Smart DNS: null — обычный режим с подпиской. */
                 val smartEntry: SmartDnsCatalog.SmartDnsEntry?
@@ -716,6 +716,12 @@ class TunnelVpnService : VpnService() {
                     }
                     smartEntry = null
                 }
+
+                // Пароль `http-in` в конфиге обязан совпадать с тем, что отправит
+                // GeminiScanner: старый кэш CACHE_FILE_NAME мог остаться с другим
+                // паролем (переустановка/сброс) — тогда 127.0.0.1:2080 отвечал бы
+                // HTTP 407 на каждую пробу, и все узлы выглядели непроверенными.
+                configJson = alignLocalProxyPassword(configJson)
 
                 // Пока грузили подписку и собирали конфиг, VPN могли выключить:
                 // поднимать libbox уже не нужно.
@@ -1881,6 +1887,21 @@ class TunnelVpnService : VpnService() {
             withDns,
             bypassLocalDomains = isBypassLocalDomainsActive()
         )
+    }
+
+    /**
+     * Пароль `http-in` в готовом конфиге должен совпадать с [Prefs.getLocalProxyPassword]:
+     * сканер проб и резервная докачка подписок шлют `Proxy-Authorization` именно с ним.
+     * Старый кэш `CACHE_FILE_NAME` мог быть собран с другим паролем (или без `users`) —
+     * тогда каждая проба получала `HTTP 407`, и узлы оставались непроверенными.
+     */
+    private fun alignLocalProxyPassword(configJson: String): String {
+        val password = Prefs.getLocalProxyPassword(this)
+        val aligned = SubscriptionParser.ensureLocalProxyPassword(configJson, password)
+        if (aligned !== configJson) {
+            AppLog.w(TAG, "Пароль локального прокси в конфиге не совпадал — обновлён в JSON")
+        }
+        return aligned
     }
 
     private fun startProMonitor() {

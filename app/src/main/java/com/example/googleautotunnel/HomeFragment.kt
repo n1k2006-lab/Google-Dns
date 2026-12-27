@@ -445,7 +445,14 @@ class HomeFragment : Fragment(), TabScrollable {
                     .ifEmpty { "Smart DNS" }
             } else {
                 binding.connFlag.text = TunnelState.flag(snapshot)
-                val country = TunnelUi.countryNameOfTag(snapshot.currentNode)
+                // Реальная страна из пробы важнее тега: узел `EU-…` мог выходить из США,
+                // и подпись «Европа» на главной вводила в заблуждение.
+                val probedCode = snapshot.countryCode?.takeIf { it.isNotEmpty() && it != "EU" }
+                val country = if (probedCode != null) {
+                    GeminiRegions.label(probedCode).substringAfter(' ').trim()
+                } else {
+                    TunnelUi.countryNameOfTag(snapshot.currentNode)
+                }
                 binding.connNode.text = when {
                     snapshot.currentNode.isEmpty() -> "Узел не выбран"
                     country.isEmpty() -> snapshot.currentNode

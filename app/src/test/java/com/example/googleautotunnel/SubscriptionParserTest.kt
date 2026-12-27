@@ -4,6 +4,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -1711,5 +1712,72 @@ class SubscriptionParserTest {
         assertEquals(2, mixedTls.length())
         assertEquals("h3", mixedTls.getString(0))
         assertEquals("h2", mixedTls.getString(1))
+    }
+
+    // --- Локальный прокси: пароль http-in и DNS для проб ---
+
+    /**
+     * Пароль `http-in` в конфиге обязан совпадать с тем, что шлёт сканер проб:
+     * иначе каждая проба получает `HTTP 407`, а узлы остаются непроверенными.
+     */
+    @Test
+    fun ensureLocalProxyPasswordFixesStaleConfigPassword() {
+        val built = SubscriptionParser.fetchAndBuildConfig(
+            uri("type=tcp&security=tls&sni=example.com"),
+            httpProxyPassword = "old"
+        ).configJson
+        assertEquals("old", SubscriptionParser.localProxyPasswordOf(built))
+
+        val patched = SubscriptionParser.ensureLocalProxyPassword(built, "new")
+        assertEquals("new", SubscriptionParser.localProxyPasswordOf(patched))
+        // Идемпотентность: при совпадении пароля строка не пересобирается.
+        assertTrue(
+            "совпадающий пароль не должен менять конфиг",
+            patched === SubscriptionParser.ensureLocalProxyPassword(patched, "new")
+        )
+    }
+
+    @Test
+    fun ensureLocalProxyPasswordAddsUsersToLegacyConfig() {
+        // Старый кэш конфига без авторизации: прокси поднимался «открытым».
+        val legacy = SubscriptionParser.fetchAndBuildConfig(
+            uri("type=tcp&security=tls&sni=example.com")
+        ).configJson
+        assertNull(SubscriptionParser.localProxyPasswordOf(legacy))
+
+        val fixed = SubscriptionParser.ensureLocalProxyPassword(legacy, "p")
+        assertEquals("p", SubscriptionParser.localProxyPasswordOf(fixed))
+    }
+
+    /**
+     * DNS для `http-in` не должен зависеть от рабочего (возможно мёртвого) `proxy`:
+     * иначе проба живого узла в селекторе `probe` ждала бы DNS от мёртвого узла.
+     */
+    @Test
+    fun probeDnsResolvesLocallyWithoutWaitingForProxy() {
+        val dns = JSONObject(
+            SubscriptionParser.fetchAndBuildConfig(
+                uri("type=tcp&security=tls&sni=example.com")
+            ).configJson
+        ).getJSONObject("dns")
+
+        val remote = dns.getJSONArray("servers").getJSONObject(0)
+        assertEquals("remote", remote.getString("tag"))
+        assertEquals("Через мёртвый proxy идут только обычные запросы", "proxy", remote.getString("detour"))
+
+        val rules = dns.getJSONArray("rules")
+        var anyLocal = false
+        var httpInLocal = false
+        for (index in 0 until rules.length()) {
+            val rule = rules.getJSONObject(index)
+            if (rule.optString("server") != "local") continue
+            if (rule.optString("outbound") == "any") anyLocal = true
+            val inbound = rule.optJSONArray("inbound") ?: continue
+            for (i in 0 until inbound.length()) {
+                if (inbound.getString(i) == "http-in") httpInLocal = true
+            }
+        }
+        assertTrue("все DNS-запросы идут напрямую сервером local", anyLocal)
+        assertTrue("у http-in есть явное правило на local", httpInLocal)
     }
 }

@@ -31,7 +31,13 @@ object ServerPickerModel {
         val isCurrent: Boolean,
         val isFavorite: Boolean,
         /** Узел в чёрном списке: строка уходит в самый низ и получает метку «🙈 скрыт». */
-        val isBlacklisted: Boolean = false
+        val isBlacklisted: Boolean = false,
+        /**
+         * Реальная страна выхода из [NodeCountryCache] (или код из тега, если узел ещё
+         * не проверен). `null`/`"EU"` — страна неизвестна: тег `EU-…` ничего не обещает,
+         * и показывать «Европа» вместо реальной страны нельзя.
+         */
+        val countryCode: String? = null
     )
 
     /** Сводка по всем серверам (не по строкам, отфильтрованным поиском). */
@@ -159,15 +165,18 @@ object ServerPickerModel {
         for (server in order(servers, current, favorites, blacklisted, cache, now, sortMode)) {
             val isDead = server.name in dead
             val isBlacklisted = server.name in blacklisted
+            val state = stateOf(server.name, cache, now)
             val row = Row(
                 name = server.name,
                 label = server.label,
                 delayMs = server.delayMs,
-                badge = if (isBlacklisted) HIDDEN_BADGE else badge(stateOf(server.name, cache, now), isDead),
+                badge = if (isBlacklisted) HIDDEN_BADGE else badge(state, isDead),
                 dead = isDead,
                 isCurrent = server.name == current,
                 isFavorite = server.name in favorites,
-                isBlacklisted = isBlacklisted
+                isBlacklisted = isBlacklisted,
+                // Реальная страна из кэша проверок важнее тега `EU-…`.
+                countryCode = state.country
             )
             if (q.isNotEmpty() && !matches(row, q)) continue
             result.add(row)

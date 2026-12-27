@@ -1,13 +1,10 @@
 package com.example.googleautotunnel
 
 import android.content.Context
+
 import org.json.JSONObject
-import java.io.InputStream
 import java.net.Authenticator
-import java.net.HttpURLConnection
-import java.net.InetSocketAddress
 import java.net.PasswordAuthentication
-import java.net.Proxy as NetProxy
 import java.net.URL
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -64,12 +61,21 @@ class GeminiScanner(
         private const val MAX_GEMINI_SWEEP = 40
         private const val GEMINI_HEALTH_INTERVAL_MS = 10 * 60 * 1000L
         private const val HEALTH_TICK_MS = 5_000L
-        private const val MAX_PROBE_FAILURES = 3
+
+        /**
+         * Сколько подряд идущих неудачных проб допустимо в обычном скане до первого
+         * рабочего узла. 8, а не 3: в бесплатных подписках первые узлы часто мёртвые,
+         * и скан обрывался, не дойдя до живых. Полный проход (`sweepAll`) этот порог
+         * не использует вовсе — он ограничен бюджетом и лимитом серверов.
+         */
+        private const val MAX_PROBE_FAILURES = 8
         private const val SINGLE_PROBE_BUDGET_MS = 20_000L
-        private const val COUNTRY_PROBE_TIMEOUT_MS = 4_000
-        private const val PAGE_PROBE_TIMEOUT_MS = 5_000
+        private const val COUNTRY_PROBE_TIMEOUT_MS = 6_000
+        private const val PAGE_PROBE_TIMEOUT_MS = 7_000
         private const val PROBE_RETRY_DELAY_MS = 800L
-        private const val PROBE_WARMUP_DELAY_MS = 150L
+
+        /** Даём sing-box время применить `selectProxy`, прежде чем идти в сеть. */
+        private const val PROBE_WARMUP_DELAY_MS = 400L
         private const val MAX_DELAY_CHECKS = 40
         private const val BROWSER_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) " +
@@ -205,6 +211,15 @@ class GeminiScanner(
         }
     }
 
+    /**
+     * Страховка: проба не должна уйти в сеть без пароля `http-in` (иначе гарантированный
+     * `HTTP 407`). Сервис вызывает [installLocalProxyAuth] до первых проб, здесь — только
+     * дешёвая проверка, что пароль уже прочитан.
+     */
+    private fun ensureLocalProxyAuth() {
+        if (localProxyPassword.isEmpty()) installLocalProxyAuth()
+    }
+
     fun loadCountryCache(): MutableMap<String, NodeCountryCache.Entry> =
         NodeCountryCache.parse(
             context.getSharedPreferences(TunnelVpnService.PREFS_NAME, Context.MODE_PRIVATE)
@@ -228,6 +243,7 @@ class GeminiScanner(
     /** Проверка текущего узла после переключения; при блокировке — автопоиск рабочего. */
     fun afterNodeChangeAsync(delayHint: Int = 0) {
         if (isCancelled()) return
+        ensureLocalProxyAuth()
         workers.start(WORKER_AFTER_NODE) {
             val node = clashApi.currentSelectedNode() ?: return@start
             val deadline = System.currentTimeMillis() + SINGLE_PROBE_BUDGET_MS
@@ -274,6 +290,7 @@ class GeminiScanner(
             if (force) toast("Проверка уже идёт")
             return
         }
+        ensureLocalProxyAuth()
         val now = System.currentTimeMillis()
         if (!force && now - lastAutoGeminiScanAt < GEMINI_AUTO_RESCAN_MS) return
         lastAutoGeminiScanAt = now
@@ -311,6 +328,7 @@ class GeminiScanner(
 
     /** Фоновая перепроверка активного узла раз в 10 минут через `probe`-селектор. */
     fun startHealthWatch() {
+        ensureLocalProxyAuth()
         val token = healthGeneration.incrementAndGet()
         workers.start(WORKER_HEALTH) {
             while (healthGeneration.get() == token && !isCancelled()) {
@@ -381,40 +399,27 @@ class GeminiScanner(
         url: String,
         timeoutMs: Int = COUNTRY_PROBE_TIMEOUT_MS
     ): String? {
-        val proxy = NetProxy(
-            NetProxy.Type.HTTP,
-            InetSocketAddress("127.0.0.1", SubscriptionParser.LOCAL_PROXY_PORT)
-        )
         return try {
-            val conn = (URL(url).openConnection(proxy) as HttpURLConnection).apply {
-                connectTimeout = timeoutMs
-                readTimeout = timeoutMs
-                requestMethod = "GET"
-                setRequestProperty("User-Agent", "GoogleAutoTunnel")
-                setRequestProperty("Connection", "close")
-                LocalProxyAuth.authorize(
-                    this,
-                    SubscriptionParser.LOCAL_PROXY_USER,
-                    localProxyPasswordValue()
-                )
-            }
-            try {
-                val code = conn.responseCode
-                if (code in 200..299) {
-                    conn.inputStream.bufferedReader().use { it.readText() }
-                } else {
-                    conn.errorStream?.close()
-                    lastProbeError = when (code) {
+            val response = LocalProxyHttpClient.get(
+                url = url,
+                proxyPassword = localProxyPasswordValue(),
+                timeoutMs = timeoutMs,
+                headers = mapOf("User-Agent" to "GoogleAutoTunnel"),
+                followRedirects = true
+            )
+            when (response.statusCode) {
+                in 200..299 -> response.body
+                else -> {
+                    lastProbeError = when (response.statusCode) {
                         407 -> "локальный прокси требует авторизацию (HTTP 407)"
-                        else -> "HTTP $code ($url)"
+                        else -> "HTTP ${response.statusCode} ($url)"
                     }
+                    AppLog.w(TAG, "Запрос через $url: $lastProbeError")
                     null
                 }
-            } finally {
-                conn.disconnect()
             }
         } catch (e: Exception) {
-            lastProbeError = describeProbeError(e, url)
+            lastProbeError = describeProxyError(e, url)
             AppLog.w(TAG, "Запрос через $url не удался: $lastProbeError")
             null
         }
@@ -540,64 +545,47 @@ class GeminiScanner(
     }
 
     private fun fetchGeminiVerdict(url: String): GeminiProbe.Verdict {
-        val proxy = NetProxy(
-            NetProxy.Type.HTTP,
-            InetSocketAddress("127.0.0.1", SubscriptionParser.LOCAL_PROXY_PORT)
-        )
         return try {
-            val conn = (URL(url).openConnection(proxy) as HttpURLConnection).apply {
-                connectTimeout = PAGE_PROBE_TIMEOUT_MS
-                readTimeout = PAGE_PROBE_TIMEOUT_MS
-                requestMethod = "GET"
-                instanceFollowRedirects = false
-                setRequestProperty("User-Agent", BROWSER_USER_AGENT)
-                setRequestProperty("Accept-Language", "en-US,en;q=0.9")
-                setRequestProperty("Accept", "text/html,application/xhtml+xml")
-                setRequestProperty("Accept-Encoding", "identity")
-                setRequestProperty("Connection", "close")
-                LocalProxyAuth.authorize(
-                    this,
-                    SubscriptionParser.LOCAL_PROXY_USER,
-                    localProxyPasswordValue()
-                )
-            }
-            try {
-                val code = conn.responseCode
-                val location = conn.getHeaderField("Location")
-                val body = if (code in 200..299) {
-                    readLimitedText(conn.inputStream, 64 * 1024)
-                } else {
-                    conn.errorStream?.close()
-                    ""
-                }
-                val verdict = GeminiProbe.verdict(code, location, body)
-                val redirect = if (location.isNullOrBlank()) "" else " → $location"
+            val response = LocalProxyHttpClient.get(
+                url = url,
+                proxyPassword = localProxyPasswordValue(),
+                timeoutMs = PAGE_PROBE_TIMEOUT_MS,
+                headers = mapOf(
+                    "User-Agent" to BROWSER_USER_AGENT,
+                    "Accept-Language" to "en-US,en;q=0.9",
+                    "Accept" to "text/html,application/xhtml+xml"
+                ),
+                // Редирект региона должен дойти до GeminiProbe.verdict целиком.
+                followRedirects = false
+            )
+            val code = response.statusCode
+            val location = response.location
+            val body = if (code in 200..299) response.body else ""
+            val verdict = GeminiProbe.verdict(code, location, body)
+            val redirect = if (location.isNullOrBlank()) "" else " → $location"
+            if (code in 200..399) {
                 AppLog.i(TAG, "Gemini-страница $url: HTTP $code$redirect = $verdict")
-                verdict
-            } finally {
-                conn.disconnect()
+            } else {
+                // 403/429/5xx раньше терялись: узел оставался «непроверенным» без причины.
+                lastProbeError = "Gemini HTTP $code"
+                AppLog.w(TAG, "Gemini-страница $url: HTTP $code$redirect = $verdict ($lastProbeError)")
             }
+            verdict
         } catch (e: Exception) {
-            AppLog.w(TAG, "Проверка Gemini через $url не удалась: ${e.message}")
+            lastProbeError = describeProxyError(e, url)
+            AppLog.w(TAG, "Проверка Gemini через $url не удалась: $lastProbeError")
             GeminiProbe.Verdict.UNKNOWN
         }
     }
 
-    private fun readLimitedText(stream: InputStream, limit: Int): String {
-        return try {
-            stream.bufferedReader().use { reader ->
-                val buffer = CharArray(8 * 1024)
-                val out = StringBuilder()
-                while (out.length < limit) {
-                    val read = reader.read(buffer)
-                    if (read <= 0) break
-                    out.append(buffer, 0, read)
-                }
-                out.toString()
-            }
-        } catch (_: Exception) {
-            ""
-        }
+    /**
+     * Причина ошибки пробы через локальный прокси: `407` называется прямо, чтобы в
+     * отчёте не было «unexpected end of stream» вместо понятной подсказки про пароль.
+     */
+    private fun describeProxyError(e: Exception, url: String): String {
+        val message = e.message.orEmpty()
+        if (message.contains("407")) return "HTTP 407 (прокси-авторизация)"
+        return describeProbeError(e, url)
     }
 
     private fun showNodeStatus(
@@ -740,6 +728,11 @@ class GeminiScanner(
         var unknownCount = 0
         var bestOk: Triple<String, String?, Int>? = null
         var bestOkPageVerified = false
+        // Обычный скан не должен «сдаться» после нескольких мёртвых узлов подряд.
+        // Полный проход (`sweepAll`) не обрывается вовсе: его ограничивают бюджет
+        // GEMINI_SWEEP_BUDGET_MS и лимит MAX_GEMINI_SWEEP, иначе часть живых серверов
+        // осталась бы непроверенной.
+        val failureLimit = if (sweepAll) Int.MAX_VALUE else MAX_PROBE_FAILURES
 
         for ((candidate, delay) in toCheck) {
             if (isCancelled()) return
@@ -752,8 +745,12 @@ class GeminiScanner(
             if (!state.determined) {
                 probeFailures++
                 unknownCount++
-                AppLog.w(TAG, "Узел ${candidate.name}: ни страну, ни страницу Gemini определить не удалось")
-                if (probeFailures >= MAX_PROBE_FAILURES) break
+                AppLog.w(
+                    TAG,
+                    "Узел ${candidate.name}: ни страну, ни страницу Gemini определить не удалось" +
+                        (lastProbeError?.let { " ($it)" } ?: "")
+                )
+                if (probeFailures >= failureLimit) break
                 TunnelState.scanProgress(checked, scanTotal, okCount)
                 if (sweepAll) notifySweepProgress(checked, scanTotal, okCount, blockedCount, unknownCount)
                 continue
