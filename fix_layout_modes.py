@@ -1717,18 +1717,83 @@ assert "Локальные сайты напрямую" in settings_layout, \
 
 # --- Часть 5: батарея, watchdog связности, автообновление и опциональные Спецвозможности ---
 # urltest больше не пингует узлы каждые 3 минуты: при выбранном сервере группа `auto`
-# не используется, поэтому интервал 10 минут и сон после 5 минут простоя.
+# не используется, поэтому интервал 10 минут и сон после 30 минут простоя.
+# idle_timeout МЕНЬШЕ interval (было 5m < 10m) — это ошибка sing-box v1.10.7
+# `initialize outbound`: туннель не поднимался вообще.
 assert 'put("interval", "10m")' in parser_code, \
     "urltest должен пинговать узлы раз в 10 минут (экономия батареи)"
-assert 'put("idle_timeout", "5m")' in parser_code, \
-    "urltest должен усыплять фоновые пинги через 5 минут простоя (idle_timeout)"
+assert 'put("idle_timeout", "30m")' in parser_code, \
+    "urltest: idle_timeout не может быть меньше interval (30m >= 10m)"
+assert 'put("idle_timeout", "5m")' not in parser_code, \
+    "idle_timeout 5m < interval 10m ломал запуск sing-box (`initialize outbound`)"
 assert 'put("interval", "3m")' not in parser_code, \
     "Прежний интервал 3m у urltest больше не нужен"
+urltest_block = parser_code.split('put("type", "urltest")', 1)[1].split(
+    "tolerance", 1
+)[0]
+urltest_interval = int(
+    urltest_block.split('put("interval", "', 1)[1].split('")', 1)[0].rstrip("m")
+)
+urltest_idle = int(
+    urltest_block.split('put("idle_timeout", "', 1)[1].split('")', 1)[0].rstrip("m")
+)
+assert urltest_idle >= urltest_interval, \
+    "idle_timeout обязан быть >= interval, иначе sing-box отвергает конфиг"
 
 parser_test_code = read_text("app/src/test/java/com/example/googleautotunnel/SubscriptionParserTest.kt")
 assert 'assertEquals("10m", urltest.getString("interval"))' in parser_test_code and \
-    'assertEquals("5m", urltest.getString("idle_timeout"))' in parser_test_code, \
+    'assertEquals("30m", urltest.getString("idle_timeout"))' in parser_test_code, \
     "Тест парсера должен проверять interval/idle_timeout у urltest"
+assert "fun urltestIdleTimeoutIsNotShorterThanInterval(" in parser_test_code and \
+    "idleTimeout >= interval" in parser_test_code, \
+    "Нет теста на соотношение idle_timeout >= interval"
+
+# --- Строгая валидация узлов: мусорный ключ из подписки не должен ронять конфиг ---
+# Ошибка `initialize outbound` в sing-box v1.10.7 появляется уже после разбора JSON,
+# поэтому невалидные узлы отбрасываются на этапе парсинга, а не сборки конфига.
+assert "private val UUID_REGEX = Regex(" in parser_code and \
+    "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}" \
+    in parser_code, \
+    "Нет строгой проверки UUID узлов (8-4-4-4-12)"
+assert "private fun isValidUuid(raw: String): Boolean" in parser_code, \
+    "Нет isValidUuid для VLESS/VMess/TUIC"
+assert "if (!isValidUuid(link.userInfo)) return null" in parser_code, \
+    "VLESS с битым UUID должен отбрасываться на разборе"
+assert "if (!isValidUuid(uuid)) return null" in parser_code, \
+    "VMess/TUIC с битым UUID должны отбрасываться на разборе"
+assert 'private const val REALITY_SECURITY = "reality"' in parser_code and \
+    'private const val TLS_SECURITY = "tls"' in parser_code, \
+    "security=tls/reality должны быть константами, а не магическими строками"
+vless_parse_body = parser_code.split("private fun parseVlessUri(", 1)[1] \
+    .split("private fun parseQuery(", 1)[0]
+assert "security == REALITY_SECURITY" in vless_parse_body and \
+    "isValidRealityKey(publicKey)" in vless_parse_body and \
+    "isValidRealityShortId(shortId)" in vless_parse_body, \
+    "VLESS-Reality без валидного pbk/sid должен отбрасываться"
+trojan_parse_body = parser_code.split("private fun parseTrojanUri(", 1)[1] \
+    .split("// --- ss://", 1)[0]
+assert "REALITY_SECURITY" in trojan_parse_body and \
+    "isValidRealityKey(" in trojan_parse_body and \
+    "isValidRealityShortId(" in trojan_parse_body, \
+    "Trojan-Reality должен проверять pbk/sid"
+trojan_builder_body = parser_code.split("private fun buildTrojanOutbound(", 1)[1] \
+    .split("private fun buildShadowsocksOutbound(", 1)[0]
+assert 'put("reality", JSONObject()' in trojan_builder_body and \
+    'put("public_key", uri.publicKey.trim())' in trojan_builder_body, \
+    "Trojan-Reality не собирает блок reality"
+# flow переносится только на tcp+tls/reality (иначе sing-box отвергает outbound).
+assert 'uri.flow in validFlows && tlsEnabled && uri.type == "tcp"' in parser_code, \
+    "flow (vision) должен переноситься только на tcp + tls/reality"
+assert "private val supportedTuicAlpns = setOf(\"h3\", \"h2\", \"http/1.1\")" in parser_code, \
+    "ALPN TUIC должен быть ограничен значениями sing-box v1.10.7"
+tuic_parse_body = parser_code.split("private fun parseTuicUri(", 1)[1] \
+    .split("private fun alpnOf(", 1)[0]
+assert "password.isBlank()" in tuic_parse_body, \
+    "TUIC без пароля не должен попадать в конфиг"
+assert "serverName.isBlank()" in tuic_parse_body, \
+    "У TUIC должен быть непустой tls.server_name"
+assert "alterId.coerceIn(0, 65535)" in parser_code, \
+    "Мусорный alter_id у VMess должен ограничиваться диапазоном"
 
 # Watchdog связности: чистая логика без Android API, чтобы её покрывали JVM-тесты.
 watchdog_path = f"{BASE}/ConnectivityWatchdog.kt"
@@ -1913,6 +1978,11 @@ for expected in (
     "fun parsesTuicWithCongestionControlAndAlpn(",
     "fun tuicFallsBackToBbrAndH3AndSkipsUnknownUdpRelay(",
     "fun extractsVmessAndTuicSourcesFromText(",
+    # Строгая валидация узлов (initialize outbound): UUID, flow, Reality, TUIC.
+    "fun dropsNodesWithMalformedUuid(",
+    "fun rejectsVlessWithMalformedUuidOnly(",
+    "fun buildsTrojanRealityOnlyWithValidKeyAndShortId(",
+    "fun tuicValidatesUuidPasswordAndAlpn(",
 ):
     assert expected in parser_test_code, f"SubscriptionParserTest: нет {expected}"
 formatter_test_code = read_text(

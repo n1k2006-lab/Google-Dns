@@ -115,10 +115,10 @@ class SubscriptionParserTest {
         assertEquals("selector", outbounds.getJSONObject(0).getString("type"))
         val urltest = outbounds.getJSONObject(1)
         assertEquals("urltest", urltest.getString("type"))
-        // Экономия батареи: пинг раз в 10 минут и сон группы после 5 минут простоя.
+        // Экономия батареи: пинг раз в 10 минут и сон группы после 30 минут простоя.
         assertEquals("auto", urltest.getString("tag"))
         assertEquals("10m", urltest.getString("interval"))
-        assertEquals("5m", urltest.getString("idle_timeout"))
+        assertEquals("30m", urltest.getString("idle_timeout"))
 
         val proxy = node(0, result.configJson)
         assertEquals("vless", proxy.getString("type"))
@@ -479,6 +479,29 @@ class SubscriptionParserTest {
         val wsProxy = node(0, SubscriptionParser.fetchAndBuildConfig(ws).configJson)
         assertEquals("ws", wsProxy.getJSONObject("transport").getString("type"))
         assertFalse(wsProxy.has("flow"))
+
+        // httpupgrade — тоже не tcp: flow с ним sing-box не примет.
+        val httpUpgrade = uri(
+            "type=httpupgrade&security=tls&sni=example.com&flow=xtls-rprx-vision&path=%2Fup",
+            remark = "DE-8 Berlin",
+            port = 10443
+        )
+        val upgradeProxy = node(0, SubscriptionParser.fetchAndBuildConfig(httpUpgrade).configJson)
+        assertEquals(
+            "httpupgrade",
+            upgradeProxy.getJSONObject("transport").getString("type")
+        )
+        assertFalse("flow допустим только на tcp", upgradeProxy.has("flow"))
+
+        // security=none: TLS нет, значит vision невозможен и flow писать нельзя.
+        val plain = uri(
+            "type=tcp&security=none&flow=xtls-rprx-vision",
+            remark = "DE-9 Berlin",
+            port = 11443
+        )
+        val plainProxy = node(0, SubscriptionParser.fetchAndBuildConfig(plain).configJson)
+        assertFalse("flow без TLS ломает конфиг", plainProxy.has("flow"))
+        assertFalse(plainProxy.has("tls"))
     }
 
     @Test
@@ -986,11 +1009,35 @@ class SubscriptionParserTest {
         assertEquals("urltest", urltest.getString("type"))
         assertEquals("auto", urltest.getString("tag"))
         assertEquals("10m", urltest.getString("interval"))
-        assertEquals("5m", urltest.getString("idle_timeout"))
+        assertEquals("30m", urltest.getString("idle_timeout"))
         assertEquals("https://www.gstatic.com/generate_204", urltest.getString("url"))
         // Все узлы по-прежнему в группе: сон не должен сужать выбор серверов.
         assertEquals(2, urltest.getJSONArray("outbounds").length())
     }
+
+    /**
+     * sing-box отвергает конфиг целиком (`initialize outbound`), если `idle_timeout`
+     * меньше `interval`: раньше было 5m < 10m и туннель не поднимался вообще.
+     */
+    @Test
+    fun urltestIdleTimeoutIsNotShorterThanInterval() {
+        val root = JSONObject(
+            SubscriptionParser.fetchAndBuildConfig(
+                uri("type=tcp&security=tls&sni=example.com", remark = "DE-1 Berlin")
+            ).configJson
+        )
+        val urltest = root.getJSONArray("outbounds").getJSONObject(1)
+        val interval = minutesOf(urltest.getString("interval"))
+        val idleTimeout = minutesOf(urltest.getString("idle_timeout"))
+
+        assertTrue(
+            "idle_timeout ($idleTimeout м) не должен быть меньше interval ($interval м)",
+            idleTimeout >= interval
+        )
+    }
+
+    /** «10m» / «30m» → минуты: значения urltest всегда в минутах. */
+    private fun minutesOf(value: String): Int = value.removeSuffix("m").toInt()
 
     @Test
     fun addsLocalDnsServerAndOutboundRule() {
@@ -1551,5 +1598,118 @@ class SubscriptionParserTest {
         val text = "ключи: $vmess и $tuic — проверь"
 
         assertEquals(listOf(vmess, tuic), SubscriptionParser.extractSources(text))
+    }
+
+    // --- Строгая валидация узлов: мусорный ключ не должен ронять конфиг ---
+
+    /**
+     * UUID у VLESS/VMess/TUIC обязан быть формата `8-4-4-4-12`: с мусорным `id`
+     * sing-box падает на `initialize outbound` уже после разбора конфига.
+     */
+    @Test
+    fun dropsNodesWithMalformedUuid() {
+        val badVless = uri(
+            "type=tcp&security=tls&sni=example.com",
+            remark = "DE-1 Berlin",
+            port = 26001,
+            id = "not-a-uuid"
+        )
+        val badVmess = vmessLink(ps = "DE-2 Berlin", add = "bad-uuid.example.com", id = "1234")
+        val badTuic = "tuic://not-a-uuid:pass@bad-tuic.example.com:26003#DE-3 Berlin"
+        val good = uri(
+            "type=tcp&security=tls&sni=example.com",
+            remark = "DE-4 Berlin",
+            port = 26004
+        )
+
+        val result = SubscriptionParser.fetchAndBuildConfig(
+            listOf(badVless, badVmess, badTuic, good).joinToString("\n")
+        )
+
+        assertEquals("остаться должен только узел с валидным UUID", 1L, result.nodeCount.toLong())
+        assertFalse(result.configJson.contains("26001"))
+        assertFalse(result.configJson.contains("bad-uuid.example.com"))
+        assertFalse(result.configJson.contains("bad-tuic.example.com"))
+        assertTrue(result.configJson.contains("26004"))
+    }
+
+    @Test
+    fun rejectsVlessWithMalformedUuidOnly() {
+        try {
+            SubscriptionParser.fetchAndBuildConfig(
+                uri("type=tcp&security=tls&sni=example.com", id = "deadbeef")
+            )
+            fail("Ожидалось IllegalStateException: id не является UUID")
+        } catch (e: IllegalStateException) {
+            assertTrue(e.message?.contains("VLESS") == true)
+        }
+    }
+
+    /**
+     * Trojan-Reality: sing-box понимает блок `reality` с 32-байтным `public_key`.
+     * Без валидного ключа или с нечётным `short_id` конфиг не собирается вовсе,
+     * поэтому такие узлы отбрасываются на разборе.
+     */
+    @Test
+    fun buildsTrojanRealityOnlyWithValidKeyAndShortId() {
+        val valid = "trojan://pass@t.example.com:443" +
+            "?security=reality&sni=t.example.com&pbk=${realityKey()}&sid=abcd#DE-1 Berlin"
+        val reality = node(0, SubscriptionParser.fetchAndBuildConfig(valid).configJson)
+            .getJSONObject("tls").getJSONObject("reality")
+        assertTrue(reality.getBoolean("enabled"))
+        assertEquals(realityKey(), reality.getString("public_key"))
+        assertEquals("abcd", reality.getString("short_id"))
+
+        val badKey = "trojan://pass@bad-key.example.com:443" +
+            "?security=reality&sni=bad-key.example.com&pbk=short&sid=ab#DE-2 Berlin"
+        val brokenSid = "trojan://pass@bad-sid.example.com:443" +
+            "?security=reality&sni=bad-sid.example.com&pbk=${realityKey()}&sid=abc#DE-3 Berlin"
+        val ok = "trojan://pass@ok.example.com:443?sni=ok.example.com#DE-4 Berlin"
+
+        val result = SubscriptionParser.fetchAndBuildConfig(
+            listOf(badKey, brokenSid, ok).joinToString("\n")
+        )
+
+        assertEquals(1L, result.nodeCount.toLong())
+        assertFalse(result.configJson.contains("bad-key.example.com"))
+        assertFalse(result.configJson.contains("bad-sid.example.com"))
+        assertTrue(result.configJson.contains("ok.example.com"))
+    }
+
+    /**
+     * TUIC v5: sing-box понимает только `h3`/`h2`/`http/1.1`, работает поверх HTTP/3
+     * и требует непустые uuid/password/server_name. Остальное — ошибка `initialize outbound`.
+     */
+    @Test
+    fun tuicValidatesUuidPasswordAndAlpn() {
+        try {
+            SubscriptionParser.fetchAndBuildConfig(
+                "tuic://not-a-uuid:pass@bad.example.com:443#DE-1 Berlin"
+            )
+            fail("Ожидалось IllegalStateException: uuid не является UUID")
+        } catch (e: IllegalStateException) {
+        }
+        try {
+            SubscriptionParser.fetchAndBuildConfig(
+                "tuic://$uuid@nopass.example.com:443#DE-2 Berlin"
+            )
+            fail("Ожидалось IllegalStateException: пустой пароль TUIC")
+        } catch (e: IllegalStateException) {
+        }
+
+        // ALPN h2 без h3: TUIC работает только поверх HTTP/3 — подставляем h3.
+        val onlyH2 = "tuic://$uuid:pass@h2.example.com:443?alpn=h2#PL-1 Warsaw"
+        val h2Tls = node(0, SubscriptionParser.fetchAndBuildConfig(onlyH2).configJson)
+            .getJSONObject("tls").getJSONArray("alpn")
+        assertEquals(1, h2Tls.length())
+        assertEquals("h3", h2Tls.getString(0))
+
+        // Известные значения сохраняются в порядке ссылки, мусор — отбрасывается.
+        val mixed = "tuic://$uuid:pass@mix.example.com:443?alpn=h3,h2,spdy#NL-1 Amsterdam"
+        val mixedTls = node(0, SubscriptionParser.fetchAndBuildConfig(mixed).configJson)
+            .getJSONObject("tls").getJSONArray("alpn")
+        assertEquals(2, mixedTls.length())
+        assertEquals("h3", mixedTls.getString(0))
+        assertEquals("h2", mixedTls.getString(1))
     }
 }

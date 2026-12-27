@@ -96,6 +96,10 @@ object SubscriptionParser {
     private const val TRANSPORT_GRPC = "grpc"
     private const val TRANSPORT_HTTPUPGRADE = "httpupgrade"
 
+    /** Значения `security=` из ссылок Xray: обычный TLS и Reality (pbk/sid). */
+    private const val TLS_SECURITY = "tls"
+    private const val REALITY_SECURITY = "reality"
+
     /**
      * Транспорты, которые собирает этот парсер. `httpupgrade` в sing-box v1.10.7 есть
      * нативно, поэтому он переносится в `transport` как отдельный объект. Всё остальное
@@ -133,6 +137,27 @@ object SubscriptionParser {
 
     /** Значения `insecure`/`allowInsecure`, которые панели пишут в ссылках. */
     private val INSECURE_VALUES = setOf("1", "true", "yes")
+
+    /**
+     * UUID узлов VLESS/VMess/TUIC: ровно 36 символов `8-4-4-4-12` в hex.
+     *
+     * Мусорный `id` из подписки — самая частая причина ошибки sing-box
+     * `initialize outbound`: ядро падает уже после разбора конфига, и вместе с ним
+     * ложится весь туннель. Такой узел отбрасываем на этапе парсинга.
+     */
+    private val UUID_REGEX = Regex(
+        "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    )
+
+    /**
+     * ALPN, которые понимает TUIC v5 в sing-box v1.10.7. Протокол работает только
+     * поверх HTTP/3, поэтому `h3` обязан быть в списке: с одним `h2` ядро отклонит
+     * outbound целиком.
+     */
+    private val supportedTuicAlpns = setOf("h3", "h2", "http/1.1")
+
+    /** UUID из ссылки: без этого sing-box упадёт на `initialize outbound`. */
+    private fun isValidUuid(raw: String): Boolean = UUID_REGEX.matches(raw.trim())
 
     /**
      * Методы Shadowsocks, которые есть в sing-box v1.10.7 (`shadowsocks.Method`).
@@ -371,9 +396,11 @@ object SubscriptionParser {
             // Пинг раз в 10 минут вместо 3: при выбранном конкретном узле группа auto
             // не используется, и частые пробы только жгли батарею и трафик.
             put("interval", "10m")
-            // Группа auto не использовалась 5 минут — sing-box сам усыпляет фоновые
+            // sing-box отвергает конфиг целиком (`initialize outbound`), если
+            // idle_timeout МЕНЬШЕ interval: раньше было 5m < 10m и туннель не поднимался.
+            // Группа auto не использовалась 30 минут — sing-box сам усыпляет фоновые
             // пинги, пока к ней снова не обратятся (urltest.idle_timeout, 1.8+).
-            put("idle_timeout", "5m")
+            put("idle_timeout", "30m")
             put("tolerance", 50)
         }
 
@@ -521,6 +548,7 @@ object SubscriptionParser {
     /**
      * Отпечаток trojan-сервера. Протокол в начале ключа: одинаковые host:port у разных
      * протоколов — разные узлы, а пароль входит в отпечаток (это часть доступа).
+     * Reality-ключи тоже входят: два узла на одном адресе с разными `pbk` — разные серверы.
      */
     private fun serverKeyOf(uri: TrojanUri): String = buildString {
         append("trojan|").append(uri.password).append('|')
@@ -529,6 +557,9 @@ object SubscriptionParser {
         append('|').append(uri.sni)
         append('|').append(uri.path)
         append('|').append(uri.serviceName)
+        append('|').append(uri.security)
+        append('|').append(uri.publicKey)
+        append('|').append(uri.shortId)
     }
 
     private fun serverKeyOf(uri: ShadowsocksUri): String = buildString {
@@ -862,6 +893,18 @@ object SubscriptionParser {
         // не пускаем: sing-box собрал бы из него мёртвый TCP-узел.
         val transport = transportOf(params)
         if (transport !in SUPPORTED_TRANSPORTS) return null
+        // `id` обязан быть UUID: иначе sing-box падает на `initialize outbound`.
+        if (!isValidUuid(link.userInfo)) return null
+        val security = params["security"]?.trim()?.lowercase() ?: "none"
+        val publicKey = params["pbk"] ?: ""
+        val shortId = params["sid"] ?: ""
+        // Reality без валидного 32-байтного ключа (или с кривым short_id) ядро
+        // отвергает целиком вместе с конфигом — узел отбрасываем сразу.
+        if (security == REALITY_SECURITY &&
+            (!isValidRealityKey(publicKey) || !isValidRealityShortId(shortId))
+        ) {
+            return null
+        }
         // `authority` (Xray gRPC) — это то же, что SNI для TLS: без него Google/TLS-хост
         // получает запрос с чужим именем и соединение рвётся.
         val authority = params["authority"]?.trim() ?: ""
@@ -871,7 +914,7 @@ object SubscriptionParser {
             uuid = link.userInfo,
             host = link.host,
             port = link.port,
-            security = params["security"] ?: "none",
+            security = security,
             sni = tlsName,
             // Панели пишут отпечаток и как `fp`, и как `fingerprint`.
             fingerprint = fingerprintOf(params),
@@ -883,8 +926,8 @@ object SubscriptionParser {
             serviceName = params["serviceName"] ?: params["service_name"] ?: "",
             authority = authority,
             grpcMode = params["mode"]?.trim()?.lowercase() ?: "",
-            publicKey = params["pbk"] ?: "",
-            shortId = params["sid"] ?: "",
+            publicKey = publicKey,
+            shortId = shortId,
             insecure = insecureOf(params)
         )
     }
@@ -1145,17 +1188,20 @@ object SubscriptionParser {
 
     // --- trojan:// ---
 
-    /** Разобранный trojan://: пароль, TLS-имя и транспорт (tcp/ws/grpc). */
+    /** Разобранный trojan://: пароль, TLS-имя, транспорт (tcp/ws/grpc) и Reality. */
     private data class TrojanUri(
         val password: String,
         val host: String,
         val port: Int,
+        val security: String,
         val sni: String,
         val fingerprint: String,
         val type: String,
         val path: String,
         val wsHost: String,
         val serviceName: String,
+        val publicKey: String,
+        val shortId: String,
         val insecure: Boolean
     )
 
@@ -1166,10 +1212,21 @@ object SubscriptionParser {
         val transport = transportOf(params)
         if (transport !in SUPPORTED_TRANSPORTS) return null
         val tlsName = tlsServerName(params, link.host)
+        val security = params["security"]?.trim()?.lowercase() ?: TLS_SECURITY
+        val publicKey = params["pbk"] ?: ""
+        val shortId = params["sid"] ?: ""
+        // Trojan-Reality: без 32-байтного public_key и корректного short_id ядро
+        // отвергает весь конфиг — такой узел не пускаем.
+        if (security == REALITY_SECURITY &&
+            (!isValidRealityKey(publicKey) || !isValidRealityShortId(shortId))
+        ) {
+            return null
+        }
         return TrojanUri(
             password = link.userInfo,
             host = link.host,
             port = link.port,
+            security = security,
             sni = tlsName,
             fingerprint = fingerprintOf(params),
             type = transport,
@@ -1177,6 +1234,8 @@ object SubscriptionParser {
             // `host` из ссылки — значение заголовка Host для WebSocket.
             wsHost = params["host"]?.trim()?.takeIf { it.isNotEmpty() } ?: tlsName,
             serviceName = params["serviceName"] ?: params["service_name"] ?: "",
+            publicKey = publicKey,
+            shortId = shortId,
             insecure = insecureOf(params)
         )
     }
@@ -1345,7 +1404,8 @@ object SubscriptionParser {
         if (host.isEmpty()) return null
         val port = portOf(obj.opt("port")) ?: return null
         val uuid = obj.optString("id").trim()
-        if (uuid.isEmpty()) return null
+        // `id` — UUID: иначе sing-box падает на `initialize outbound` уже в рантайме.
+        if (!isValidUuid(uuid)) return null
         val transport = transportOf(obj.optString("net"))
         if (transport !in SUPPORTED_TRANSPORTS) return null
 
@@ -1384,14 +1444,19 @@ object SubscriptionParser {
         return if (port in 1..65535) port else null
     }
 
-    /** `aid` из vmess-JSON: число или строка, отрицательное значение — 0. */
+    /**
+     * `aid` из vmess-JSON: число или строка, отрицательное значение — 0.
+     * Прежние конфиги VMess-AEAD знают только небольшой alterId: мусорное значение
+     * (например, `1e9`) sing-box отверг бы вместе с конфигом, поэтому ограничиваем
+     * его диапазоном 0..65535.
+     */
     private fun alterIdOf(value: Any?): Int {
         val alterId = when (value) {
             is Number -> value.toInt()
             is String -> value.trim().toIntOrNull()
             else -> null
         } ?: 0
-        return alterId.coerceAtLeast(0)
+        return alterId.coerceIn(0, 65535)
     }
 
     /** `insecure`/`allowInsecure` из vmess-JSON: true, 1, "1"/"true"/"yes". */
@@ -1425,22 +1490,30 @@ object SubscriptionParser {
      * TUIC v5 работает из коробки. Недопустимые значения не ломают узел:
      * congestion_control падает в `bbr`, а неизвестный udp_relay_mode просто
      * не переносится в конфиг.
+     *
+     * Жёсткие проверки (без них sing-box v1.10.7 падает на `initialize outbound`):
+     * UUID по формату, непустой пароль, непустой `tls.server_name` и ALPN из
+     * поддерживаемого набора с обязательным `h3`.
      */
     private fun parseTuicUri(uriStr: String): TuicUri? {
         val link = parseLink(uriStr, TUIC_SCHEME, 443) ?: return null
         val colon = link.userInfo.indexOf(':')
         val uuid = if (colon >= 0) link.userInfo.substring(0, colon).trim() else link.userInfo.trim()
-        if (uuid.isEmpty()) return null
+        if (!isValidUuid(uuid)) return null
         // Пароль может содержать «:» — делим только по первому.
         val password = if (colon >= 0) link.userInfo.substring(colon + 1) else ""
+        // TUIC v5 в sing-box без пароля бесполезен, а пустой server_name ломает TLS.
+        if (password.isBlank()) return null
         val params = link.params
+        val serverName = tlsServerName(params, link.host)
+        if (serverName.isBlank()) return null
         val congestion = params["congestion_control"]?.trim()?.lowercase() ?: ""
         return TuicUri(
             uuid = uuid,
             password = password,
             host = link.host,
             port = link.port,
-            sni = tlsServerName(params, link.host),
+            sni = serverName,
             insecure = insecureOf(params),
             congestionControl = congestion.takeIf { it in supportedCongestionControls } ?: "bbr",
             udpRelayMode = params["udp_relay_mode"]?.trim()?.lowercase()
@@ -1449,13 +1522,18 @@ object SubscriptionParser {
         )
     }
 
-    /** `alpn=h3,h2` — список через запятую; без параметра QUIC-узлу нужен h3. */
+    /**
+     * `alpn=h3,h2` — список через запятую. Оставляем только значения, которые понимает
+     * sing-box v1.10.7; без параметра (или если после фильтра осталось только `h2`/мусор)
+     * QUIC-узлу нужен `h3`: TUIC работает исключительно поверх HTTP/3.
+     */
     private fun alpnOf(params: Map<String, String>): List<String> {
         val raw = params["alpn"] ?: return listOf("h3")
         val list = raw.split(',')
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-        return list.ifEmpty { listOf("h3") }
+            .map { it.trim().lowercase() }
+            .filter { it in supportedTuicAlpns }
+        if (list.isEmpty() || list.none { it == "h3" }) return listOf("h3")
+        return list
     }
 
     /** reality public_key должен быть 32 байта в base64 (URL-safe или обычном). */
@@ -1489,7 +1567,7 @@ object SubscriptionParser {
 
     private fun buildVlessOutbound(uri: VlessUri, tag: String): JSONObject? {
         val fp = if (uri.fingerprint in validFingerprints) uri.fingerprint else "chrome"
-        val tlsEnabled = uri.security == "tls" || uri.security == "reality"
+        val tlsEnabled = uri.security == TLS_SECURITY || uri.security == REALITY_SECURITY
 
         val obj = JSONObject().apply {
             put("type", "vless")
@@ -1497,8 +1575,8 @@ object SubscriptionParser {
             put("server", uri.host)
             put("server_port", uri.port)
             put("uuid", uri.uuid)
-            // flow (vision) живёт только на tcp+tls: с ws/grpc или безопасным
-            // «неизвестным» значением sing-box отклонил бы весь конфиг.
+            // flow (vision) живёт только на tcp+tls/reality: с ws/grpc/httpupgrade или
+            // security=none sing-box отклонил бы весь конфиг (`initialize outbound`).
             if (uri.flow.isNotEmpty() && uri.flow in validFlows && tlsEnabled && uri.type == "tcp") {
                 put("flow", uri.flow)
             }
@@ -1511,13 +1589,13 @@ object SubscriptionParser {
                 put("utls", JSONObject().put("enabled", true).put("fingerprint", fp))
             }
             // insecure=1 без reality: самоподписанный сертификат обычного TLS.
-            if (uri.insecure && uri.security == "tls") tls.put("insecure", true)
-            if (uri.security == "reality") {
+            if (uri.insecure && uri.security == TLS_SECURITY) tls.put("insecure", true)
+            if (uri.security == REALITY_SECURITY) {
                 if (!isValidRealityKey(uri.publicKey) || !isValidRealityShortId(uri.shortId)) return null
                 tls.put("reality", JSONObject().apply {
                     put("enabled", true)
                     put("public_key", uri.publicKey.trim())
-                    put("short_id", uri.shortId)
+                    put("short_id", uri.shortId.trim())
                 })
             }
             obj.put("tls", tls)
@@ -1530,8 +1608,10 @@ object SubscriptionParser {
     /**
      * Trojan всегда ходит по TLS (без него сервер просто не ответит), поэтому `tls`
      * включён безусловно: `enabled`, `server_name` и `utls` — ровно как у vless.
+     * С `security=reality` добавляется блок `reality` с проверенным public_key:
+     * остальные поля (pbk/sid) sing-box v1.10.7 просто не знает.
      */
-    private fun buildTrojanOutbound(uri: TrojanUri, tag: String): JSONObject {
+    private fun buildTrojanOutbound(uri: TrojanUri, tag: String): JSONObject? {
         val obj = JSONObject().apply {
             put("type", "trojan")
             put("tag", tag)
@@ -1542,7 +1622,20 @@ object SubscriptionParser {
                 put("enabled", true)
                 put("server_name", uri.sni)
                 put("utls", JSONObject().put("enabled", true).put("fingerprint", uri.fingerprint))
-                if (uri.insecure) put("insecure", true)
+                if (uri.security == REALITY_SECURITY) {
+                    if (!isValidRealityKey(uri.publicKey) ||
+                        !isValidRealityShortId(uri.shortId)
+                    ) {
+                        return null
+                    }
+                    put("reality", JSONObject().apply {
+                        put("enabled", true)
+                        put("public_key", uri.publicKey.trim())
+                        put("short_id", uri.shortId.trim())
+                    })
+                } else if (uri.insecure) {
+                    put("insecure", true)
+                }
             })
         }
         putTransport(obj, uri.type, uri.path, uri.wsHost, uri.serviceName, "")
