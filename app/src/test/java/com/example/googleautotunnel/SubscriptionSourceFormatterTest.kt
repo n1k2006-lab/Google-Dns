@@ -1,9 +1,11 @@
 package com.example.googleautotunnel
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Base64
 
 /**
  * Компактные строки списка источников.
@@ -96,5 +98,85 @@ class SubscriptionSourceFormatterTest {
 
         assertFalse(item.isKey)
         assertTrue(item.title.isNotEmpty())
+    }
+
+    /** `vmess://base64(json)`: имя и адрес узла спрятаны в теле ссылки. */
+    private fun vmessLink(
+        ps: String,
+        add: String = "vmess.example.com",
+        port: Any = 443,
+        id: String = "11111111-1111-1111-1111-111111111111"
+    ): String {
+        val json = JSONObject().apply {
+            put("v", "2")
+            put("ps", ps)
+            put("add", add)
+            put("port", port)
+            put("id", id)
+            put("net", "ws")
+            put("tls", "tls")
+        }
+        val encoded = Base64.getEncoder()
+            .encodeToString(json.toString().toByteArray(Charsets.UTF_8))
+        return "vmess://$encoded"
+    }
+
+    @Test
+    fun vmessUsesPsAsTitleAndHidesUuid() {
+        val uuid = "11111111-1111-1111-1111-111111111111"
+        val item = SubscriptionSourceFormatter.format(
+            vmessLink(ps = "🇩🇪 Germany 01", add = "vm.example.com", port = 8443, id = uuid)
+        )
+
+        assertTrue(item.isKey)
+        assertEquals("🇩🇪 Germany 01", item.title)
+        assertEquals("VMESS · vm.example.com:8443", item.subtitle)
+        assertFalse(item.title.contains(uuid))
+        assertFalse(item.subtitle.contains(uuid))
+        // Base64-тело в подписи не выводим: в нём UUID и адрес сервера.
+        assertFalse(item.subtitle.contains("vmess://"))
+    }
+
+    @Test
+    fun vmessWithoutPsFallsBackToHostPort() {
+        val item = SubscriptionSourceFormatter.format(
+            vmessLink(ps = "", add = "plain.example.com", port = "443")
+        )
+
+        // Порт строкой тоже показывается как «add:port».
+        assertEquals("plain.example.com:443", item.title)
+        assertEquals("VMESS · plain.example.com:443", item.subtitle)
+    }
+
+    @Test
+    fun brokenVmessDoesNotCrashAndShowsSchemeOnly() {
+        val item = SubscriptionSourceFormatter.format("vmess://this-is-not-base64-json")
+
+        assertTrue(item.isKey)
+        assertEquals("VMESS", item.title)
+        assertFalse(item.subtitle.contains("this-is-not-base64-json"))
+    }
+
+    @Test
+    fun tuicUsesRemarkAndHidesCredentials() {
+        val id = "22222222-2222-2222-2222-222222222222"
+        val withRemark = SubscriptionSourceFormatter.format(
+            "tuic://$id:secret-pass@tuic.example.com:443?congestion_control=bbr#DE%20Berlin"
+        )
+
+        assertTrue(withRemark.isKey)
+        assertEquals("DE Berlin", withRemark.title)
+        assertEquals("TUIC · tuic.example.com:443", withRemark.subtitle)
+        assertFalse(withRemark.title.contains(id))
+        assertFalse(withRemark.subtitle.contains(id))
+        assertFalse(withRemark.title.contains("secret-pass"))
+        assertFalse(withRemark.subtitle.contains("secret-pass"))
+
+        val withoutRemark = SubscriptionSourceFormatter.format(
+            "tuic://$id:secret-pass@tuic.example.com:8443"
+        )
+        assertEquals("tuic.example.com:8443", withoutRemark.title)
+        assertEquals("TUIC · tuic.example.com:8443", withoutRemark.subtitle)
+        assertFalse(withoutRemark.subtitle.contains("secret-pass"))
     }
 }

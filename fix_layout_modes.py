@@ -612,7 +612,7 @@ assert "android.intent.action.SEND" in manifest_code, "Нет приёма ACTIO
 assert 'android:mimeType="text/plain"' in manifest_code, \
     "ACTION_SEND должен принимать text/plain"
 assert "android.intent.action.VIEW" in manifest_code, "Нет приёма ACTION_VIEW"
-for scheme in ("vless", "trojan", "ss", "hy2", "hysteria2"):
+for scheme in ("vless", "vmess", "trojan", "ss", "hy2", "hysteria2", "tuic"):
     assert f'android:scheme="{scheme}"' in manifest_code, f"Нет схемы {scheme}://"
 
 # Пинги и статусы серверов.
@@ -1798,6 +1798,92 @@ home_setup_test_code = read_text(
 )
 assert "autoMonitorEnabled = false" in home_setup_test_code, \
     "HomeSetupStateTest не проверяет выключенный автозапуск"
+
+# --- Часть 6: транспорт httpupgrade и протоколы vmess:// / tuic:// ---
+# Ядро остаётся sing-box v1.10.7 (build-apk.yml не трогаем): httpupgrade в нём есть
+# нативно, TUIC — из-за with_quic, а vmess собирается обычным outbound.
+assert 'private const val TRANSPORT_HTTPUPGRADE = "httpupgrade"' in parser_code, \
+    "Нет константы транспорта httpupgrade"
+assert "TRANSPORT_HTTPUPGRADE" in parser_code.split("SUPPORTED_TRANSPORTS", 1)[1][:160], \
+    "httpupgrade должен входить в SUPPORTED_TRANSPORTS: иначе узел отбросится"
+assert '"httpupgrade", "http-upgrade" -> TRANSPORT_HTTPUPGRADE' in parser_code, \
+    "transportOf не нормализует httpupgrade"
+assert 'put("type", "httpupgrade")' in parser_code, "putTransport не собирает httpupgrade"
+assert 'put("host", wsHost)' in parser_code, \
+    "httpupgrade: host добавляется отдельным полем (не headers.Host)"
+
+assert 'private const val VMESS_SCHEME = "vmess://"' in parser_code, "Нет схемы vmess://"
+assert 'private const val TUIC_SCHEME = "tuic://"' in parser_code, "Нет схемы tuic://"
+assert "vmess://|trojan://" in parser_code, "vmess:// не попал в SOURCE_TOKEN_REGEX"
+assert "|tuic://" in parser_code, "tuic:// не попал в SOURCE_TOKEN_REGEX"
+for scheme_const in ("VMESS_SCHEME", "TUIC_SCHEME"):
+    assert f"        {scheme_const}" in parser_code, f"{scheme_const} не добавлен в NODE_SCHEMES"
+assert "private fun parseVmessUri(" in parser_code, "Нет разбора vmess://"
+assert "private fun parseTuicUri(" in parser_code, "Нет разбора tuic://"
+assert "private fun buildVmessOutbound(" in parser_code, "Нет сборки outbound vmess"
+assert "private fun buildTuicOutbound(" in parser_code, "Нет сборки outbound tuic"
+assert 'put("alter_id", uri.alterId)' in parser_code, "У vmess нет обязательного alter_id"
+assert 'put("congestion_control", uri.congestionControl)' in parser_code, \
+    "У tuic нет congestion_control"
+assert 'put("udp_relay_mode", uri.udpRelayMode)' in parser_code, \
+    "У tuic нет udp_relay_mode"
+# Страна vmess живёт в поле ps внутри base64-JSON: комментарий обязан браться из узла.
+assert "ParsedNode(uri.host, serverKeyOf(uri), uri.remark)" in parser_code, \
+    "vmess-узел не передаёт ps как комментарий: страна потеряется"
+assert "GeminiRegions.detect(node.remark)" in parser_code, \
+    "Фильтр регионов должен получать комментарий из разобранного узла"
+tuic_builder_body = parser_code.split("private fun buildTuicOutbound(", 1)[1] \
+    .split("private fun putTransport(", 1)[0]
+assert "utls" not in tuic_builder_body, \
+    "TUIC — QUIC-протокол: utls в tls-блок добавлять нельзя"
+vmess_builder_body = parser_code.split("private fun buildVmessOutbound(", 1)[1] \
+    .split("private fun buildTuicOutbound(", 1)[0]
+assert "utls" in vmess_builder_body, "Обычный TLS vmess должен нести uTLS-отпечаток"
+assert "VLESS, VMess, Trojan, Shadowsocks, Hysteria2, TUIC" in parser_code, \
+    "Текст ошибки при 0 узлов должен упоминать VMess и TUIC"
+
+assert "private fun formatVmess(" in formatter_code, \
+    "SubscriptionSourceFormatter не умеет показывать vmess://"
+assert '"VMESS · ' in formatter_code, "Подзаголовок vmess должен быть «VMESS · add:port»"
+assert 'optString("ps")' in formatter_code, "Название vmess берётся из ps"
+
+log_sharing_code = read_text(f"{BASE}/LogSharing.kt")
+assert "|tuic)://" in log_sharing_code, "redactSecrets не маскирует tuic://uuid:pass@"
+assert 'vmess://[^\\s"' in log_sharing_code, \
+    "redactSecrets не маскирует vmess://base64 целиком"
+assert 'result = VMESS_LINK.replace(result, "vmess://$MASK")' in log_sharing_code, \
+    "Маскировка vmess:// должна заменять всю ссылку на vmess://***"
+
+for expected in (
+    "fun buildsHttpUpgradeTransportForVless(",
+    "fun parsesVmessWebSocketWithTlsAndCountryFromPs(",
+    "fun vmessAcceptsStringPortAndHttpUpgrade(",
+    "fun dropsVmessFromBlockedRegionAndUnsupportedTransport(",
+    "fun parsesTuicWithCongestionControlAndAlpn(",
+    "fun tuicFallsBackToBbrAndH3AndSkipsUnknownUdpRelay(",
+    "fun extractsVmessAndTuicSourcesFromText(",
+):
+    assert expected in parser_test_code, f"SubscriptionParserTest: нет {expected}"
+formatter_test_code = read_text(
+    "app/src/test/java/com/example/googleautotunnel/SubscriptionSourceFormatterTest.kt"
+)
+for expected in (
+    "fun vmessUsesPsAsTitleAndHidesUuid(",
+    "fun vmessWithoutPsFallsBackToHostPort(",
+    "fun brokenVmessDoesNotCrashAndShowsSchemeOnly(",
+    "fun tuicUsesRemarkAndHidesCredentials(",
+):
+    assert expected in formatter_test_code, \
+        f"SubscriptionSourceFormatterTest: нет {expected}"
+log_sharing_test_code = read_text(
+    "app/src/test/java/com/example/googleautotunnel/LogSharingTest.kt"
+)
+for expected in (
+    "fun redactSecrets_masksTuicCredentials(",
+    "fun redactSecrets_masksWholeVmessLink(",
+):
+    assert expected in log_sharing_test_code, f"LogSharingTest: нет {expected}"
+
 
 print("OK: вкладки (главная/серверы/настройки), список серверов, режимы, шторка, "
       "Edge-to-Edge, ночная палитра, M3-диалоги, сегментированные настройки и хаптика "

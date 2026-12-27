@@ -22,12 +22,19 @@ object LogSharing {
 
     /**
      * Ссылки, где между `scheme://` и `@` лежат ключ/UUID/пароль:
-     * `vless://…@host`, `trojan://…@`, `ss://…@`, `hy2://…@`, `hysteria2://…@`.
+     * `vless://…@host`, `trojan://…@`, `ss://…@`, `hy2://…@`, `hysteria2://…@`,
+     * `tuic://uuid:password@`.
      */
     private val CREDENTIAL_LINK = Regex(
-        """(vless|trojan|ss|hy2|hysteria2)://[^@\s]+@""",
+        """(vless|trojan|ss|hy2|hysteria2|tuic)://[^@\s]+@""",
         RegexOption.IGNORE_CASE
     )
+
+    /**
+     * `vmess://<base64>`: внутри base64-JSON зашиты UUID узла и адрес сервера,
+     * а в самой ссылке нет ни `@`, ни `#` — поэтому маскируем тело целиком.
+     */
+    private val VMESS_LINK = Regex("""vmess://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
 
     /** `Proxy-Authorization: …` — маскируем весь остаток строки, там обычно base64-пара. */
     private val PROXY_AUTHORIZATION = Regex(
@@ -72,6 +79,8 @@ object LogSharing {
         result = PROXY_AUTHORIZATION.replace(result) { match -> match.groupValues[1] + MASK }
         result = BEARER.replace(result) { match -> match.groupValues[1] + MASK }
         result = BASIC.replace(result) { match -> match.groupValues[1] + MASK }
+        // vmess-ссылка маскируется целиком: UUID и адрес сервера зашиты в base64-теле.
+        result = VMESS_LINK.replace(result, "vmess://$MASK")
         result = CREDENTIAL_LINK.replace(result) { match ->
             match.groupValues[1] + "://" + MASK + "@"
         }

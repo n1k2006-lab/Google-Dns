@@ -34,10 +34,15 @@ object SubscriptionParser {
     /**
      * Разобранная ссылка любого поддерживаемого протокола: общие для фильтра регионов
      * и дедупликации поля + сборщик outbound sing-box по готовому тегу.
+     *
+     * [remark] — «человеческое» имя узла уже в разобранном виде: у `vmess://` страна
+     * и флаг лежат в поле `ps` внутри base64-JSON, а не после `#`, поэтому комментарий
+     * нельзя достать общей регуляркой по строке.
      */
     private class ParsedNode(
         val host: String,
         val serverKey: String,
+        val remark: String,
         private val builder: (String) -> JSONObject?
     ) {
         fun toOutbound(tag: String): JSONObject? = try {
@@ -64,6 +69,8 @@ object SubscriptionParser {
     private const val SS_SCHEME = "ss://"
     private const val HYSTERIA2_SCHEME = "hysteria2://"
     private const val HY2_SCHEME = "hy2://"
+    private const val VMESS_SCHEME = "vmess://"
+    private const val TUIC_SCHEME = "tuic://"
 
     /**
      * Схемы ключей узлов, которые парсер превращает в outbound sing-box.
@@ -74,19 +81,47 @@ object SubscriptionParser {
         TROJAN_SCHEME,
         SS_SCHEME,
         HYSTERIA2_SCHEME,
-        HY2_SCHEME
+        HY2_SCHEME,
+        VMESS_SCHEME,
+        TUIC_SCHEME
     )
 
     private const val TRANSPORT_TCP = "tcp"
     private const val TRANSPORT_WS = "ws"
     private const val TRANSPORT_GRPC = "grpc"
+    private const val TRANSPORT_HTTPUPGRADE = "httpupgrade"
 
     /**
-     * Транспорты, которые собирает этот парсер. Всё остальное (`xhttp`, `httpupgrade`,
-     * `splithttp`, …) в sing-box v1.10.7 не поддержано: такой узел молча ходил бы
-     * обычным TCP и выглядел живым, но не работал — его отбрасываем на разборе.
+     * Транспорты, которые собирает этот парсер. `httpupgrade` в sing-box v1.10.7 есть
+     * нативно, поэтому он переносится в `transport` как отдельный объект. Всё остальное
+     * (`xhttp`, `splithttp`, `kcp`, `quic`, `h2`, …) в v1.10.7 не поддержано: такой узел
+     * молча ходил бы обычным TCP и выглядел живым, но не работал — его отбрасываем
+     * на разборе.
      */
-    private val SUPPORTED_TRANSPORTS = setOf(TRANSPORT_TCP, TRANSPORT_WS, TRANSPORT_GRPC)
+    private val SUPPORTED_TRANSPORTS = setOf(
+        TRANSPORT_TCP,
+        TRANSPORT_WS,
+        TRANSPORT_GRPC,
+        TRANSPORT_HTTPUPGRADE
+    )
+
+    /**
+     * Методы шифрования VMess, которые понимает sing-box v1.10.7 (`vmess.Security`).
+     * Неизвестное значение из `scy` не переносим: `auto` — безопасный дефолт.
+     */
+    private val supportedVmessSecurities = setOf(
+        "auto",
+        "none",
+        "zero",
+        "aes-128-gcm",
+        "chacha20-poly1305"
+    )
+
+    /** Управление перегрузкой TUIC (sing-box v1.10.7, `tuic.CongestionControl`). */
+    private val supportedCongestionControls = setOf("cubic", "new_reno", "bbr")
+
+    /** Режимы доставки UDP в TUIC v5: sing-box понимает только `native` и `quic`. */
+    private val supportedUdpRelayModes = setOf("native", "quic")
 
     /** obfs, который понимает sing-box v1.10.7 (`hysteria2.ObfsTypeSalamander`). */
     private const val OBFS_SALAMANDER = "salamander"
@@ -201,7 +236,10 @@ object SubscriptionParser {
                     // Домен в закрытом TLD отбрасываем сразу: Gemini оттуда не работает.
                     if (GeminiRegions.isUnsupportedHost(node.host)) continue
 
-                    val code = GeminiRegions.detect(extractRemark(line))
+                    // Комментарий берём из разобранного узла: у vmess:// страна лежит
+                    // в поле ps внутри base64-JSON, а не после #. Без этого все
+                    // vmess-узлы потеряли бы страну и ушли в резерв EU-*.
+                    val code = GeminiRegions.detect(node.remark)
                     // Регион известен, но Gemini там недоступен — узел не нужен вовсе.
                     if (code != null && GeminiRegions.isUnsupported(code)) continue
 
@@ -272,7 +310,8 @@ object SubscriptionParser {
         if (nodeTags.length() == 0) {
             throw IllegalStateException(
                 lastError?.message
-                    ?: "Не найдено ни одного валидного ключа (VLESS, Trojan, Shadowsocks, Hysteria2)"
+                    ?: "Не найдено ни одного валидного ключа " +
+                    "(VLESS, VMess, Trojan, Shadowsocks, Hysteria2, TUIC)"
             )
         }
 
@@ -456,6 +495,31 @@ object SubscriptionParser {
     }
 
     /**
+     * Отпечаток VMess-сервера: протокол, UUID, адрес, транспорт, TLS-имя и путь.
+     * `ps` (имя узла) в отпечаток не входит — переименование в подписке не должно
+     * сбрасывать избранное и кэш проверок.
+     */
+    private fun serverKeyOf(uri: VmessUri): String = buildString {
+        append("vmess|").append(uri.uuid).append('|')
+        append(uri.host).append(':').append(uri.port)
+        append('|').append(uri.type)
+        append('|').append(uri.sni)
+        append('|').append(uri.path)
+        append('|').append(uri.wsHost)
+        append('|').append(uri.security)
+        append('|').append(uri.tls)
+    }
+
+    /** Отпечаток TUIC-сервера: UUID и пароль — часть доступа, поэтому входят в ключ. */
+    private fun serverKeyOf(uri: TuicUri): String = buildString {
+        append("tuic|").append(uri.uuid).append(':').append(uri.password).append('|')
+        append(uri.host).append(':').append(uri.port)
+        append('|').append(uri.sni)
+        append('|').append(uri.congestionControl)
+        append('|').append(uri.udpRelayMode)
+    }
+
+    /**
      * Поле «Подписка» может содержать несколько ссылок — по одной в строке.
      * Пустые строки и строки-комментарии (#) отбрасываются.
      */
@@ -476,11 +540,13 @@ object SubscriptionParser {
     val SOURCE_SCHEMES: List<String> = NODE_SCHEMES.map { it.removeSuffix("://") }
 
     /**
-     * Ссылка/ключ внутри произвольного текста: `https://…`, `vless://…`, `trojan://…`,
-     * `ss://…`, `hy2://…`, `hysteria2://…`. Останавливается на пробеле, кавычке и `<`.
+     * Ссылка/ключ внутри произвольного текста: `https://…`, `vless://…`, `vmess://…`,
+     * `trojan://…`, `ss://…`, `hy2://…`, `hysteria2://…`, `tuic://…`.
+     * Останавливается на пробеле, кавычке и `<`.
      */
     private val SOURCE_TOKEN_REGEX = Regex(
-        "(?i)(?:hysteria2://|https?://|vless://|trojan://|hy2://|ss://)[^\\s\"'<>]+"
+        "(?i)(?:hysteria2://|https?://|vless://|vmess://|trojan://|hy2://|ss://|tuic://)" +
+            "[^\\s\"'<>]+"
     )
 
     /** Знаки препинания, которые часто «прилипают» к ссылке в чате или письме. */
@@ -697,7 +763,8 @@ object SubscriptionParser {
     /**
      * Подписка обычно приходит одним base64-блоком. Разворачиваем её, только если внутри
      * нет ни одного узнаваемого ключа: `vless://`, `trojan://`, `ss://`, `hysteria2://`,
-     * `hy2://`. Иначе обычный текст с одной ссылкой был бы «раскодирован» в мусор.
+     * `hy2://`, `vmess://`, `tuic://`. Иначе обычный текст с одной ссылкой был бы
+     * «раскодирован» в мусор.
      */
     private fun decodeIfBase64(text: String): String {
         if (NODE_SCHEMES.any { text.contains(it, ignoreCase = true) }) return text
@@ -741,7 +808,7 @@ object SubscriptionParser {
     private fun parseVlessUri(uriStr: String): VlessUri? {
         val link = parseLink(uriStr, VLESS_SCHEME, 443) ?: return null
         val params = link.params
-        // Неподдерживаемый транспорт (xhttp, httpupgrade, splithttp, …) в конфиг
+        // Неподдерживаемый транспорт (xhttp, splithttp, kcp, quic, h2, …) в конфиг
         // не пускаем: sing-box собрал бы из него мёртвый TCP-узел.
         val transport = transportOf(params)
         if (transport !in SUPPORTED_TRANSPORTS) return null
@@ -849,8 +916,12 @@ object SubscriptionParser {
     }
 
     /** Отпечаток uTLS: панели пишут и `fp`, и `fingerprint`; неизвестный → chrome. */
-    private fun fingerprintOf(params: Map<String, String>): String {
-        val raw = (params["fp"] ?: params["fingerprint"])?.trim()?.lowercase() ?: ""
+    private fun fingerprintOf(params: Map<String, String>): String =
+        fingerprintOf(params["fp"] ?: params["fingerprint"])
+
+    /** То же для значения из vmess-JSON: неизвестный или пустой → chrome. */
+    private fun fingerprintOf(rawValue: String?): String {
+        val raw = rawValue?.trim()?.lowercase() ?: ""
         return if (raw in validFingerprints) raw else "chrome"
     }
 
@@ -862,15 +933,20 @@ object SubscriptionParser {
     }
 
     /**
-     * Транспорт из параметра `type`: `ws`/`grpc` собираются в `transport`, остальное —
-     * обычный TCP. Неизвестное значение не подменяем на tcp, чтобы не сдвигать
-     * отпечаток сервера (а с ним и стабильный тег узла).
+     * Транспорт из параметра `type`: `ws`/`grpc`/`httpupgrade` собираются в `transport`,
+     * остальное — обычный TCP. Неизвестное значение не подменяем на tcp, чтобы не
+     * сдвигать отпечаток сервера (а с ним и стабильный тег узла).
      */
-    private fun transportOf(params: Map<String, String>): String {
-        return when (val raw = params["type"]?.trim()?.lowercase() ?: "") {
+    private fun transportOf(params: Map<String, String>): String =
+        transportOf(params["type"])
+
+    /** То же для `net` из vmess-JSON: регистр не важен, пустое значение — tcp. */
+    private fun transportOf(rawValue: String?): String {
+        return when (val raw = rawValue?.trim()?.lowercase() ?: "") {
             "", "tcp", "raw", "none" -> TRANSPORT_TCP
             "ws", "websocket" -> TRANSPORT_WS
             "grpc" -> TRANSPORT_GRPC
+            "httpupgrade", "http-upgrade" -> TRANSPORT_HTTPUPGRADE
             else -> raw
         }
     }
@@ -939,20 +1015,42 @@ object SubscriptionParser {
     /**
      * Разбор строки подписки по схеме. Битые и неподдерживаемые строки возвращают
      * null: одна плохая ссылка не должна ронять разбор всей подписки.
+     *
+     * Комментарий узла кладётся в [ParsedNode.remark]: у `vmess://` он берётся из поля
+     * `ps` внутри base64-JSON, у остальных — из хвоста после `#`.
      */
     private fun parseNodeLine(line: String): ParsedNode? = when {
         line.startsWith(VLESS_SCHEME, ignoreCase = true) -> parseVlessUri(line)?.let { uri ->
-            ParsedNode(uri.host, serverKeyOf(uri)) { tag -> buildVlessOutbound(uri, tag) }
+            ParsedNode(uri.host, serverKeyOf(uri), extractRemark(line)) { tag ->
+                buildVlessOutbound(uri, tag)
+            }
         }
         line.startsWith(TROJAN_SCHEME, ignoreCase = true) -> parseTrojanUri(line)?.let { uri ->
-            ParsedNode(uri.host, serverKeyOf(uri)) { tag -> buildTrojanOutbound(uri, tag) }
+            ParsedNode(uri.host, serverKeyOf(uri), extractRemark(line)) { tag ->
+                buildTrojanOutbound(uri, tag)
+            }
         }
         line.startsWith(SS_SCHEME, ignoreCase = true) -> parseShadowsocksUri(line)?.let { uri ->
-            ParsedNode(uri.host, serverKeyOf(uri)) { tag -> buildShadowsocksOutbound(uri, tag) }
+            ParsedNode(uri.host, serverKeyOf(uri), extractRemark(line)) { tag ->
+                buildShadowsocksOutbound(uri, tag)
+            }
         }
         line.startsWith(HYSTERIA2_SCHEME, ignoreCase = true) ||
             line.startsWith(HY2_SCHEME, ignoreCase = true) -> parseHysteria2Uri(line)?.let { uri ->
-            ParsedNode(uri.host, serverKeyOf(uri)) { tag -> buildHysteria2Outbound(uri, tag) }
+            ParsedNode(uri.host, serverKeyOf(uri), extractRemark(line)) { tag ->
+                buildHysteria2Outbound(uri, tag)
+            }
+        }
+        line.startsWith(VMESS_SCHEME, ignoreCase = true) -> parseVmessUri(line)?.let { uri ->
+            // У vmess имя узла и флаг страны живут только в `ps` внутри base64-JSON.
+            ParsedNode(uri.host, serverKeyOf(uri), uri.remark) { tag ->
+                buildVmessOutbound(uri, tag)
+            }
+        }
+        line.startsWith(TUIC_SCHEME, ignoreCase = true) -> parseTuicUri(line)?.let { uri ->
+            ParsedNode(uri.host, serverKeyOf(uri), extractRemark(line)) { tag ->
+                buildTuicOutbound(uri, tag)
+            }
         }
         else -> null
     }
@@ -976,7 +1074,7 @@ object SubscriptionParser {
     private fun parseTrojanUri(uriStr: String): TrojanUri? {
         val link = parseLink(uriStr, TROJAN_SCHEME, 443) ?: return null
         val params = link.params
-        // Как и у VLESS: xhttp/httpupgrade/splithttp в sing-box v1.10.7 нет.
+        // Как и у VLESS: xhttp/splithttp/kcp/quic/h2 в sing-box v1.10.7 нет.
         val transport = transportOf(params)
         if (transport !in SUPPORTED_TRANSPORTS) return null
         val tlsName = tlsServerName(params, link.host)
@@ -1112,6 +1210,166 @@ object SubscriptionParser {
         )
     }
 
+    // --- vmess:// (v2rayN: base64-JSON) ---
+
+    /**
+     * Разобранный vmess://: UUID, alterId, шифрование, транспорт и TLS.
+     * [remark] — поле `ps`: у vmess имя узла и флаг страны лежат именно там,
+     * а не после `#`.
+     */
+    private data class VmessUri(
+        val uuid: String,
+        val host: String,
+        val port: Int,
+        val alterId: Int,
+        val security: String,
+        val type: String,
+        val path: String,
+        val wsHost: String,
+        val serviceName: String,
+        val tls: Boolean,
+        val sni: String,
+        val fingerprint: String,
+        val insecure: Boolean,
+        val remark: String
+    )
+
+    /**
+     * Стандартный формат v2rayN: `vmess://base64({"v":"2","ps":…,"add":…,"port":…})`.
+     * Base64 принимаем и обычный, и URL-safe, с пробелами/переносами и без `=`.
+     * Битый JSON, пустой `add`/`id`, неверный порт и неподдерживаемый транспорт
+     * (`kcp`, `quic`, `h2`, …) отбрасывают узел: sing-box v1.10.7 собрал бы из него
+     * мёртвое TCP-соединение.
+     */
+    private fun parseVmessUri(uriStr: String): VmessUri? {
+        if (!uriStr.startsWith(VMESS_SCHEME, ignoreCase = true)) return null
+        val body = uriStr.substring(VMESS_SCHEME.length).trim()
+        if (body.isEmpty()) return null
+        // Хвост после # в v2rayN-формате не используется, но старые панели его пишут.
+        val encoded = body.substringBefore('#').trim()
+        val json = decodeBase64Loose(encoded) ?: return null
+        val obj = try {
+            JSONObject(json.trim())
+        } catch (_: Exception) {
+            return null
+        }
+        val host = obj.optString("add").trim()
+        if (host.isEmpty()) return null
+        val port = portOf(obj.opt("port")) ?: return null
+        val uuid = obj.optString("id").trim()
+        if (uuid.isEmpty()) return null
+        val transport = transportOf(obj.optString("net"))
+        if (transport !in SUPPORTED_TRANSPORTS) return null
+
+        val hostHeader = obj.optString("host").trim()
+        val rawPath = obj.optString("path").trim()
+        val sni = obj.optString("sni").trim()
+        // TLS-имя: sni → host-заголовок → адрес сервера.
+        val tlsName = sni.ifEmpty { hostHeader.ifEmpty { host } }
+        return VmessUri(
+            uuid = uuid,
+            host = host,
+            port = port,
+            alterId = alterIdOf(obj.opt("aid")),
+            security = obj.optString("scy").trim().lowercase()
+                .takeIf { it in supportedVmessSecurities } ?: "auto",
+            type = transport,
+            // У gRPC в v2rayN-формате `path` — это имя сервиса.
+            path = if (transport == TRANSPORT_GRPC) "/" else rawPath.ifEmpty { "/" },
+            wsHost = hostHeader,
+            serviceName = if (transport == TRANSPORT_GRPC) rawPath else "",
+            tls = obj.optString("tls").equals("tls", ignoreCase = true),
+            sni = tlsName,
+            fingerprint = fingerprintOf(obj.optString("fp")),
+            insecure = insecureFlagOf(obj.opt("insecure"), obj.opt("allowInsecure")),
+            remark = obj.optString("ps").trim()
+        )
+    }
+
+    /** Порт из vmess-JSON: панели пишут и число `443`, и строку `"443"`. */
+    private fun portOf(value: Any?): Int? {
+        val port = when (value) {
+            is Number -> value.toInt()
+            is String -> value.trim().toIntOrNull()
+            else -> null
+        } ?: return null
+        return if (port in 1..65535) port else null
+    }
+
+    /** `aid` из vmess-JSON: число или строка, отрицательное значение — 0. */
+    private fun alterIdOf(value: Any?): Int {
+        val alterId = when (value) {
+            is Number -> value.toInt()
+            is String -> value.trim().toIntOrNull()
+            else -> null
+        } ?: 0
+        return alterId.coerceAtLeast(0)
+    }
+
+    /** `insecure`/`allowInsecure` из vmess-JSON: true, 1, "1"/"true"/"yes". */
+    private fun insecureFlagOf(vararg values: Any?): Boolean = values.any { value ->
+        when (value) {
+            is Boolean -> value
+            is Number -> value.toInt() == 1
+            is String -> value.trim().lowercase() in INSECURE_VALUES
+            else -> false
+        }
+    }
+
+    // --- tuic:// (TUIC v5) ---
+
+    /** Разобранный tuic://: UUID, пароль и параметры QUIC-соединения. */
+    private data class TuicUri(
+        val uuid: String,
+        val password: String,
+        val host: String,
+        val port: Int,
+        val sni: String,
+        val insecure: Boolean,
+        val congestionControl: String,
+        val udpRelayMode: String,
+        val alpn: List<String>
+    )
+
+    /**
+     * `tuic://uuid:password@host:port?congestion_control=bbr&udp_relay_mode=native#remark`.
+     * Ядро собирается с `with_quic` (см. `.github/workflows/build-apk.yml`), поэтому
+     * TUIC v5 работает из коробки. Недопустимые значения не ломают узел:
+     * congestion_control падает в `bbr`, а неизвестный udp_relay_mode просто
+     * не переносится в конфиг.
+     */
+    private fun parseTuicUri(uriStr: String): TuicUri? {
+        val link = parseLink(uriStr, TUIC_SCHEME, 443) ?: return null
+        val colon = link.userInfo.indexOf(':')
+        val uuid = if (colon >= 0) link.userInfo.substring(0, colon).trim() else link.userInfo.trim()
+        if (uuid.isEmpty()) return null
+        // Пароль может содержать «:» — делим только по первому.
+        val password = if (colon >= 0) link.userInfo.substring(colon + 1) else ""
+        val params = link.params
+        val congestion = params["congestion_control"]?.trim()?.lowercase() ?: ""
+        return TuicUri(
+            uuid = uuid,
+            password = password,
+            host = link.host,
+            port = link.port,
+            sni = tlsServerName(params, link.host),
+            insecure = insecureOf(params),
+            congestionControl = congestion.takeIf { it in supportedCongestionControls } ?: "bbr",
+            udpRelayMode = params["udp_relay_mode"]?.trim()?.lowercase()
+                ?.takeIf { it in supportedUdpRelayModes } ?: "",
+            alpn = alpnOf(params)
+        )
+    }
+
+    /** `alpn=h3,h2` — список через запятую; без параметра QUIC-узлу нужен h3. */
+    private fun alpnOf(params: Map<String, String>): List<String> {
+        val raw = params["alpn"] ?: return listOf("h3")
+        val list = raw.split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        return list.ifEmpty { listOf("h3") }
+    }
+
     /** reality public_key должен быть 32 байта в base64 (URL-safe или обычном). */
     private fun isValidRealityKey(rawKey: String): Boolean {
         val key = rawKey.trim()
@@ -1240,8 +1498,58 @@ object SubscriptionParser {
         }
 
     /**
+     * VMess: `uuid` и `alter_id` — обязательные поля sing-box. TLS ставим, только если
+     * панель явно написала `tls`; uTLS нужен обычному TLS и не нужен QUIC-протоколам.
+     */
+    private fun buildVmessOutbound(uri: VmessUri, tag: String): JSONObject {
+        val obj = JSONObject().apply {
+            put("type", "vmess")
+            put("tag", tag)
+            put("server", uri.host)
+            put("server_port", uri.port)
+            put("uuid", uri.uuid)
+            put("security", uri.security)
+            put("alter_id", uri.alterId)
+        }
+        if (uri.tls) {
+            obj.put("tls", JSONObject().apply {
+                put("enabled", true)
+                put("server_name", uri.sni)
+                val fp = if (uri.fingerprint in validFingerprints) uri.fingerprint else "chrome"
+                put("utls", JSONObject().put("enabled", true).put("fingerprint", fp))
+                if (uri.insecure) put("insecure", true)
+            })
+        }
+        putTransport(obj, uri.type, uri.path, uri.wsHost, uri.serviceName, "")
+        return obj
+    }
+
+    /**
+     * TUIC v5: всегда QUIC + TLS, поэтому `enabled` безусловно. `utls` сюда не ставим —
+     * QUIC-транспорты sing-box uTLS не используют (в отличие от vless/trojan/vmess).
+     */
+    private fun buildTuicOutbound(uri: TuicUri, tag: String): JSONObject =
+        JSONObject().apply {
+            put("type", "tuic")
+            put("tag", tag)
+            put("server", uri.host)
+            put("server_port", uri.port)
+            put("uuid", uri.uuid)
+            if (uri.password.isNotEmpty()) put("password", uri.password)
+            put("congestion_control", uri.congestionControl)
+            if (uri.udpRelayMode.isNotEmpty()) put("udp_relay_mode", uri.udpRelayMode)
+            put("tls", JSONObject().apply {
+                put("enabled", true)
+                put("server_name", uri.sni)
+                put("alpn", JSONArray().apply { uri.alpn.forEach { put(it) } })
+                if (uri.insecure) put("insecure", true)
+            })
+        }
+
+    /**
      * Транспорт v2ray: поля строго из sing-box v1.10.7 — `path` + `headers.Host`
-     * для WebSocket и `service_name` (+ `permit_without_stream`) для gRPC.
+     * для WebSocket, `service_name` (+ `permit_without_stream`) для gRPC и
+     * `host` + `path` для httpupgrade.
      */
     private fun putTransport(
         obj: JSONObject,
@@ -1263,6 +1571,13 @@ object SubscriptionParser {
                 // Xray `mode=multi` (multiMode) держит keepalive без активных стримов;
                 // в sing-box это permit_without_stream. Режим `gun` — поведение по умолчанию.
                 if (grpcMode == GRPC_MODE_MULTI) put("permit_without_stream", true)
+            })
+            // sing-box v1.10.7: `host` — заголовок Host, `path` — путь апгрейда.
+            // host добавляем только если он известен, иначе sing-box возьмёт адрес сервера.
+            TRANSPORT_HTTPUPGRADE -> obj.put("transport", JSONObject().apply {
+                put("type", "httpupgrade")
+                if (wsHost.isNotEmpty()) put("host", wsHost)
+                put("path", path.ifEmpty { "/" })
             })
         }
     }

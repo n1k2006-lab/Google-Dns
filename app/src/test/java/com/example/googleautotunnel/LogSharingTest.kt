@@ -1,9 +1,11 @@
 package com.example.googleautotunnel
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Base64
 
 /** Подготовка логов к отправке: большой лог режем, чтобы Intent не падал. */
 class LogSharingTest {
@@ -41,6 +43,43 @@ class LogSharingTest {
             "hysteria2://***@jp.example.com:443",
             LogSharing.redactSecrets("hysteria2://auth-token@jp.example.com:443")
         )
+    }
+
+    @Test
+    fun redactSecrets_masksTuicCredentials() {
+        assertEquals(
+            "tuic://***@host.example.com:443",
+            LogSharing.redactSecrets(
+                "tuic://11111111-2222-3333-4444-555555555555:s3cret@host.example.com:443"
+            )
+        )
+        assertEquals(
+            "connect tuic://***@de.example.com:443?congestion_control=bbr",
+            LogSharing.redactSecrets(
+                "connect tuic://uuid:pass@de.example.com:443?congestion_control=bbr"
+            )
+        )
+    }
+
+    @Test
+    fun redactSecrets_masksWholeVmessLink() {
+        // В base64-теле vmess зашиты UUID узла и адрес сервера — маскируем ссылку целиком.
+        val json = JSONObject().apply {
+            put("v", "2")
+            put("ps", "DE Berlin")
+            put("add", "vmess.example.com")
+            put("port", 443)
+            put("id", "11111111-2222-3333-4444-555555555555")
+            put("net", "ws")
+        }
+        val link = "vmess://" + Base64.getEncoder()
+            .encodeToString(json.toString().toByteArray(Charsets.UTF_8))
+
+        val redacted = LogSharing.redactSecrets("узел vmess: $link — работает")
+
+        assertEquals("узел vmess: vmess://*** — работает", redacted)
+        assertFalse(redacted.contains("vmess.example.com"))
+        assertFalse(redacted.contains("11111111-2222-3333-4444-555555555555"))
     }
 
     @Test

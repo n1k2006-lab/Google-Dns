@@ -39,16 +39,19 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
             </intent-filter>
-            <!-- Клик по ссылке-ключу: vless://, trojan://, ss://, hy2://, hysteria2://. -->
+            <!-- Клик по ссылке-ключу: vless://, vmess://, trojan://, ss://, hy2://,
+                 hysteria2://, tuic://. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="vless" />
+                <data android:scheme="vmess" />
                 <data android:scheme="trojan" />
                 <data android:scheme="ss" />
                 <data android:scheme="hy2" />
                 <data android:scheme="hysteria2" />
+                <data android:scheme="tuic" />
             </intent-filter>
         </activity>
 

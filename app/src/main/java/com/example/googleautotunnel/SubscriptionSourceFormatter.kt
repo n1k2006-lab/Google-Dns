@@ -1,6 +1,8 @@
 package com.example.googleautotunnel
 
+import org.json.JSONObject
 import java.net.URLDecoder
+import java.util.Base64
 
 /**
  * Компактное представление источника подписки для списка в «Настройках».
@@ -28,11 +30,15 @@ object SubscriptionSourceFormatter {
     /** Показываем хвост пути: он информативнее начала («…/vless.txt»). */
     private const val PATH_TAIL_CHARS = 24
 
+    /** Схема vmess://: имя узла и адрес лежат внутри base64-JSON, а не в тексте ссылки. */
+    private const val VMESS_SCHEME = "vmess://"
+
     fun format(raw: String): SourceItem {
         val value = raw.trim()
         if (value.isEmpty()) return SourceItem(raw, "", "", false)
         return when {
             isHttpUrl(value) -> formatHttp(value)
+            value.startsWith(VMESS_SCHEME, ignoreCase = true) -> formatVmess(value)
             isKey(value) -> formatKey(value)
             else -> SourceItem(
                 raw = raw,
@@ -101,6 +107,57 @@ object SubscriptionSourceFormatter {
             "$scheme · $hostPort"
         }
         return SourceItem(raw, shorten(title, MAX_SUBTITLE_CHARS), subtitle, isKey = true)
+    }
+
+    /**
+     * `vmess://base64({…})`: в тексте ссылки ни имени, ни адреса нет — они внутри JSON.
+     * Название берём из `ps` (там же флаг страны), подзаголовок — `VMESS · add:port`.
+     * UUID в подписи не выводим: он приходит из закодированного тела.
+     * Битый base64/JSON не роняет список — остаётся безопасное «VMESS».
+     */
+    private fun formatVmess(raw: String): SourceItem {
+        val body = raw.substring(VMESS_SCHEME.length).trim()
+        val encoded = body.substringBefore('#').trim()
+        val obj = decodeVmessJson(encoded)
+            ?: return SourceItem(raw, "VMESS", "VMESS · ключ", isKey = true)
+        val host = obj.optString("add").trim()
+        val port = when (val value = obj.opt("port")) {
+            null, JSONObject.NULL -> ""
+            is Number -> value.toInt().toString()
+            else -> value.toString().trim()
+        }
+        val hostPort = when {
+            host.isEmpty() -> ""
+            port.isEmpty() -> host
+            else -> "$host:$port"
+        }
+        val remark = obj.optString("ps").trim()
+        val title = remark.ifEmpty { hostPort.ifEmpty { "VMESS" } }
+        val subtitle = if (hostPort.isEmpty()) "VMESS · ключ" else "VMESS · $hostPort"
+        return SourceItem(raw, shorten(title, MAX_SUBTITLE_CHARS), subtitle, isKey = true)
+    }
+
+    /** Base64-тело vmess-ссылки → JSON-объект; битые данные дают null, а не исключение. */
+    private fun decodeVmessJson(encoded: String): JSONObject? {
+        val cleaned = encoded.filterNot { it.isWhitespace() }
+        if (cleaned.isEmpty()) return null
+        val normalized = cleaned.replace('-', '+').replace('_', '/')
+        val padded = when (normalized.length % 4) {
+            0 -> normalized
+            2 -> "$normalized=="
+            3 -> "$normalized="
+            else -> return null
+        }
+        val text = try {
+            String(Base64.getMimeDecoder().decode(padded), Charsets.UTF_8)
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        return try {
+            JSONObject(text.trim())
+        } catch (_: Exception) {
+            null
+        }
     }
 
     /** Хвост пути без query: «/a/b/c/vless.txt» → «…/c/vless.txt». */

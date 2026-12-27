@@ -1018,20 +1018,20 @@ class SubscriptionParserTest {
     }
 
     @Test
-    fun dropsUnsupportedTransports() {
-        // xhttp/httpupgrade/splithttp sing-box v1.10.7 не знает: такой узел молча
-        // ходил бы обычным TCP, поэтому в конфиг он попадать не должен.
-        val httpUpgrade = uri(
-            "type=httpupgrade&security=tls&sni=example.com",
-            remark = "DE-1 Berlin",
-            port = 25001
-        )
+    fun dropsUnsupportedTransportsButKeepsHttpUpgrade() {
+        // xhttp/splithttp/kcp/quic/h2 в sing-box v1.10.7 нет: такой узел молча ходил бы
+        // обычным TCP, поэтому в конфиг он попадать не должен.
         val xhttp = uri(
             "type=xhttp&security=tls&sni=example.com",
             remark = "DE-2 Berlin",
             port = 25002
         )
-        val trojan = "trojan://pass@t.example.com:25003?sni=t.example.com&type=httpupgrade#DE-3 Berlin"
+        val split = uri(
+            "type=splithttp&security=tls&sni=example.com",
+            remark = "DE-5 Berlin",
+            port = 25005
+        )
+        val trojanKcp = "trojan://pass@t.example.com:25003?sni=t.example.com&type=kcp#DE-3 Berlin"
         val valid = uri(
             "type=ws&security=tls&sni=example.com&path=%2Fws",
             remark = "DE-4 Berlin",
@@ -1039,14 +1039,31 @@ class SubscriptionParserTest {
         )
 
         val result = SubscriptionParser.fetchAndBuildConfig(
-            listOf(httpUpgrade, xhttp, trojan, valid).joinToString("\n")
+            listOf(xhttp, split, trojanKcp, valid).joinToString("\n")
         )
 
         assertEquals(1L, result.nodeCount.toLong())
-        assertFalse(result.configJson.contains("25001"))
         assertFalse(result.configJson.contains("25002"))
+        assertFalse(result.configJson.contains("25005"))
         assertFalse(result.configJson.contains("25003"))
         assertTrue(result.configJson.contains("25004"))
+    }
+
+    @Test
+    fun buildsHttpUpgradeTransportForVless() {
+        // sing-box v1.10.7: {"type":"httpupgrade","host":…,"path":…}.
+        val raw = uri(
+            "type=httpupgrade&security=tls&sni=example.com&host=cdn.example.com&path=%2Fup",
+            remark = "DE-1 Berlin"
+        )
+        val proxy = node(0, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+
+        val transport = proxy.getJSONObject("transport")
+        assertEquals("httpupgrade", transport.getString("type"))
+        assertEquals("cdn.example.com", transport.getString("host"))
+        assertEquals("/up", transport.getString("path"))
+        // httpupgrade живёт поверх TLS — tls-блок остаётся как у обычного vless.
+        assertTrue(proxy.getJSONObject("tls").getBoolean("enabled"))
     }
 
     @Test
@@ -1231,5 +1248,166 @@ class SubscriptionParserTest {
                 e.message.orEmpty().contains("прокси")
             )
         }
+    }
+
+    // --- vmess:// (формат v2rayN: base64-JSON) ---
+
+    /** `vmess://base64(json)` в формате v2rayN: так его пишут панели подписок. */
+    private fun vmessLink(
+        ps: String = "🇩🇪 Germany",
+        add: String = "vmess.example.com",
+        port: Any = 443,
+        id: String = uuid,
+        aid: Any = 0,
+        net: String = "ws",
+        path: String = "/vm",
+        host: String = "cdn.example.com",
+        tls: String = "tls",
+        sni: String = "vmess.example.com",
+        scy: String = "auto",
+        fp: String = "firefox"
+    ): String {
+        val json = JSONObject().apply {
+            put("v", "2")
+            put("ps", ps)
+            put("add", add)
+            put("port", port)
+            put("id", id)
+            put("aid", aid)
+            put("scy", scy)
+            put("net", net)
+            put("type", "none")
+            put("host", host)
+            put("path", path)
+            put("tls", tls)
+            put("sni", sni)
+            put("fp", fp)
+        }
+        val encoded = Base64.getEncoder().encodeToString(json.toString().toByteArray(Charsets.UTF_8))
+        return "vmess://$encoded"
+    }
+
+    @Test
+    fun parsesVmessWebSocketWithTlsAndCountryFromPs() {
+        val proxy = node(0, SubscriptionParser.fetchAndBuildConfig(vmessLink()).configJson)
+
+        assertEquals("vmess", proxy.getString("type"))
+        assertEquals("vmess.example.com", proxy.getString("server"))
+        assertEquals(443L, proxy.getInt("server_port").toLong())
+        assertEquals(uuid, proxy.getString("uuid"))
+        assertEquals("auto", proxy.getString("security"))
+        assertEquals(0L, proxy.getInt("alter_id").toLong())
+        val tls = proxy.getJSONObject("tls")
+        assertTrue(tls.getBoolean("enabled"))
+        assertEquals("vmess.example.com", tls.getString("server_name"))
+        assertEquals("firefox", tls.getJSONObject("utls").getString("fingerprint"))
+        val transport = proxy.getJSONObject("transport")
+        assertEquals("ws", transport.getString("type"))
+        assertEquals("/vm", transport.getString("path"))
+        assertEquals("cdn.example.com", transport.getJSONObject("headers").getString("Host"))
+        // Страна и флаг у vmess живут в `ps` внутри base64-JSON, а не после «#».
+        assertTrue(proxy.getString("tag"), proxy.getString("tag").startsWith("DE-"))
+    }
+
+    @Test
+    fun vmessAcceptsStringPortAndHttpUpgrade() {
+        val raw = vmessLink(
+            port = "8443",
+            aid = "4",
+            net = "httpupgrade",
+            path = "/up",
+            tls = "",
+            sni = ""
+        )
+        val proxy = node(0, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+
+        // Панели пишут порт и числом, и строкой — обе формы должны работать.
+        assertEquals(8443L, proxy.getInt("server_port").toLong())
+        assertEquals(4L, proxy.getInt("alter_id").toLong())
+        assertFalse("tls=пусто — TLS-блока быть не должно", proxy.has("tls"))
+        val transport = proxy.getJSONObject("transport")
+        assertEquals("httpupgrade", transport.getString("type"))
+        assertEquals("cdn.example.com", transport.getString("host"))
+        assertEquals("/up", transport.getString("path"))
+    }
+
+    @Test
+    fun dropsVmessFromBlockedRegionAndUnsupportedTransport() {
+        val ru = vmessLink(ps = "🇷🇺 Russia", add = "ru.example.com")
+        val kcp = vmessLink(ps = "🇩🇪 Germany", add = "kcp.example.com", port = 25101, net = "kcp")
+        val de = vmessLink(ps = "🇩🇪 Germany", add = "de.example.com", port = 25102)
+
+        val result = SubscriptionParser.fetchAndBuildConfig(listOf(ru, kcp, de).joinToString("\n"))
+
+        assertEquals(1L, result.nodeCount.toLong())
+        assertEquals(1, tagsWithCode(result, "DE").size)
+        assertFalse(result.configJson.contains("ru.example.com"))
+        assertFalse(result.configJson.contains("kcp.example.com"))
+        assertTrue(result.configJson.contains("de.example.com"))
+    }
+
+    @Test
+    fun dropsVmessWithBrokenBase64WithoutCrashing() {
+        val broken = "vmess://not-a-base64-json"
+        val valid = vmessLink(ps = "PL-1 Warsaw", add = "pl.example.com")
+
+        val result = SubscriptionParser.fetchAndBuildConfig(listOf(broken, valid).joinToString("\n"))
+
+        assertEquals(1L, result.nodeCount.toLong())
+        assertEquals(1, tagsWithCode(result, "PL").size)
+    }
+
+    // --- tuic:// (TUIC v5) ---
+
+    @Test
+    fun parsesTuicWithCongestionControlAndAlpn() {
+        val raw = "tuic://$uuid:s3cret@tuic.example.com:443" +
+            "?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=edge.example.com" +
+            "#DE-1 Berlin"
+
+        val result = SubscriptionParser.fetchAndBuildConfig(raw)
+        val proxy = node(0, result.configJson)
+
+        assertEquals("tuic", proxy.getString("type"))
+        assertEquals("tuic.example.com", proxy.getString("server"))
+        assertEquals(443L, proxy.getInt("server_port").toLong())
+        assertEquals(uuid, proxy.getString("uuid"))
+        assertEquals("s3cret", proxy.getString("password"))
+        assertEquals("bbr", proxy.getString("congestion_control"))
+        assertEquals("native", proxy.getString("udp_relay_mode"))
+        val tls = proxy.getJSONObject("tls")
+        assertTrue(tls.getBoolean("enabled"))
+        assertEquals("edge.example.com", tls.getString("server_name"))
+        assertEquals("h3", tls.getJSONArray("alpn").getString(0))
+        // QUIC-транспорты в sing-box uTLS не используют — блока быть не должно.
+        assertFalse(tls.has("utls"))
+        // QUIC уже транспорт: v2ray-транспорта у TUIC нет.
+        assertFalse(proxy.has("transport"))
+        // Страна берётся из комментария после «#».
+        assertTrue(proxy.getString("tag"), proxy.getString("tag").startsWith("DE-"))
+        assertStableTags(result)
+    }
+
+    @Test
+    fun tuicFallsBackToBbrAndH3AndSkipsUnknownUdpRelay() {
+        val raw = "tuic://$uuid:pass@tuic.example.com:8443?congestion_control=turbo" +
+            "&udp_relay_mode=legacy#PL-2 Warsaw"
+
+        val proxy = node(0, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+
+        assertEquals("bbr", proxy.getString("congestion_control"))
+        assertFalse("неизвестный udp_relay_mode не переносим", proxy.has("udp_relay_mode"))
+        assertEquals("h3", proxy.getJSONObject("tls").getJSONArray("alpn").getString(0))
+        // sni не задан — TLS-имя берётся из адреса сервера.
+        assertEquals("tuic.example.com", proxy.getJSONObject("tls").getString("server_name"))
+    }
+
+    @Test
+    fun extractsVmessAndTuicSourcesFromText() {
+        val vmess = vmessLink(ps = "DE-1", add = "vm.example.com")
+        val tuic = "tuic://$uuid:pass@tuic.example.com:443#DE-2"
+        val text = "ключи: $vmess и $tuic — проверь"
+
+        assertEquals(listOf(vmess, tuic), SubscriptionParser.extractSources(text))
     }
 }
