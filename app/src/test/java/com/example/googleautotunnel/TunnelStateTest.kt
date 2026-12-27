@@ -273,4 +273,77 @@ class TunnelStateTest {
         // 1.5 МБ/с: точка, а не запятая — подпись одинакова на любом устройстве.
         assertEquals("1.5 МБ/с", TunnelState.formatSpeed(1536L * 1024L))
     }
+
+    /**
+     * Режим «Только Smart DNS»: «текущий узел» — адрес DNS-сервера, а не тег
+     * `DE-1a2b3c4d`. Разбирать URL как ISO-код страны нельзя (получилась бы битая
+     * пара региональных индикаторов), поэтому флаг нейтральный, а имя приходит
+     * отдельным полем `currentNodeLabel`.
+     */
+    @Test
+    fun smartDnsModeUsesNeutralFlagAndLabel() {
+        TunnelState.ready()
+        TunnelState.nodeChanged(
+            node = "https://xbox-dns.ru/dns-query",
+            geminiStatus = GeminiRegions.Status.OK,
+            pageVerified = true,
+            delayMs = 45,
+            smartDnsMode = true,
+            nodeLabel = "Xbox DNS (DoH)"
+        )
+
+        val snapshot = TunnelState.snapshot()
+        assertTrue(snapshot.smartDnsMode)
+        assertEquals("Xbox DNS (DoH)", snapshot.currentNodeLabel)
+        assertNull("страны выхода у DNS-сервера нет", snapshot.countryCode)
+        assertEquals(
+            "адрес DoH-сервера не должен разбираться как тег узла",
+            TunnelState.SMART_DNS_FLAG,
+            TunnelState.flag(snapshot)
+        )
+        assertEquals("🌐 45 мс", TunnelState.tileSubtitle(snapshot, TunnelState.Phase.RUNNING))
+        assertEquals(
+            "Готово: Xbox DNS (DoH) · 45 мс · Gemini ✅",
+            TunnelState.launcherStatus(snapshot, TunnelState.Phase.RUNNING)
+        )
+        assertEquals(
+            "в виджете та же нейтральная подпись",
+            "🌐 45 мс",
+            TunnelState.widgetStatus(snapshot, TunnelState.Phase.RUNNING)
+        )
+    }
+
+    @Test
+    fun smartDnsLauncherStatusOmitsUnknownPing() {
+        TunnelState.nodeChanged(
+            node = "tls://xbox-dns.ru",
+            smartDnsMode = true,
+            nodeLabel = "Xbox DNS (DoT)"
+        )
+
+        assertEquals(
+            "пинг без измерения не печатается",
+            "Готово: Xbox DNS (DoT)",
+            TunnelState.launcherStatus(TunnelState.snapshot(), TunnelState.Phase.RUNNING)
+        )
+    }
+
+    @Test
+    fun stoppedResetsSmartDnsState() {
+        TunnelState.ready()
+        TunnelState.nodeChanged(
+            node = "111.88.96.54",
+            delayMs = 40,
+            smartDnsMode = true,
+            nodeLabel = "Xbox DNS (IPv4)"
+        )
+
+        TunnelState.stopped()
+
+        val snapshot = TunnelState.snapshot()
+        assertFalse("после остановки режим Smart DNS не наследуется", snapshot.smartDnsMode)
+        assertEquals("", snapshot.currentNodeLabel)
+        assertEquals("", snapshot.currentNode)
+        assertEquals("обычный «нет страны» после остановки", "🌍", TunnelState.flag(snapshot))
+    }
 }

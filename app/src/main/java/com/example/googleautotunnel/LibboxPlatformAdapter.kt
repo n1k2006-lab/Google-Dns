@@ -34,7 +34,14 @@ class LibboxPlatformAdapter(
     private val isRunning: () -> Boolean,
     private val isAdBlockDnsEnabled: () -> Boolean,
     private val isExcludeSplitMode: () -> Boolean,
-    private val onActiveNetworkChanged: (previousId: String, newId: String) -> Unit
+    private val onActiveNetworkChanged: (previousId: String, newId: String) -> Unit,
+    /**
+     * Активен ли режим «Только Smart DNS». Тогда DNS VPN-интерфейса — bootstrap
+     * (`1.1.1.1`), а не AdGuard: пакеты на `1.1.1.1:53` перехватит правило
+     * `protocol: dns -> dns-out` и отдаст в выбранный Smart DNS. AdGuard здесь
+     * не годится — его ответы шли бы мимо Smart DNS и ломали SNI-прокси.
+     */
+    private val isSmartDnsMode: () -> Boolean = { false }
 ) {
 
     companion object {
@@ -369,10 +376,12 @@ class LibboxPlatformAdapter(
 
         // DNS VPN-интерфейса должен совпадать с DNS в конфиге sing-box (patchDnsForAdBlock):
         // при включённом AdGuard часть запросов иначе уходила бы в обычный резолвер.
-        val dnsAddress = if (isAdBlockDnsEnabled()) {
-            SubscriptionParser.ADGUARD_DNS_ADDRESS
-        } else {
-            SubscriptionParser.DEFAULT_DNS_ADDRESS
+        // В режиме «Только Smart DNS» — bootstrap (1.1.1.1): запросы перехватит
+        // правило `protocol: dns -> dns-out` и отдаст в выбранный Smart DNS.
+        val dnsAddress = when {
+            isSmartDnsMode() -> SmartDnsConfigBuilder.BOOTSTRAP_DNS_ADDRESS
+            isAdBlockDnsEnabled() -> SubscriptionParser.ADGUARD_DNS_ADDRESS
+            else -> SubscriptionParser.DEFAULT_DNS_ADDRESS
         }
 
         val builder = createTunBuilder()

@@ -175,6 +175,10 @@ class TunnelNotificationController(
             }
 
             val location = when {
+                // Smart DNS: имя сервера («Xbox DNS (DoH)»), а не разбор URL как тега узла.
+                snapshot.smartDnsMode -> snapshot.currentNodeLabel
+                    .ifEmpty { snapshot.currentNode }
+                    .ifEmpty { "Smart DNS" }
                 snapshot.countryLabel.isNotEmpty() -> snapshot.countryLabel
                 snapshot.currentNode.isNotEmpty() -> {
                     val code = GeminiRegions.codeOfTag(snapshot.currentNode)
@@ -191,7 +195,10 @@ class TunnelNotificationController(
                     GeminiRegions.Status.UNSUPPORTED -> "Gemini 🚫"
                     GeminiRegions.Status.UNKNOWN -> ""
                 }
-                val body = listOf(geminiPart, snapshot.currentNode)
+                // В Smart DNS имя уже в заголовке: адрес DoH/DoT-сервера вторая строка
+                // не должна дублировать длинным URL.
+                val nodePart = if (snapshot.smartDnsMode) "" else snapshot.currentNode
+                val body = listOf(geminiPart, nodePart)
                     .filter { it.isNotEmpty() }
                     .joinToString(" · ")
                 return RenderedNotification(

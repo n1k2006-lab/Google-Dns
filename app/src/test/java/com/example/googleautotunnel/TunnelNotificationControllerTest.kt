@@ -201,6 +201,52 @@ class TunnelNotificationControllerTest {
         pingMs = 64
     )
 
+    /**
+     * Режим «Только Smart DNS»: в заголовке имя сервера из каталога, а не адрес
+     * `https://xbox-dns.ru/dns-query`, который нельзя разбирать как тег узла.
+     */
+    @Test
+    fun smartDnsUsesServerLabelInAllCompactStyles() {
+        val smartSnapshot = TunnelState.Snapshot(
+            state = TunnelState.Phase.RUNNING,
+            isReady = true,
+            currentNode = "https://xbox-dns.ru/dns-query",
+            geminiStatus = GeminiRegions.Status.OK,
+            pingMs = 45,
+            smartDnsMode = true,
+            currentNodeLabel = "Xbox DNS (DoH)"
+        )
+
+        val compact = TunnelNotificationController.renderNotification(
+            style = NotificationStyle.COMPACT,
+            snapshot = smartSnapshot,
+            isPinMode = false,
+            isStarred = false,
+            transientText = null,
+            detailedBaseLine = "Xbox DNS (DoH)",
+            rxBytesPerSec = -1L,
+            txBytesPerSec = -1L,
+            pingMs = -1
+        )
+        assertEquals("Xbox DNS (DoH) · 45 мс · ✅", compact.title)
+        assertFalse("URL сервера в шторку не попадает", compact.title.contains("xbox-dns.ru"))
+        assertEquals("пинг печатается ровно один раз", 1, compact.title.countOf("45 мс"))
+
+        val minimal = TunnelNotificationController.renderNotification(
+            style = NotificationStyle.MINIMAL,
+            snapshot = smartSnapshot,
+            isPinMode = false,
+            isStarred = false,
+            transientText = null,
+            detailedBaseLine = "Xbox DNS (DoH)",
+            rxBytesPerSec = -1L,
+            txBytesPerSec = -1L,
+            pingMs = -1
+        )
+        assertEquals("Xbox DNS (DoH) · 45 мс", minimal.title)
+        assertEquals("Gemini ✅", minimal.text)
+    }
+
     private fun render(
         style: String,
         rx: Long = -1L,

@@ -105,6 +105,13 @@ class TunnelVpnService : VpnService() {
         private const val WORKER_START = "startThread"
         /** Сброс зависших соединений после смены физической сети. */
         private const val WORKER_NET_RESET = "netResetThread"
+        /** Проверка активного Smart DNS (запуск и плановый health-check). */
+        private const val WORKER_SMART_DNS_PROBE = "smartDnsProbeThread"
+        /**
+         * Скан Smart DNS: тот же слот, что у проверки Gemini (`GeminiScanner`),
+         * поэтому «Стоп скан» гасит любую из них и два скана не идут одновременно.
+         */
+        private const val WORKER_SCAN = "scanThread"
 
         /** Список серверов в шторке живёт в [TunnelNotificationController]. */
         const val ACTION_PICK_SERVER = "com.example.googleautotunnel.PICK_SERVER"
@@ -139,6 +146,12 @@ class TunnelVpnService : VpnService() {
         /** С погашенным экраном пробуем вчетверо реже: батарея важнее скорости реакции. */
         private const val WATCHDOG_INTERVAL_SCREEN_OFF_MS = 100_000L
 
+        /**
+         * Проверка активного Smart DNS раз в 5 минут (при включённом экране): у режима
+         * нет группы `proxy`, поэтому watchdog меряет не узел, а сам DNS-сервер.
+         */
+        private const val SMART_DNS_HEALTH_INTERVAL_MS = 5 * 60 * 1000L
+
         @Volatile
         var isRunning: Boolean = false
             private set
@@ -160,6 +173,33 @@ class TunnelVpnService : VpnService() {
     @Volatile
     private var boxService: BoxService? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    /**
+     * Туннель поднят в режиме «Только Smart DNS»: подписок, группы `proxy` и сканера
+     * узлов нет, а «сервер» — сам DNS-адрес. Флаг выставляется при старте сессии и
+     * сбрасывается в [stopTunnel].
+     */
+    @Volatile
+    private var activeSmartDnsSession = false
+
+    /** Нормализованный адрес активного Smart DNS (ключ кэша проверок). */
+    @Volatile
+    private var activeSmartDnsAddress = ""
+
+    /** Последняя измеренная задержка активного Smart DNS, мс; -1 — не измерена. */
+    @Volatile
+    private var activeSmartDnsPingMs = -1
+
+    /** Идёт скан Smart DNS: health-check в мониторе его не дублирует. */
+    @Volatile
+    private var smartDnsScanActive = false
+
+    /** Когда последний раз проверяли активный Smart DNS (health-check раз в 5 минут). */
+    @Volatile
+    private var lastSmartDnsProbeAt = 0L
+
+    /** Чтение-запись кэша проверок целиком: проба, скан и health-check не теряют записи. */
+    private val smartDnsCacheLock = Any()
 
     /**
      * Клиент локального Clash API: HTTP и разбор JSON живут в [ClashApiClient],
@@ -241,7 +281,10 @@ class TunnelVpnService : VpnService() {
                 // Новая сеть — новый узел может ответить иначе: счётчик сбоев с нуля.
                 watchdog.reset()
                 workers.start(WORKER_NET_RESET) { clashApi.closeAllConnections() }
-            }
+            },
+            // В режиме Smart DNS DNS VPN-интерфейса — bootstrap 1.1.1.1: запросы
+            // перехватывает правило `protocol: dns` и отдаёт в выбранный сервер.
+            isSmartDnsMode = { activeSmartDnsSession || Prefs.isSmartDnsMode(this) }
         )
     }
 
@@ -386,9 +429,14 @@ class TunnelVpnService : VpnService() {
             ACTION_STOP -> stopTunnel()
             ACTION_RESTART -> restartTunnel()
             ACTION_REFRESH_SUBSCRIPTION ->
-                // Без активного туннеля скачивать некуда (и нечем): следующий старт
-                // соберёт конфиг сам, а сервис не держим в памяти зря.
-                if (!isRunning) stopSelf() else refreshSubscriptionInBackground()
+                when {
+                    // Без активного туннеля скачивать некуда (и нечем): следующий старт
+                    // соберёт конфиг сам, а сервис не держим в памяти зря.
+                    !isRunning -> stopSelf()
+                    // В Smart DNS подписок нет: «Обновить базу» = перепроверить все серверы.
+                    activeSmartDnsSession -> scanSmartDnsAsync(sweepAll = true)
+                    else -> refreshSubscriptionInBackground()
+                }
             ACTION_SWITCH_SERVER ->
                 switchToNextServer(manual = intent.getBooleanExtra(EXTRA_MANUAL, false))
             ACTION_UPDATE_MODE -> applyStopMode()
@@ -398,24 +446,42 @@ class TunnelVpnService : VpnService() {
                 if (isRunning) notifications.onStyleChanged() else stopSelf()
             }
             ACTION_VERIFY_GEMINI ->
-                if (!isRunning) {
-                    toast("Сначала запустите туннель")
-                    stopSelf()
-                } else {
-                    geminiScanner.verifyGeminiAsync(
+                when {
+                    !isRunning -> {
+                        toast("Сначала запустите туннель")
+                        stopSelf()
+                    }
+                    // В Smart DNS проверяются не узлы, а сами DNS-серверы: проба идёт
+                    // напрямую (свой процесс исключён из TUN) и не требует прокси.
+                    activeSmartDnsSession -> scanSmartDnsAsync(
+                        sweepAll = intent.getBooleanExtra(EXTRA_SWEEP_ALL, false)
+                    )
+                    else -> geminiScanner.verifyGeminiAsync(
                         force = true,
                         sweepAll = intent.getBooleanExtra(EXTRA_SWEEP_ALL, false)
                     )
                 }
             ACTION_TRUST_NODE ->
-                if (!isRunning) {
-                    toast("Сначала запустите туннель")
-                    stopSelf()
-                } else {
-                    geminiScanner.trustNodeAsync(intent.getStringExtra(EXTRA_SERVER_NAME))
+                when {
+                    !isRunning -> {
+                        toast("Сначала запустите туннель")
+                        stopSelf()
+                    }
+                    // Группы `proxy` в Smart DNS конфиге нет: «доверять» нечему,
+                    // доступность проверяется честной DNS+HTTPS-пробой.
+                    activeSmartDnsSession -> {
+                        val hint = "В режиме Smart DNS доступность проверяется напрямую"
+                        toast(hint)
+                        notifications.update(hint)
+                    }
+                    else -> geminiScanner.trustNodeAsync(intent.getStringExtra(EXTRA_SERVER_NAME))
                 }
             ACTION_CANCEL_SCAN ->
-                if (!isRunning) stopSelf() else geminiScanner.cancelGeminiScan()
+                when {
+                    !isRunning -> stopSelf()
+                    activeSmartDnsSession -> cancelSmartDnsScan()
+                    else -> geminiScanner.cancelGeminiScan()
+                }
             ACTION_PIN_NODE -> pinCurrentNode()
             ACTION_TOGGLE_FAVORITE -> toggleFavoriteCurrentNode()
             ACTION_TOGGLE_BLACKLIST -> toggleBlacklistAsync(intent.getStringExtra(EXTRA_SERVER_NAME))
@@ -509,28 +575,41 @@ class TunnelVpnService : VpnService() {
         isRunning = true
         isReady = false
         ignoredNodes.clear()
+        // Режим «Только Smart DNS» решает всё остальное: подписок нет, узлов нет,
+        // стартовый сервер выбирает [SmartDnsSelector].
+        val smartDnsMode = Prefs.isSmartDnsMode(this)
         // Плитка и виджет получают фазу STARTING сразу: до этого они показывали «Выкл»
         // всё время, пока грузилась подписка и поднимался libbox.
-        TunnelState.starting(nodeCount = Prefs.getLastNodeCount(this))
+        TunnelState.starting(
+            nodeCount = if (smartDnsMode) {
+                Prefs.getSmartDnsEntries(this).size
+            } else {
+                Prefs.getLastNodeCount(this)
+            }
+        )
         requestTileAndWidget()
         registerSystemWatchers()
-        geminiScanner.installLocalProxyAuth()
-        // Стартовый узел выбираем до чтения конфига:
-        //  - тап по серверу в оффлайн-списке приходит в ACTION_START с EXTRA_SERVER_NAME
-        //    и важнее избранного (preferredOnStart увёл бы старт на «звёздочку»);
-        //  - без extra приводим last_node и favorite_node к одному узлу: иначе шторка
-        //    и список серверов показывают разные «текущие» серверы (а после
-        //    «Обновить базу» избранным остаётся тег из старой подписки).
-        val requestedNode = preferredNode?.trim().orEmpty()
-        if (requestedNode.isNotEmpty()) {
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-                .putString(NodeSelection.KEY_LAST_NODE, requestedNode)
-                .apply()
-            AppLog.i(TAG, "Стартовый узел из списка серверов: $requestedNode")
-        } else {
-            syncNodePrefsOnStart()
+        if (!smartDnsMode) {
+            geminiScanner.installLocalProxyAuth()
+            // Стартовый узел выбираем до чтения конфига:
+            //  - тап по серверу в оффлайн-списке приходит в ACTION_START с EXTRA_SERVER_NAME
+            //    и важнее избранного (preferredOnStart увёл бы старт на «звёздочку»);
+            //  - без extra приводим last_node и favorite_node к одному узлу: иначе шторка
+            //    и список серверов показывают разные «текущие» серверы (а после
+            //    «Обновить базу» избранным остаётся тег из старой подписки).
+            val requestedNode = preferredNode?.trim().orEmpty()
+            if (requestedNode.isNotEmpty()) {
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                    .putString(NodeSelection.KEY_LAST_NODE, requestedNode)
+                    .apply()
+                AppLog.i(TAG, "Стартовый узел из списка серверов: $requestedNode")
+            } else {
+                syncNodePrefsOnStart()
+            }
         }
-        notifications.startForeground("Запуск туннеля...")
+        notifications.startForeground(
+            if (smartDnsMode) "Запуск Smart DNS..." else "Запуск туннеля..."
+        )
         startProMonitor()
 
         // Слот startThread: новый запуск прерывает прежний, а stopTunnel() прерывает его
@@ -552,44 +631,86 @@ class TunnelVpnService : VpnService() {
                     )
                 }
                 val cacheFile = File(filesDir, CACHE_FILE_NAME)
-                // Все источники выключены (например, после ручной правки бэкапа):
-                // молча качать DEFAULT_SUB_URL нельзя — пользователь их отключил.
-                val activeProxyUri = Prefs.getActiveProxyUri(this)
-                if (activeProxyUri.isBlank()) {
-                    throw IllegalStateException(ERROR_ALL_SUBSCRIPTIONS_DISABLED)
-                }
-                val forceRefresh = Prefs.consumeForceRefresh(this)
-                val lastFetch = Prefs.getLastFetchTime(this)
-                val now = System.currentTimeMillis()
-                val isStale = (now - lastFetch) > REFRESH_INTERVAL_MS
-
                 val configJson: String
                 val nodeCount: Int
+                /** Выбранный Smart DNS: null — обычный режим с подпиской. */
+                val smartEntry: SmartDnsCatalog.SmartDnsEntry?
 
-                if (!forceRefresh && cacheFile.exists() && cacheFile.length() > 100) {
-                    configJson = applyRuntimePatches(cacheFile.readText())
-                    nodeCount = Prefs.getLastNodeCount(this)
-                    if (isStale) {
-                        refreshCacheInBackground(cacheFile)
-                    }
-                } else {
-                    val result = SubscriptionParser.fetchAndBuildConfig(
-                        activeProxyUri,
-                        Prefs.FALLBACK_SUB_URLS,
-                        clashSecret = Prefs.getClashSecret(this),
-                        // Пароль локального прокси — отдельный, не секрет Clash API.
-                        httpProxyPassword = Prefs.getLocalProxyPassword(this),
-                        adBlockDns = isAdBlockDnsEnabled(),
-                        // Мёртвые TCP-серверы отсеиваются до лимита узлов, живые
-                        // сортируются по задержке: в конфиг попадают рабочие серверы.
-                        tcpProber = TcpReachabilityFilter::probeTcp
+                if (smartDnsMode) {
+                    // Подписки, кэш конфига и сканер узлов в этом режиме не нужны:
+                    // конфиг — минимальный набор sing-box «DNS + direct».
+                    val entries = Prefs.getSmartDnsEntries(this)
+                    val entry = SmartDnsSelector.pickOnStart(
+                        entries = entries,
+                        selectedAddress = Prefs.getSelectedSmartDns(this),
+                        preferredAddress = preferredNode,
+                        cache = Prefs.getSmartDnsCache(this),
+                        now = System.currentTimeMillis()
                     )
-                    writeCacheAtomically(cacheFile, result.configJson)
-                    Prefs.setLastFetchTime(this, now)
-                    Prefs.setLastNodeCount(this, result.nodeCount)
-                    geminiScanner.pruneCountryCacheKeepTrusted(result.nodeTags)
-                    configJson = applyRuntimePatches(result.configJson)
-                    nodeCount = result.nodeCount
+                    if (entry == null) {
+                        // Каталог пуст: включать нечего, честная причина вместо пустого VPN.
+                        AppLog.w(TAG, "Smart DNS: список серверов пуст")
+                        publishStartFailure(token, "Список Smart DNS пуст")
+                        return@start
+                    }
+                    val config = try {
+                        SmartDnsConfigBuilder.buildConfig(
+                            entry.address,
+                            clashSecret = Prefs.getClashSecret(this),
+                            blockQuic = Prefs.isSmartDnsBlockQuic(this)
+                        )
+                    } catch (e: IllegalArgumentException) {
+                        throw IllegalStateException("Некорректный адрес Smart DNS: ${entry.address}")
+                    }
+                    Prefs.setSelectedSmartDns(this, entry.address)
+                    activeSmartDnsAddress = entry.address
+                    activeSmartDnsSession = true
+                    activeSmartDnsPingMs = SmartDnsResultCache.totalLatencyMs(
+                        Prefs.getSmartDnsCache(this)[entry.address]
+                    )
+                    AppLog.i(TAG, "Smart DNS: поднимаем конфиг для ${entry.address}")
+                    configJson = config
+                    // Счётчик «узлов» для плитки и шторки: серверы каталога.
+                    nodeCount = entries.size
+                    smartEntry = entry
+                } else {
+                    // Все источники выключены (например, после ручной правки бэкапа):
+                    // молча качать DEFAULT_SUB_URL нельзя — пользователь их отключил.
+                    val activeProxyUri = Prefs.getActiveProxyUri(this)
+                    if (activeProxyUri.isBlank()) {
+                        throw IllegalStateException(ERROR_ALL_SUBSCRIPTIONS_DISABLED)
+                    }
+                    val forceRefresh = Prefs.consumeForceRefresh(this)
+                    val lastFetch = Prefs.getLastFetchTime(this)
+                    val now = System.currentTimeMillis()
+                    val isStale = (now - lastFetch) > REFRESH_INTERVAL_MS
+
+                    if (!forceRefresh && cacheFile.exists() && cacheFile.length() > 100) {
+                        configJson = applyRuntimePatches(cacheFile.readText())
+                        nodeCount = Prefs.getLastNodeCount(this)
+                        if (isStale) {
+                            refreshCacheInBackground(cacheFile)
+                        }
+                    } else {
+                        val result = SubscriptionParser.fetchAndBuildConfig(
+                            activeProxyUri,
+                            Prefs.FALLBACK_SUB_URLS,
+                            clashSecret = Prefs.getClashSecret(this),
+                            // Пароль локального прокси — отдельный, не секрет Clash API.
+                            httpProxyPassword = Prefs.getLocalProxyPassword(this),
+                            adBlockDns = isAdBlockDnsEnabled(),
+                            // Мёртвые TCP-серверы отсеиваются до лимита узлов, живые
+                            // сортируются по задержке: в конфиг попадают рабочие серверы.
+                            tcpProber = TcpReachabilityFilter::probeTcp
+                        )
+                        writeCacheAtomically(cacheFile, result.configJson)
+                        Prefs.setLastFetchTime(this, now)
+                        Prefs.setLastNodeCount(this, result.nodeCount)
+                        geminiScanner.pruneCountryCacheKeepTrusted(result.nodeTags)
+                        configJson = applyRuntimePatches(result.configJson)
+                        nodeCount = result.nodeCount
+                    }
+                    smartEntry = null
                 }
 
                 // Пока грузили подписку и собирали конфиг, VPN могли выключить:
@@ -658,6 +779,17 @@ class TunnelVpnService : VpnService() {
                 TunnelState.nodeCount(nodeCount)
                 TunnelState.ready()
                 requestTileAndWidget()
+                if (smartEntry != null) {
+                    // Smart DNS: «текущий сервер» — сам DNS-адрес, имени узла и страны
+                    // выхода у него нет. Подписок и сканера узлов в этом режиме нет.
+                    publishSmartDnsState(smartEntry)
+                    notifications.onNodeStatusUpdated(smartDnsStatusLine(smartEntry))
+                    mainHandler.post { applyStopMode() }
+                    // Кэш проверок мог устареть: честная DNS+HTTPS-проба идёт сразу
+                    // после старта (сокеты приложения не попадают в TUN).
+                    probeActiveSmartDnsAsync()
+                    return@start
+                }
                 // Установившийся статус: временная строка «Запуск туннеля...» сразу
                 // сменяется чистым видом (страна/пинг/скорость приходят из монитора).
                 notifications.onNodeStatusUpdated(
@@ -693,10 +825,132 @@ class TunnelVpnService : VpnService() {
         }
     }
 
+    /**
+     * Остановка запуска с понятной причиной: тост, снимок и плитка/виджет.
+     * Используется, когда поднимать туннель не из чего (например, пустой каталог Smart DNS).
+     */
+    private fun publishStartFailure(token: Int, message: String) {
+        mainHandler.post {
+            if (lifecycle.isStale(token)) return@post
+            Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+            stopTunnel()
+            // Причину оставляем в снимке: ярлык Gemini показывает её в карточке.
+            TunnelState.failure(message)
+            requestTileAndWidget()
+        }
+    }
+
+    // --- Режим «Только Smart DNS» ---
+    //
+    // Подписок и группы `proxy` в этом режиме нет: «сервер» — сам DNS-адрес, а его
+    // доступность проверяет честная DNS+HTTPS-проба ([SmartDnsProbe]). Сокеты пробы
+    // идут мимо TUN (свой процесс исключён из VPN), поэтому прокси 127.0.0.1:2080
+    // здесь не нужен даже во время работы туннеля.
+
+    /** Запись каталога по нормализованному адресу. */
+    private fun smartDnsEntryOf(address: String): SmartDnsCatalog.SmartDnsEntry? =
+        Prefs.getSmartDnsEntries(this).firstOrNull { it.address == address }
+
+    /** Имя сервера для шторки: подпись из каталога, а не URL DoH/DoT. */
+    private fun smartDnsLabel(address: String): String =
+        smartDnsEntryOf(address)?.name?.takeIf { it.isNotEmpty() } ?: address
+
+    private fun smartDnsStatusLine(entry: SmartDnsCatalog.SmartDnsEntry): String =
+        nodeStatusText(smartDnsLabel(entry.address))
+
+    /**
+     * Публикует активный Smart DNS в [TunnelState]: адрес вместо тега узла, имя для
+     * плитки/виджета/шторки, вердикт и пинг из кэша проверок.
+     */
+    private fun publishSmartDnsState(entry: SmartDnsCatalog.SmartDnsEntry) {
+        val cached = Prefs.getSmartDnsCache(this)[entry.address]
+        val status = SmartDnsResultCache.geminiStatus(cached, System.currentTimeMillis())
+        val delayMs = SmartDnsResultCache.totalLatencyMs(cached)
+        if (delayMs > 0) activeSmartDnsPingMs = delayMs
+        TunnelState.nodeChanged(
+            node = entry.address,
+            country = null,
+            geminiStatus = status,
+            pageVerified = status == GeminiRegions.Status.OK,
+            delayMs = delayMs,
+            smartDnsMode = true,
+            nodeLabel = entry.name.ifEmpty { entry.address }
+        )
+        requestTileAndWidget()
+    }
+
+    /** Кладёт результат пробы в кэш: список серверов обновляется событием, а не опросом. */
+    private fun saveSmartDnsProbeResult(result: SmartDnsProbe.ProbeResult) {
+        val key = SmartDnsCatalog.parseAddress(result.address)?.normalizedAddress
+            ?: result.address
+        val now = System.currentTimeMillis()
+        lastSmartDnsProbeAt = now
+        synchronized(smartDnsCacheLock) {
+            val cache = Prefs.getSmartDnsCache(this)
+            cache[key] = SmartDnsResultCache.Entry(
+                verdict = result.verdict,
+                resolvedIp = result.resolvedIp,
+                dnsLatencyMs = result.dnsLatencyMs,
+                httpLatencyMs = result.httpLatencyMs,
+                httpCode = result.httpCode,
+                reason = result.reason,
+                checkedAt = now
+            )
+            Prefs.saveSmartDnsCache(this, cache, now)
+        }
+        AppLog.i(
+            TAG,
+            "Smart DNS $key: ${result.verdict}, DNS ${result.dnsLatencyMs} мс, " +
+                "HTTPS ${result.httpLatencyMs} мс"
+        )
+    }
+
+    /**
+     * Проверка активного Smart DNS сразу после старта (или из планового тика):
+     * свежий кэш не тратит сеть, устаревший — перепроверяется честной пробой.
+     */
+    private fun probeActiveSmartDnsAsync() {
+        val address = activeSmartDnsAddress
+        if (address.isEmpty() || isCancelled()) return
+        workers.start(WORKER_SMART_DNS_PROBE) {
+            lastSmartDnsProbeAt = System.currentTimeMillis()
+            try {
+                val cached = Prefs.getSmartDnsCache(this)[address]
+                if (SmartDnsResultCache.isFresh(cached, System.currentTimeMillis())) {
+                    val entry = smartDnsEntryOf(address)
+                    if (entry != null) {
+                        publishSmartDnsState(entry)
+                        notifications.onNodeStatusUpdated(smartDnsStatusLine(entry))
+                    }
+                    return@start
+                }
+                notifications.update("Проверяю Smart DNS...")
+                val result = SmartDnsProbe.probe(address)
+                if (isCancelled()) return@start
+                saveSmartDnsProbeResult(result)
+                val entry = smartDnsEntryOf(address)
+                if (entry != null) {
+                    publishSmartDnsState(entry)
+                    notifications.onNodeStatusUpdated(smartDnsStatusLine(entry))
+                }
+                if (result.verdict == GeminiProbe.Verdict.BLOCKED && !isPinMode()) {
+                    AppLog.w(TAG, "Smart DNS $address не открывает Gemini — ищем рабочий")
+                    scanSmartDnsAsync(sweepAll = false)
+                }
+            } catch (e: Exception) {
+                AppLog.w(TAG, "Проверка Smart DNS не удалась", e)
+            }
+        }
+    }
+
     private fun switchToNextServer(manual: Boolean) {
         if (!isRunning) {
             // Автопереключение или виджет после выключения VPN: сервис не держим.
             stopSelf()
+            return
+        }
+        if (activeSmartDnsSession) {
+            switchToNextSmartDns(manual)
             return
         }
         // Пользователь переключил сервер сам — туннель больше не «автоматический»,
@@ -750,11 +1004,213 @@ class TunnelVpnService : VpnService() {
         }
     }
 
+    /**
+     * Переключение на следующий Smart DNS. Перезапуск минимального конфига быстрый
+     * и чистый: TUN/libbox поднимаются заново с новым DNS-адресом, старые сокеты
+     * приложений разрешаются через новый сервер.
+     */
+    private fun switchToNextSmartDns(manual: Boolean) {
+        if (manual) {
+            startedByMonitor = false
+            watchdog.reset()
+        }
+        if (!manual && isPinMode()) {
+            AppLog.i(TAG, "Автопереключение Smart DNS отключено: сервер закреплён")
+            return
+        }
+        val entries = Prefs.getSmartDnsEntries(this)
+        val next = SmartDnsSelector.pickNext(
+            entries = entries,
+            currentAddress = activeSmartDnsAddress,
+            cache = Prefs.getSmartDnsCache(this),
+            now = System.currentTimeMillis()
+        )
+        if (next == null) {
+            toast(
+                if (entries.size <= 1) "В списке только один Smart DNS"
+                else "Другой Smart DNS не найден"
+            )
+            return
+        }
+        AppLog.i(TAG, "Smart DNS: переключаемся на ${next.address} (${next.name})")
+        Prefs.setSelectedSmartDns(this, next.address)
+        watchdog.reset()
+        toast("Smart DNS: ${next.name}")
+        restartTunnel()
+    }
+
+    /**
+     * Проверка каталога Smart DNS: честная DNS+HTTPS-проба каждого сервера
+     * ([SmartDnsProbe.probeAll]) в слоте scanThread.
+     *
+     * Прогресс виден на главной и в шторке, результат каждого сервера сразу ложится
+     * в кэш, а по завершении сервис решает, менять ли активный сервер.
+     *
+     * @param sweepAll полный проход: в нём автопереключение трогает только явно
+     *   заблокированный сервер (обычная проверка меняет любой не-OK)
+     */
+    private fun scanSmartDnsAsync(sweepAll: Boolean) {
+        if (!isRunning) {
+            stopSelf()
+            return
+        }
+        if (smartDnsScanActive) {
+            toast("Проверка уже идёт")
+            return
+        }
+        val entries = Prefs.getSmartDnsEntries(this)
+        if (entries.isEmpty()) {
+            toast("Список Smart DNS пуст")
+            return
+        }
+        smartDnsScanActive = true
+        TunnelState.scanStarted(entries.size)
+        val addresses = entries.map { it.address }
+        workers.start(WORKER_SCAN) {
+            val okCount = java.util.concurrent.atomic.AtomicInteger(0)
+            try {
+                notifications.update("Проверяю Smart DNS...")
+                SmartDnsProbe.probeAll(
+                    addresses = addresses,
+                    isCancelled = ::isCancelled,
+                    onProgress = { result, completed, total ->
+                        saveSmartDnsProbeResult(result)
+                        if (result.verdict == GeminiProbe.Verdict.OK) okCount.incrementAndGet()
+                        TunnelState.scanProgress(completed, total, okCount.get())
+                    }
+                )
+                if (isCancelled()) return@start
+                finishSmartDnsScan(sweepAll, entries)
+            } catch (e: Exception) {
+                AppLog.w(TAG, "Скан Smart DNS не удался", e)
+            } finally {
+                smartDnsScanActive = false
+                TunnelState.scanFinished()
+            }
+        }
+    }
+
+    /**
+     * Итог скана Smart DNS: статус текущего сервера, автопереключение на лучший `OK`
+     * и понятная ошибка, если Gemini не открылся ни через один сервер.
+     */
+    private fun finishSmartDnsScan(
+        sweepAll: Boolean,
+        entries: List<SmartDnsCatalog.SmartDnsEntry>
+    ) {
+        val current = activeSmartDnsAddress
+        val now = System.currentTimeMillis()
+        val cache = Prefs.getSmartDnsCache(this)
+        val currentStatus = SmartDnsResultCache.geminiStatus(cache[current], now)
+        val currentEntry = smartDnsEntryOf(current)
+        if (currentEntry != null) {
+            publishSmartDnsState(currentEntry)
+            notifications.onNodeStatusUpdated(smartDnsStatusLine(currentEntry))
+        }
+
+        val okEntries = entries.filter {
+            SmartDnsResultCache.geminiStatus(cache[it.address], now) == GeminiRegions.Status.OK
+        }
+        if (okEntries.isEmpty()) {
+            val message =
+                "Ни один Smart DNS не открыл Gemini — попробуйте другой DNS или режим VPN"
+            AppLog.w(TAG, message)
+            TunnelState.failure(message)
+            notifications.onNodeStatusUpdated("Smart DNS: Gemini недоступен")
+            toast(message)
+            return
+        }
+
+        // Текущий не подошёл: в полном проходе меняем только явно закрытый регион,
+        // в обычной проверке — любой сервер без свежего OK.
+        val shouldSwitch = currentStatus != GeminiRegions.Status.OK &&
+            (!sweepAll || currentStatus == GeminiRegions.Status.UNSUPPORTED)
+        if (!shouldSwitch || isPinMode()) return
+        val best = okEntries.minByOrNull { entry ->
+            val ms = SmartDnsResultCache.totalLatencyMs(cache[entry.address])
+            if (ms > 0) ms else Int.MAX_VALUE
+        } ?: return
+        if (best.address == current) return
+        AppLog.i(TAG, "Smart DNS: переключаемся на ${best.address} (${best.name})")
+        Prefs.setSelectedSmartDns(this, best.address)
+        watchdog.reset()
+        toast("Smart DNS: ${best.name}")
+        mainHandler.post {
+            if (isRunning) restartTunnel()
+        }
+    }
+
+    /** «Стоп скан» в режиме Smart DNS: прерывает только слот scanThread. */
+    private fun cancelSmartDnsScan() {
+        if (!smartDnsScanActive) {
+            toast("Проверка Smart DNS не запущена")
+            return
+        }
+        smartDnsScanActive = false
+        workers.cancel(WORKER_SCAN)
+        TunnelState.scanFinished()
+        if (isRunning) notifications.update(nodeStatusText("Проверка Smart DNS остановлена"))
+        toast("Проверка Smart DNS остановлена")
+    }
+
+    /**
+     * Плановая проверка активного Smart DNS из монитора (раз в
+     * [SMART_DNS_HEALTH_INTERVAL_MS]). Группы `proxy` в этом режиме нет, поэтому
+     * `measureDelay("proxy")` не годится: watchdog получает результат честной пробы.
+     */
+    private fun smartDnsHealthTick() {
+        val address = activeSmartDnsAddress
+        if (address.isEmpty() || isCancelled()) return
+        lastSmartDnsProbeAt = System.currentTimeMillis()
+        val result = try {
+            SmartDnsProbe.probe(address)
+        } catch (e: Exception) {
+            AppLog.w(TAG, "Плановая проверка Smart DNS не удалась", e)
+            return
+        }
+        if (isCancelled()) return
+        saveSmartDnsProbeResult(result)
+        val entry = smartDnsEntryOf(address)
+        if (entry != null) {
+            publishSmartDnsState(entry)
+            notifications.onNodeStatusUpdated(smartDnsStatusLine(entry))
+        }
+        val decision = watchdog.onProbeResult(
+            success = result.verdict != GeminiProbe.Verdict.UNKNOWN,
+            hasPhysicalInternet = platformAdapter.hasPhysicalInternet(),
+            pinMode = isPinMode(),
+            scanActive = smartDnsScanActive,
+            nowMs = System.currentTimeMillis()
+        )
+        val blocked = result.verdict == GeminiProbe.Verdict.BLOCKED
+        if (blocked || decision == ConnectivityWatchdog.Decision.SWITCH_NODE) {
+            AppLog.w(TAG, "Smart DNS $address не открывает Gemini — переключаем сервер")
+            mainHandler.post { switchToNextServer(manual = false) }
+        }
+    }
+
     private fun selectServer(nodeName: String) {
         if (!isRunning) {
             Toast.makeText(applicationContext, "Сначала запустите туннель", Toast.LENGTH_SHORT).show()
             // Тап по пункту списка из старого уведомления: сервис держать незачем.
             stopSelf()
+            return
+        }
+        if (activeSmartDnsSession || Prefs.isSmartDnsMode(this)) {
+            // В Smart DNS «сервер» — адрес DNS: тап по строке списка сохраняет выбор
+            // и перезапускает минимальный конфиг (быстро и без остатков старого TUN).
+            val parsed = SmartDnsCatalog.parseAddress(nodeName)
+            if (parsed == null) {
+                toast("Некорректный адрес Smart DNS")
+                return
+            }
+            // Ручной выбор сервера из списка: туннель становится «пользовательским».
+            startedByMonitor = false
+            watchdog.reset()
+            Prefs.setSelectedSmartDns(this, parsed.normalizedAddress)
+            notifications.cancelServerPicker()
+            AppLog.i(TAG, "Smart DNS выбран вручную: ${parsed.normalizedAddress}")
+            restartTunnel()
             return
         }
         // Ручной выбор сервера из списка: туннель становится «пользовательским».
@@ -1215,6 +1671,13 @@ class TunnelVpnService : VpnService() {
         // Остановка туннеля: счётчик сбоев и cooldown не должны переезжать на
         // следующий запуск (там будет другой узел и, возможно, другая сеть).
         watchdog.reset()
+        // Режим «Только Smart DNS»: сессия и адрес не переезжают на следующий запуск,
+        // а идущий скан не должен «дожать» проверку уже выключенного туннеля.
+        activeSmartDnsSession = false
+        activeSmartDnsAddress = ""
+        activeSmartDnsPingMs = -1
+        smartDnsScanActive = false
+        lastSmartDnsProbeAt = 0L
         // Снимок сбрасываем сразу: плитка, виджет и ярлык Gemini не должны показывать
         // страну и пинг уже выключенного туннеля.
         TunnelState.stopped()
@@ -1496,33 +1959,47 @@ class TunnelVpnService : VpnService() {
                 // реакции, а три подряд сбоя уже дают уверенный вывод.
                 // Во время скана Gemini узел переключается сам: пробы через «proxy»
                 // давали бы ложные провалы и лишние автопереключения.
-                val watchdogInterval =
-                    if (screenOn) WATCHDOG_INTERVAL_MS else WATCHDOG_INTERVAL_SCREEN_OFF_MS
-                if (!geminiScanner.isScanActive && now - lastWatchdogProbeAt >= watchdogInterval) {
-                    lastWatchdogProbeAt = now
-                    val delay = clashApi.measureDelay("proxy", timeoutMs = 3_000)
-                    // Один таймаут — ещё не повод стирать пинг из шторки: значение
-                    // обновится следующей удачной пробой (или пропадёт при переключении).
-                    if (delay > 0) lastPingMs = delay
-                    val decision = watchdog.onProbeResult(
-                        success = delay > 0,
-                        hasPhysicalInternet = platformAdapter.hasPhysicalInternet(),
-                        pinMode = isPinMode(),
-                        scanActive = geminiScanner.isScanActive,
-                        nowMs = now
-                    )
-                    if (decision == ConnectivityWatchdog.Decision.SWITCH_NODE) {
-                        lastPingMs = -1
-                        AppLog.w(
-                            TAG,
-                            "Узел не ответил ${ConnectivityWatchdog.FAILURE_THRESHOLD} пробы " +
-                                "подряд при живом интернете — переключаем сервер"
+                if (activeSmartDnsSession) {
+                    // Группы `proxy` в Smart DNS конфиге нет: measureDelay("proxy") давал бы
+                    // таймаут каждые 25 секунд, и watchdog счёл бы туннель мёртвым.
+                    // Проверяем сам DNS-сервер честной пробой раз в SMART_DNS_HEALTH_INTERVAL_MS.
+                    lastPingMs = activeSmartDnsPingMs
+                    if (screenOn && !smartDnsScanActive && !isPinMode() &&
+                        now - lastSmartDnsProbeAt >= SMART_DNS_HEALTH_INTERVAL_MS
+                    ) {
+                        // Проба идёт в фоновом слоте: тик монитора не должен ждать
+                        // сетевые таймауты (DNS 2.5 с + HTTPS 4.5 с).
+                        workers.start(WORKER_SMART_DNS_PROBE) { smartDnsHealthTick() }
+                    }
+                } else {
+                    val watchdogInterval =
+                        if (screenOn) WATCHDOG_INTERVAL_MS else WATCHDOG_INTERVAL_SCREEN_OFF_MS
+                    if (!geminiScanner.isScanActive && now - lastWatchdogProbeAt >= watchdogInterval) {
+                        lastWatchdogProbeAt = now
+                        val delay = clashApi.measureDelay("proxy", timeoutMs = 3_000)
+                        // Один таймаут — ещё не повод стирать пинг из шторки: значение
+                        // обновится следующей удачной пробой (или пропадёт при переключении).
+                        if (delay > 0) lastPingMs = delay
+                        val decision = watchdog.onProbeResult(
+                            success = delay > 0,
+                            hasPhysicalInternet = platformAdapter.hasPhysicalInternet(),
+                            pinMode = isPinMode(),
+                            scanActive = geminiScanner.isScanActive,
+                            nowMs = now
                         )
-                        // Переключение — на Main Thread: так оно не гоняется
-                        // с ACTION_SWITCH_SERVER из шторки и виджета. Узел выбирает
-                        // switchToNextServer: подтверждённые OK в приоритете, чёрный
-                        // список и текущий узел исключены.
-                        mainHandler.post { switchToNextServer(manual = false) }
+                        if (decision == ConnectivityWatchdog.Decision.SWITCH_NODE) {
+                            lastPingMs = -1
+                            AppLog.w(
+                                TAG,
+                                "Узел не ответил ${ConnectivityWatchdog.FAILURE_THRESHOLD} пробы " +
+                                    "подряд при живом интернете — переключаем сервер"
+                            )
+                            // Переключение — на Main Thread: так оно не гоняется
+                            // с ACTION_SWITCH_SERVER из шторки и виджета. Узел выбирает
+                            // switchToNextServer: подтверждённые OK в приоритете, чёрный
+                            // список и текущий узел исключены.
+                            mainHandler.post { switchToNextServer(manual = false) }
+                        }
                     }
                 }
 

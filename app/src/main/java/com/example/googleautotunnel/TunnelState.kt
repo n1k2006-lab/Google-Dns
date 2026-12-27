@@ -53,7 +53,14 @@ object TunnelState {
         val scanTotal: Int = 0,
         val scanOk: Int = 0,
         /** Последняя ошибка запуска/проверки — её показывает ярлык Gemini. */
-        val lastError: String? = null
+        val lastError: String? = null,
+        /**
+         * Включён режим «Только Smart DNS»: `currentNode` — адрес DNS
+         * (`https://xbox-dns.ru/dns-query`), а не тег узла вида `DE-1a2b3c4d`.
+         */
+        val smartDnsMode: Boolean = false,
+        /** Имя выбранного Smart DNS для плитки, виджета и шторки («Xbox DNS (DoH)»). */
+        val currentNodeLabel: String = ""
     )
 
     private val live = MutableStateFlow(Snapshot())
@@ -106,13 +113,19 @@ object TunnelState {
      *
      * [delayMs] <= 0 — пинг неизвестен: при смене узла прежнее значение сбрасывается,
      * иначе плитка показывала бы пинг старого сервера рядом с новым флагом.
+     *
+     * В режиме «Только Smart DNS» [node] — адрес DNS-сервера, [smartDnsMode] поднимает
+     * нейтральный маркер вместо флага страны, а [nodeLabel] даёт человеческое имя
+     * («Xbox DNS (DoH)»): разбирать `https://xbox-dns.ru/...` как тег узла нельзя.
      */
     fun nodeChanged(
         node: String,
         country: String? = null,
         geminiStatus: GeminiRegions.Status = GeminiRegions.Status.UNKNOWN,
         pageVerified: Boolean = false,
-        delayMs: Int = -1
+        delayMs: Int = -1,
+        smartDnsMode: Boolean = false,
+        nodeLabel: String = ""
     ) = update { previous ->
         previous.copy(
             currentNode = node,
@@ -120,6 +133,8 @@ object TunnelState {
             countryLabel = if (country != null) GeminiRegions.label(country) else "",
             geminiStatus = geminiStatus,
             pageVerified = pageVerified,
+            smartDnsMode = smartDnsMode,
+            currentNodeLabel = nodeLabel,
             pingMs = when {
                 delayMs > 0 -> delayMs
                 node != previous.currentNode -> -1
@@ -171,8 +186,18 @@ object TunnelState {
         else -> Phase.STOPPED
     }
 
-    /** Флаг страны для плитки и виджета: «🇩🇪»; неизвестная страна — «🌍». */
+    /** Нейтральный маркер режима «Только Smart DNS»: страны выхода у DNS-сервера нет. */
+    const val SMART_DNS_FLAG = "🌐"
+
+    /**
+     * Флаг страны для плитки и виджета: «🇩🇪»; неизвестная страна — «🌍».
+     *
+     * В режиме «Только Smart DNS» возвращается нейтральный [SMART_DNS_FLAG]:
+     * `currentNode` там — адрес вида `https://xbox-dns.ru/dns-query`, и разбор его
+     * как ISO-кода страны дал бы битую пару региональных индикаторов.
+     */
     fun flag(snapshot: Snapshot): String {
+        if (snapshot.smartDnsMode) return SMART_DNS_FLAG
         val code = snapshot.countryCode
         return if (code != null) GeminiRegions.flagOf(code) else "🌍"
     }
@@ -235,7 +260,15 @@ object TunnelState {
                 GeminiRegions.Status.UNSUPPORTED -> " · Gemini 🚫"
                 GeminiRegions.Status.UNKNOWN -> ""
             }
-            "Готово: ${locationPing(snapshot)}$gemini"
+            if (snapshot.smartDnsMode) {
+                // У DNS-сервера нет страны: показываем имя и пинг, без флага.
+                val name = snapshot.currentNodeLabel.ifEmpty { snapshot.currentNode }
+                    .ifEmpty { "Smart DNS" }
+                val ping = if (snapshot.pingMs > 0) " · ${snapshot.pingMs} мс" else ""
+                "Готово: $name$ping$gemini"
+            } else {
+                "Готово: ${locationPing(snapshot)}$gemini"
+            }
         }
         snapshot.scanActive && snapshot.scanTotal > 0 ->
             "Проверяю Gemini: ${snapshot.scanChecked}/${snapshot.scanTotal}"

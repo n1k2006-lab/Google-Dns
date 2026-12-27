@@ -23,6 +23,13 @@
 # конфиг sing-box v1.10.7 с bootstrap-резолвером (SmartDnsConfigBuilder), RFC 1035
 # кодек (DnsWireCodec) и честную DNS+HTTPS-пробу Gemini (SmartDnsProbe) вместе с их
 # JVM-тестами; сам сервис и экраны подключаются в Частях 10–11 и здесь не меняются.
+# Часть 10: проверяем интеграцию режима «Только Smart DNS» — чистый выбор сервера
+# (SmartDnsSelector: старт, переключение, порядок списка), настройки в Prefs
+# (MODE_SMART_DNS, каталог, выбранный адрес, блокировка QUIC, кэш), обратно совместимые
+# поля TunnelState (smartDnsMode/currentNodeLabel и нейтральный флаг вместо разбора URL
+# как тега узла), bootstrap-DNS TUN в LibboxPlatformAdapter и ветки TunnelVpnService
+# (минимальный конфиг без подписок, скан SmartDnsProbe, health-check без measureDelay).
+# UI вкладок и бэкап остаются на Часть 11.
 
 import os
 import re
@@ -2166,6 +2173,8 @@ smart_dns_paths = {
     "SmartDnsConfigBuilder.kt": f"{BASE}/SmartDnsConfigBuilder.kt",
     "DnsWireCodec.kt": f"{BASE}/DnsWireCodec.kt",
     "SmartDnsProbe.kt": f"{BASE}/SmartDnsProbe.kt",
+    # Часть 10: чистый выбор сервера (старт, переключение, порядок списка).
+    "SmartDnsSelector.kt": f"{BASE}/SmartDnsSelector.kt",
 }
 for name, path in smart_dns_paths.items():
     assert os.path.exists(path), f"Часть 9: нет {name}"
@@ -2348,6 +2357,163 @@ for test_name, expected_functions in smart_dns_test_names.items():
         assert expected in test_code, f"{test_name}: нет {expected}"
 
 
+# --- Часть 10: режим «Только Smart DNS» в настройках, состоянии и сервисе ---
+# Выбор сервера — чистый объект без Android API (покрыт JVM-тестами), сервис лишь
+# применяет результат и поднимает минимальный конфиг sing-box.
+selector_code = read_text(smart_dns_paths["SmartDnsSelector.kt"])
+for signature in ("fun pickOnStart(", "fun pickNext(", "fun orderForDisplay("):
+    assert signature in selector_code, f"В SmartDnsSelector нет {signature}"
+assert "SmartDnsResultCache.rankForPick(" in selector_code, \
+    "Порядок перебора Smart DNS должен идти через rankForPick (OK → UNKNOWN → UNSUPPORTED)"
+assert "GeminiRegions.Status.UNSUPPORTED" in selector_code, \
+    "Заблокированный (UNSUPPORTED) сервер должен обходиться ради свежего OK"
+assert "SmartDnsCatalog.parseAddress(" in selector_code, \
+    "Адреса Smart DNS сравниваются в нормализованном виде"
+
+# Prefs: режим, каталог, выбранный адрес, блокировка QUIC и кэш проверок.
+for const in (
+    'const val MODE_SMART_DNS = "smart_dns"',
+    'const val KEY_SMART_DNS_ENTRIES = "smart_dns_entries"',
+    'const val KEY_SMART_DNS_SELECTED = "smart_dns_selected"',
+    'const val KEY_SMART_DNS_BLOCK_QUIC = "smart_dns_block_quic"',
+    'const val KEY_SMART_DNS_CACHE = "smart_dns_cache"',
+):
+    assert const in prefs_code, f"В Prefs нет {const}"
+for function in (
+    "fun isSmartDnsMode(",
+    "fun getSmartDnsEntries(",
+    "fun setSmartDnsEntries(",
+    "fun getSelectedSmartDns(",
+    "fun setSelectedSmartDns(",
+    "fun isSmartDnsBlockQuic(",
+    "fun setSmartDnsBlockQuic(",
+    "fun getSmartDnsCache(",
+    "fun saveSmartDnsCache(",
+):
+    assert function in prefs_code, f"Prefs не умеет {function}"
+assert "fun isSmartDnsMode(context: Context): Boolean = getMode(context) == MODE_SMART_DNS" \
+    in prefs_code, "isSmartDnsMode должен сравнивать режим с MODE_SMART_DNS"
+assert "SmartDnsCatalog.parseEntries(" in prefs_code, \
+    "Каталог Smart DNS читается через SmartDnsCatalog.parseEntries (пресеты при первом чтении)"
+assert "SmartDnsCatalog.serializeEntries(" in prefs_code, \
+    "Каталог Smart DNS сохраняется через SmartDnsCatalog.serializeEntries"
+assert "SmartDnsResultCache.serialize(entries, now)" in prefs_code, \
+    "Кэш проверок сохраняется через SmartDnsResultCache.serialize"
+assert "getBoolean(KEY_SMART_DNS_BLOCK_QUIC, true)" in prefs_code, \
+    "QUIC блокируется по умолчанию: HTTP/3 иначе обходит Smart DNS"
+assert "TunnelState.notifyCacheUpdated()" in prefs_code, \
+    "Запись кэша проверок должна перерисовывать список серверов событием"
+
+# TunnelState: обратно совместимые поля и подписи без битого флага.
+state_code = read_text(f"{BASE}/TunnelState.kt")
+assert "val smartDnsMode: Boolean = false" in state_code, \
+    "В Snapshot нет обратно совместимого smartDnsMode"
+assert 'val currentNodeLabel: String = ""' in state_code, \
+    "В Snapshot нет currentNodeLabel (имя сервера Smart DNS)"
+assert "smartDnsMode: Boolean = false," in state_code and 'nodeLabel: String = ""' in state_code, \
+    "nodeChanged должен принимать smartDnsMode и nodeLabel с дефолтами"
+assert "fun stopped() = update { Snapshot() }" in state_code, \
+    "stopped() обязан сбрасывать smartDnsMode и currentNodeLabel"
+assert 'const val SMART_DNS_FLAG = "🌐"' in state_code, \
+    "В Smart DNS плитка и виджет получают нейтральный флаг"
+assert "if (snapshot.smartDnsMode) return SMART_DNS_FLAG" in state_code, \
+    "flag(snapshot) не должен разбирать адрес DoH/DoT как ISO-код страны"
+assert "snapshot.currentNodeLabel.ifEmpty { snapshot.currentNode }" in state_code, \
+    "launcherStatus показывает имя сервера Smart DNS (с фолбэком на адрес)"
+
+# Шторка: имя сервера вместо разбора URL как тега узла.
+assert "snapshot.smartDnsMode -> snapshot.currentNodeLabel" in notifications_code, \
+    "Уведомление в Smart DNS должно показывать currentNodeLabel, а не URL"
+
+# TUN: DNS интерфейса — bootstrap 1.1.1.1, иначе запросы уйдут мимо выбранного сервера.
+assert "isSmartDnsMode: () -> Boolean = { false }" in platform_adapter_code, \
+    "LibboxPlatformAdapter должен знать про режим Smart DNS"
+assert "SmartDnsConfigBuilder.BOOTSTRAP_DNS_ADDRESS" in platform_adapter_code, \
+    "В Smart DNS DNS VPN-интерфейса — bootstrap 1.1.1.1 (его перехватит protocol: dns)"
+
+# Сервис: минимальный конфиг без подписок, свой скан и health-check без группы `proxy`.
+for const in ("activeSmartDnsSession", "activeSmartDnsAddress"):
+    assert const in service, f"В TunnelVpnService нет {const}"
+assert "SMART_DNS_HEALTH_INTERVAL_MS = 5 * 60 * 1000L" in service, \
+    "Проверка Smart DNS идёт раз в 5 минут (вместо measureDelay по группе proxy)"
+assert "SmartDnsSelector.pickOnStart(" in service, \
+    "Старт Smart DNS должен выбирать сервер через SmartDnsSelector.pickOnStart"
+assert "SmartDnsSelector.pickNext(" in service, \
+    "Переключение Smart DNS должно идти через SmartDnsSelector.pickNext"
+assert "SmartDnsConfigBuilder.buildConfig(" in service, \
+    "Сервис не собирает минимальный конфиг Smart DNS"
+assert "Prefs.isSmartDnsBlockQuic(this)" in service, \
+    "Блокировка QUIC должна браться из настроек"
+assert "fun scanSmartDnsAsync(sweepAll: Boolean)" in service, \
+    "Нет скана Smart DNS (ACTION_VERIFY_GEMINI / ACTION_REFRESH_SUBSCRIPTION)"
+assert "SmartDnsProbe.probeAll(" in service, "Скан Smart DNS не использует параллельную пробу"
+assert "SmartDnsProbe.probe(" in service, "Активный Smart DNS не проверяется честной пробой"
+assert "TunnelState.scanStarted(entries.size)" in service, \
+    "Прогресс скана Smart DNS не публикуется"
+assert "TunnelState.scanProgress(completed, total, okCount.get())" in service, \
+    "Нет живого прогресса скана Smart DNS"
+assert "Prefs.saveSmartDnsCache(" in service, "Результаты проб не сохраняются в кэш"
+assert "smartDnsMode = true" in service and \
+    "nodeLabel = entry.name.ifEmpty { entry.address }" in service, \
+    "Сервис должен публиковать режим Smart DNS и имя сервера в TunnelState"
+assert "Список Smart DNS пуст" in service, "Нет понятной ошибки для пустого каталога"
+assert "Ни один Smart DNS не открыл Gemini" in service, \
+    "Нет отчёта, когда ни один Smart DNS не открыл Gemini"
+assert "В списке только один Smart DNS" in service, \
+    "Кнопка «Сменить» при одном сервере должна объяснять причину"
+assert "В режиме Smart DNS доступность проверяется напрямую" in service, \
+    "ACTION_TRUST_NODE в Smart DNS не должен дёргать GeminiScanner"
+assert "if (activeSmartDnsSession) {" in service, \
+    "Ветки Smart DNS должны отделяться от обычного режима с подпиской"
+assert 'activeSmartDnsAddress = ""' in service, \
+    "stopTunnel() обязан сбрасывать адрес активного Smart DNS"
+assert 'clashApi.measureDelay("proxy"' in service, \
+    "Обычный режим по-прежнему меряет пинг через группу proxy"
+
+# AppMonitorService: MODE_SMART_DNS — это TunnelVpnService, а не v2rayNG.
+monitor_code = read_text(f"{BASE}/AppMonitorService.kt")
+assert "mode == Prefs.MODE_V2RAYNG" in monitor_code, \
+    "Автозапуск должен отправлять Smart DNS в ветку TunnelVpnService, а не v2rayNG"
+
+# Тесты части 10: чистый выбор сервера и подписи состояния.
+selector_test_code = read_text(
+    "app/src/test/java/com/example/googleautotunnel/SmartDnsSelectorTest.kt"
+)
+for expected in (
+    "fun pickOnStartUsesAddressFromServerListFirst(",
+    "fun pickOnStartKeepsAddressEvenIfNotInCatalog(",
+    "fun pickOnStartKeepsSelectedWhenOkOrUnknown(",
+    "fun pickOnStartBypassesBlockedSelectedForFreshOk(",
+    "fun pickOnStartKeepsBlockedSelectedWithoutWorkingAlternative(",
+    "fun pickOnStartIgnoresStaleVerdicts(",
+    "fun pickOnStartChoosesFastestOkWithoutSelection(",
+    "fun pickOnStartFallsBackToFirstEntryWithoutCache(",
+    "fun pickOnStartReturnsNullForEmptyCatalog(",
+    "fun pickNextSkipsCurrentAddress(",
+    "fun pickNextPrefersOkThenUnknownThenUnsupported(",
+    "fun pickNextSortsByFastestLatencyWithinStatus(",
+    "fun pickNextReturnsNullForSingleServer(",
+    "fun orderForDisplayKeepsCurrentFirst(",
+    "fun orderForDisplaySortsByStatusThenLatency(",
+):
+    assert expected in selector_test_code, f"SmartDnsSelectorTest: нет {expected}"
+state_test_code = read_text(
+    "app/src/test/java/com/example/googleautotunnel/TunnelStateTest.kt"
+)
+for expected in (
+    "fun smartDnsModeUsesNeutralFlagAndLabel(",
+    "fun smartDnsLauncherStatusOmitsUnknownPing(",
+    "fun stoppedResetsSmartDnsState(",
+):
+    assert expected in state_test_code, f"TunnelStateTest: нет {expected}"
+assert "fun smartDnsUsesServerLabelInAllCompactStyles(" in read_text(
+    "app/src/test/java/com/example/googleautotunnel/TunnelNotificationControllerTest.kt"
+), "TunnelNotificationControllerTest: нет проверки имени сервера Smart DNS в шторке"
+
+
 print("OK: вкладки (главная/серверы/настройки), список серверов, режимы, шторка, "
-      "Edge-to-Edge, ночная палитра, M3-диалоги, сегментированные настройки и хаптика "
-      "согласованы")
+      "Edge-to-Edge, ночная палитра, M3-диалоги, сегментированные настройки, хаптика "
+      "и режим «Только Smart DNS» согласованы")
+
+
+

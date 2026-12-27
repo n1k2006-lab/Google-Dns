@@ -68,6 +68,25 @@ object Prefs {
     const val MODE_V2RAYNG = "v2rayng"
     const val MODE_BUILTIN = "builtin"
 
+    /**
+     * Режим «Только Smart DNS»: без единого узла подписки. Весь DNS уходит в выбранный
+     * сервер (Xbox DNS, Malw.link и подобные), трафик идёт напрямую (см.
+     * [SmartDnsConfigBuilder]). Отдельный режим, а не настройка: он не требует подписки.
+     */
+    const val MODE_SMART_DNS = "smart_dns"
+
+    /** Каталог серверов Smart DNS (JSON, см. [SmartDnsCatalog]). */
+    const val KEY_SMART_DNS_ENTRIES = "smart_dns_entries"
+
+    /** Нормализованный адрес выбранного Smart DNS (ключ кэша проверок). */
+    const val KEY_SMART_DNS_SELECTED = "smart_dns_selected"
+
+    /** Блокировать QUIC, чтобы HTTP/3 не обходил SNI-прокси по UDP/443. */
+    const val KEY_SMART_DNS_BLOCK_QUIC = "smart_dns_block_quic"
+
+    /** Кэш проверок Smart DNS (JSON, см. [SmartDnsResultCache]). */
+    const val KEY_SMART_DNS_CACHE = "smart_dns_cache"
+
     const val DEFAULT_SUB_URL =
         "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/vless.txt"
 
@@ -418,5 +437,82 @@ object Prefs {
     fun markBatteryPromptShown(context: Context) {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_BATTERY_PROMPT_DONE, true).apply()
+    }
+
+    // --- Режим «Только Smart DNS» ---
+
+    /** Включён ли режим «Только Smart DNS» (без подписки и без единого узла). */
+    fun isSmartDnsMode(context: Context): Boolean = getMode(context) == MODE_SMART_DNS
+
+    /**
+     * Каталог серверов Smart DNS. При первом чтении (ключа ещё нет) отдаёт пресеты
+     * [SmartDnsCatalog.DEFAULT_ENTRIES]: без сервера режим включить нельзя.
+     */
+    fun getSmartDnsEntries(context: Context): List<SmartDnsCatalog.SmartDnsEntry> =
+        SmartDnsCatalog.parseEntries(
+            context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_SMART_DNS_ENTRIES, null)
+        )
+
+    fun setSmartDnsEntries(context: Context, entries: List<SmartDnsCatalog.SmartDnsEntry>) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_SMART_DNS_ENTRIES, SmartDnsCatalog.serializeEntries(entries))
+            .apply()
+    }
+
+    /** Нормализованный адрес выбранного Smart DNS; пустая строка — выбор не сделан. */
+    fun getSelectedSmartDns(context: Context): String =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_SMART_DNS_SELECTED, "") ?: ""
+
+    /**
+     * Сохраняет выбор в нормализованном виде ([SmartDnsCatalog.parseAddress]):
+     * `111.88.96.54:53` и `udp://111.88.96.54` не должны становиться двумя серверами.
+     * Невалидный адрес сбрасывает выбор — при старте сработает автовыбор.
+     */
+    fun setSelectedSmartDns(context: Context, address: String) {
+        val normalized = SmartDnsCatalog.parseAddress(address)?.normalizedAddress ?: ""
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        if (prefs.getString(KEY_SMART_DNS_SELECTED, "") == normalized) return
+        prefs.edit().putString(KEY_SMART_DNS_SELECTED, normalized).apply()
+    }
+
+    /**
+     * Блокировать QUIC. По умолчанию включено: мобильный Gemini и Chrome ходят
+     * в Google по HTTP/3 (UDP/443), и без этого правила блокировка возвращалась бы
+     * мимо SNI-прокси провайдера.
+     */
+    fun isSmartDnsBlockQuic(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SMART_DNS_BLOCK_QUIC, true)
+
+    fun setSmartDnsBlockQuic(context: Context, enabled: Boolean) {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_SMART_DNS_BLOCK_QUIC, true) == enabled) return
+        prefs.edit().putBoolean(KEY_SMART_DNS_BLOCK_QUIC, enabled).apply()
+    }
+
+    /** Кэш проверок Smart DNS: вердикт Gemini, задержки и время проверки. */
+    fun getSmartDnsCache(context: Context): MutableMap<String, SmartDnsResultCache.Entry> =
+        SmartDnsResultCache.parse(
+            context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_SMART_DNS_CACHE, null)
+        )
+
+    /**
+     * Сохраняет кэш проверок. Список серверов перерисовывается по событию
+     * [TunnelState.notifyCacheUpdated], а не опросом по таймеру.
+     */
+    fun saveSmartDnsCache(
+        context: Context,
+        entries: Map<String, SmartDnsResultCache.Entry>,
+        now: Long = System.currentTimeMillis()
+    ) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_SMART_DNS_CACHE, SmartDnsResultCache.serialize(entries, now))
+            .apply()
+        TunnelState.notifyCacheUpdated()
     }
 }
