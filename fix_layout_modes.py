@@ -18,6 +18,11 @@
 # Часть 8: проверяем быстрый TCP-отсев подписок (TcpReachabilityFilter + interleave
 # по странам), лимит 120 узлов и квоту 12, пинги 3000 мс / 8 потоков из констант
 # ClashApiClient и кнопку «Скрыть мёртвые» с откатом на экране серверов.
+# Часть 9: проверяем чистое ядро режима «Только Smart DNS» — разбор адресов и каталог
+# серверов (SmartDnsCatalog), кэш проверок с TTL (SmartDnsResultCache), минимальный
+# конфиг sing-box v1.10.7 с bootstrap-резолвером (SmartDnsConfigBuilder), RFC 1035
+# кодек (DnsWireCodec) и честную DNS+HTTPS-пробу Gemini (SmartDnsProbe) вместе с их
+# JVM-тестами; сам сервис и экраны подключаются в Частях 10–11 и здесь не меняются.
 
 import os
 import re
@@ -2150,6 +2155,197 @@ clash_test_code = read_text(
 )
 assert "fun defaultDelayTimeoutAndParallelismMatchFastMobileHandshake(" in clash_test_code, \
     "ClashApiClientTest: нет проверки 3000 мс и 8 потоков"
+
+
+# --- Часть 9: чистое ядро режима «Только Smart DNS» ---
+# Всё новое — без Android API: ядро покрывается быстрыми JVM-тестами, а интеграция
+# в TunnelVpnService и экраны идёт отдельными частями (10–11).
+smart_dns_paths = {
+    "SmartDnsCatalog.kt": f"{BASE}/SmartDnsCatalog.kt",
+    "SmartDnsResultCache.kt": f"{BASE}/SmartDnsResultCache.kt",
+    "SmartDnsConfigBuilder.kt": f"{BASE}/SmartDnsConfigBuilder.kt",
+    "DnsWireCodec.kt": f"{BASE}/DnsWireCodec.kt",
+    "SmartDnsProbe.kt": f"{BASE}/SmartDnsProbe.kt",
+}
+for name, path in smart_dns_paths.items():
+    assert os.path.exists(path), f"Часть 9: нет {name}"
+
+catalog_code = read_text(smart_dns_paths["SmartDnsCatalog.kt"])
+result_cache_code = read_text(smart_dns_paths["SmartDnsResultCache.kt"])
+smart_config_code = read_text(smart_dns_paths["SmartDnsConfigBuilder.kt"])
+dns_codec_code = read_text(smart_dns_paths["DnsWireCodec.kt"])
+smart_probe_code = read_text(smart_dns_paths["SmartDnsProbe.kt"])
+
+for pure_code, pure_name in (
+    (catalog_code, "SmartDnsCatalog.kt"),
+    (result_cache_code, "SmartDnsResultCache.kt"),
+    (smart_config_code, "SmartDnsConfigBuilder.kt"),
+    (dns_codec_code, "DnsWireCodec.kt"),
+    (smart_probe_code, "SmartDnsProbe.kt"),
+):
+    assert "import android" not in pure_code, \
+        f"{pure_name}: ядро Smart DNS должно быть без Android API (иначе нет JVM-тестов)"
+
+# Каталог: три протокола, разбор «как есть» из буфера обмена и список по умолчанию.
+assert "enum class SmartDnsProtocol { UDP, DOH, DOT }" in catalog_code, \
+    "Нет SmartDnsProtocol { UDP, DOH, DOT }"
+assert "fun parseAddress(raw: String): ParsedSmartDns?" in catalog_code, \
+    "Нет разбора адреса Smart DNS"
+assert "fun serializeEntries(entries: List<SmartDnsEntry>): String" in catalog_code, \
+    "Нет сериализации каталога в JSON"
+assert "fun parseEntries(raw: String?): List<SmartDnsEntry>" in catalog_code, \
+    "Нет чтения каталога из JSON с откатом на пресеты"
+assert "fun addEntry(" in catalog_code and "fun removeEntry(" in catalog_code, \
+    "Каталог должен уметь добавлять и удалять серверы"
+assert "fun protocolLabel(protocol: SmartDnsProtocol): String" in catalog_code, \
+    "Нет подписей протоколов UDP/DoH/DoT"
+for preset in (
+    "https://xbox-dns.ru/dns-query",
+    "tls://xbox-dns.ru",
+    "111.88.96.54",
+    "https://dns.malw.link/dns-query",
+    "tls://dns.malw.link",
+):
+    assert preset in catalog_code, f"В стартовых пресетах Smart DNS нет {preset}"
+assert 'private const val DEFAULT_UDP_PORT = 53' in catalog_code and \
+    'private const val DEFAULT_DOT_PORT = 853' in catalog_code and \
+    'private const val DEFAULT_DOH_PORT = 443' in catalog_code, \
+    "Порты по умолчанию: 53 (UDP), 853 (DoT), 443 (DoH)"
+assert "if (remaining.isEmpty()) return null" in catalog_code, \
+    "Последний Smart DNS удалять нельзя: список не должен стать пустым"
+assert "assertNull(\"невалидный IPv4 не должен стать доменом\"" in read_text(
+    "app/src/test/java/com/example/googleautotunnel/SmartDnsCatalogTest.kt"
+), "Тест каталога должен проверять отказ «999.1.1.1»"
+
+# Кэш проверок: 6 часов, статус и порядок выбора лучшего сервера.
+assert "const val TTL_MS = 6L * 60L * 60L * 1000L" in result_cache_code, \
+    "Кэш проверок Smart DNS должен жить 6 часов"
+assert "fun geminiStatus(entry: Entry?, now: Long): GeminiRegions.Status" in result_cache_code, \
+    "Нет статуса Gemini по записи кэша"
+assert "fun rankForPick(entry: Entry?, now: Long): Int" in result_cache_code, \
+    "Нет порядка выбора лучшего Smart DNS"
+assert "fun totalLatencyMs(entry: Entry?): Int" in result_cache_code, \
+    "Нет основной задержки сервера"
+assert "fun isFresh(entry: Entry?, now: Long): Boolean" in result_cache_code, \
+    "Нет проверки свежести записи"
+
+# Сборщик конфига sing-box v1.10.7.
+assert 'const val BOOTSTRAP_DNS_ADDRESS = "1.1.1.1"' in smart_config_code, \
+    "Нет bootstrap-резолвера для доменов DoH/DoT"
+assert "fun buildConfig(" in smart_config_code and \
+    "dnsAddress: String" in smart_config_code and \
+    "blockQuic: Boolean = true" in smart_config_code and \
+    "bootstrapDns: String = BOOTSTRAP_DNS_ADDRESS" in smart_config_code, \
+    "buildConfig должен принимать адрес, секрет, blockQuic и bootstrap"
+assert "SubscriptionParser.CLASH_API_ADDRESS" in smart_config_code, \
+    "Clash API должен слушать тот же адрес, что и полный конфиг"
+assert 'put("strategy", "ipv4_only")' in smart_config_code, \
+    "DNS-стратегия обязана быть ipv4_only (иначе IPv6 обходит SNI-прокси)"
+assert 'put("address_resolver", BOOTSTRAP_TAG)' in smart_config_code, \
+    "DoH/DoT-домены должны разрешаться bootstrap-сервером"
+assert 'put("protocol", "quic")' in smart_config_code and "blockQuic" in smart_config_code, \
+    "QUIC должен блокироваться, чтобы HTTP/3 не обходил Smart DNS"
+for tag in ('"direct"', '"block"', '"dns-out"', '"tun-in"', '"gvisor"'):
+    assert tag in smart_config_code, f"В конфиге Smart DNS нет {tag}"
+assert "Некорректный адрес Smart DNS" in smart_config_code, \
+    "Невалидный адрес должен давать понятную ошибку"
+
+# RFC 1035 кодек.
+assert "fun encodeAQuery(domain: String, transactionId: Int): ByteArray" in dns_codec_code, \
+    "Нет сборки A-запроса"
+assert "fun decodeFirstIpv4Answer(packet: ByteArray, expectedTransactionId: Int? = null): String?" \
+    in dns_codec_code, "Нет разбора первого IPv4-адреса из ответа"
+assert "0x0100" in dns_codec_code and "0x8000" in dns_codec_code, \
+    "Заголовок: RD=1 в запросе и проверка QR-бита в ответе"
+assert "private fun skipName(packet: ByteArray, start: Int): Int?" in dns_codec_code and \
+    "MAX_COMPRESSION_JUMPS" in dns_codec_code, \
+    "Указатели сжатия должны пропускаться с защитой от петель"
+assert "MAX_LABEL_LENGTH = 63" in dns_codec_code, "Метка DNS — максимум 63 байта"
+
+# Проба Gemini через конкретный DNS: DNS-запрос, HTTPS по IP с настоящим SNI, параллельный прогон.
+for const in (
+    'const val TARGET_HOST = "gemini.google.com"',
+    'const val TARGET_PATH = "/app"',
+    "const val DEFAULT_DNS_TIMEOUT_MS = 2_500",
+    "const val DEFAULT_HTTP_TIMEOUT_MS = 4_500",
+    "const val MAX_BODY_BYTES = 64 * 1024",
+):
+    assert const in smart_probe_code, f"В SmartDnsProbe нет {const}"
+assert "fun parseHttpResponse(rawBytes: ByteArray): HttpProbeResponse?" in smart_probe_code, \
+    "Разбор HTTP-ответа должен быть отдельной функцией (тесты без сети)"
+assert "fun resolveIpv4(" in smart_probe_code, "Нет DNS-запроса через конкретный сервер"
+assert "fun probeGeminiOverIp(" in smart_probe_code, "Нет HTTPS-пробы по IP с настоящим SNI"
+assert "fun probe(" in smart_probe_code and "fun probeAll(" in smart_probe_code, \
+    "Нет оркестрации пробы и параллельного прогона"
+assert "Proxy.NO_PROXY" in smart_probe_code, \
+    "Пробы должны идти мимо системного прокси"
+assert "application/dns-message" in smart_probe_code, "DoH обязан использовать RFC 8484"
+assert "SNIHostName(targetHost)" in smart_probe_code, "HTTPS-проба обязана выставлять SNI"
+assert "HttpsURLConnection.getDefaultHostnameVerifier()" in smart_probe_code and \
+    ".verify(targetHost, socket.session)" in smart_probe_code, \
+    "Сертификат должен проверяться штатным HostnameVerifier по настоящему имени"
+assert "Mozilla/5.0 (Linux; Android 14)" in smart_probe_code, \
+    "HTTPS-проба должна представляться мобильным Chrome"
+assert "pool.shutdownNow()" in smart_probe_code, \
+    "Отмена прогона должна останавливать пул потоков"
+assert "регион заблокирован Google" in smart_probe_code, \
+    "Для BLOCKED нужна понятная причина"
+
+# Тесты части 9: ядро проверено без реального выхода в интернет.
+smart_dns_test_names = {
+    "SmartDnsCatalogTest.kt": (
+        "fun parsesUdpIpv4Addresses(",
+        "fun parsesDohAddressesAndResolverFlag(",
+        "fun parsesDotAddressesIncludingBareHosts(",
+        "fun rejectsGarbageAddresses(",
+        "fun entriesRoundTripThroughJson(",
+        "fun addEntryNormalizesAndDoesNotDuplicate(",
+        "fun removeEntryKeepsAtLeastOneEntry(",
+        "fun protocolLabelsMatchUi(",
+    ),
+    "SmartDnsResultCacheTest.kt": (
+        "fun roundTripKeepsFreshEntries(",
+        "fun entryExpiresAfterSixHours(",
+        "fun geminiStatusMapsVerdicts(",
+        "fun rankForPickOrdersOkBeforeUnknownBeforeUnsupported(",
+        "fun totalLatencyPrefersHttpOverDns(",
+        "fun brokenJsonGivesEmptyCache(",
+    ),
+    "SmartDnsConfigBuilderTest.kt": (
+        "fun dohConfigAddsBootstrapResolverAndNoProxyOutbounds(",
+        "fun dotConfigAlsoNeedsBootstrapResolver(",
+        "fun ipv4UdpConfigHasNoAddressResolver(",
+        "fun quicRuleCanBeDisabled(",
+        "fun secretIsWrittenIntoClashApi(",
+        "fun invalidAddressThrows(",
+    ),
+    "DnsWireCodecTest.kt": (
+        "fun encodesAQueryHeaderAndQuestion(",
+        "fun decodesDirectAnswer(",
+        "fun decodesCnameChainWithCompressedName(",
+        "fun rejectsNonZeroRcode(",
+        "fun rejectsWrongTransactionId(",
+        "fun truncatedPacketReturnsNull(",
+        "fun compressionPointerLoopReturnsNull(",
+    ),
+    "SmartDnsProbeTest.kt": (
+        "fun parsesStatusCodeAndBody(",
+        "fun parsesRedirectLocation(",
+        "fun parsesChunkedBody(",
+        "fun brokenResponseGivesNull(",
+        "fun probeReturnsOkForHealthyPage(",
+        "fun probeReturnsBlockedForRegionStub(",
+        "fun probeReturnsUnknownForFailures(",
+        "fun probeAllReportsProgressAndCollectsResults(",
+        "fun probeAllStopsOnCancel(",
+    ),
+}
+for test_name, expected_functions in smart_dns_test_names.items():
+    test_path = f"app/src/test/java/com/example/googleautotunnel/{test_name}"
+    assert os.path.exists(test_path), f"Часть 9: нет теста {test_name}"
+    test_code = read_text(test_path)
+    for expected in expected_functions:
+        assert expected in test_code, f"{test_name}: нет {expected}"
 
 
 print("OK: вкладки (главная/серверы/настройки), список серверов, режимы, шторка, "
