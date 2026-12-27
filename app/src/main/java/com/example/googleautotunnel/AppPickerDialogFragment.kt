@@ -17,6 +17,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import com.example.googleautotunnel.databinding.DialogAppPickerBinding
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
+import com.google.android.material.chip.Chip
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -65,6 +66,12 @@ class AppPickerDialogFragment : BottomSheetDialogFragment() {
     private var changed = false
     private var loadJob: Job? = null
 
+    /** Чип «Выбранные»: показывать только отмеченные приложения. */
+    private var showOnlySelected = false
+
+    /** Чип «Системные»: в список попадают пакеты без ярлыка (фоновые сервисы). */
+    private var includeSystem = false
+
     override fun onCreateView(
         inflater: LayoutInflater,
         container: ViewGroup?,
@@ -92,6 +99,18 @@ class AppPickerDialogFragment : BottomSheetDialogFragment() {
             applyPreset(AppPresets.TITLE_BROWSERS, AppPresets.BROWSERS)
         }
         binding.chipPresetReset.setOnClickListener { resetSelection() }
+        // Фильтр «Выбранные»: тот же список, но только с отмеченными пакетами.
+        binding.chipFilterSelected.setOnCheckedChangeListener { _, checked ->
+            showOnlySelected = checked
+            render(binding.appSearch.text?.toString().orEmpty())
+        }
+        // «Системные» требуют перечитать список: без ярлыка пакеты не попадают
+        // в приложения, которые узнаёт пользователь, поэтому грузим их отдельно.
+        binding.chipShowSystem.setOnCheckedChangeListener { _, checked ->
+            if (includeSystem == checked) return@setOnCheckedChangeListener
+            includeSystem = checked
+            loadApplications()
+        }
         binding.appsDone.setOnClickListener { dismiss() }
         binding.appSearch.doAfterTextChanged { text ->
             render(text?.toString().orEmpty())
@@ -149,7 +168,7 @@ class AppPickerDialogFragment : BottomSheetDialogFragment() {
             // PackageManager.getInstalledApplications и getApplicationIcon — тяжёлые:
             // на сотне приложений главный поток заметно подвисал.
             val loaded = withContext(Dispatchers.IO) {
-                readInstalledApps(appContext, selectionSnapshot)
+                readInstalledApps(appContext, selectionSnapshot, includeSystem)
             }
             if (_binding == null) return@launch
             allEntries = loaded.entries
@@ -160,6 +179,7 @@ class AppPickerDialogFragment : BottomSheetDialogFragment() {
             binding.appsProgress.isVisible = false
             binding.appsList.isVisible = true
             updatePresetChips()
+            updateSelectedChip()
             render(binding.appSearch.text?.toString().orEmpty())
         }
     }
@@ -173,9 +193,15 @@ class AppPickerDialogFragment : BottomSheetDialogFragment() {
     /**
      * Читает установленные приложения в фоне. В список попадают приложения с
      * ярлыком (то, что пользователь узнаёт) и уже выбранные пакеты — даже если
-     * у них нет ярлыка (например, отдельный пакет Gemini).
+     * у них нет ярлыка (например, отдельный пакет Gemini). С включённым
+     * [includeSystem] («Системные») в список попадают и пакеты без ярлыка:
+     * фоновые сервисы, которым тоже может понадобиться туннель.
      */
-    private fun readInstalledApps(context: Context, selectedPackages: Set<String>): LoadedApps {
+    private fun readInstalledApps(
+        context: Context,
+        selectedPackages: Set<String>,
+        includeSystem: Boolean
+    ): LoadedApps {
         val pm = context.packageManager
         val defaultIcon = try {
             pm.defaultActivityIcon
@@ -198,7 +224,7 @@ class AppPickerDialogFragment : BottomSheetDialogFragment() {
             } catch (_: Exception) {
                 false
             }
-            if (!hasLauncher && packageName !in selectedPackages) continue
+            if (!includeSystem && !hasLauncher && packageName !in selectedPackages) continue
             val label = try {
                 pm.getApplicationLabel(info).toString()
             } catch (_: Exception) {
@@ -230,6 +256,13 @@ class AppPickerDialogFragment : BottomSheetDialogFragment() {
         render(binding.appSearch.text?.toString().orEmpty())
     }
 
+    /**
+     * Тап по пресету. Решение принимает только [AppPresets.toggle] по текущему
+     * набору [selected]: checkable-чип успевает переключить `isChecked` сам до
+     * вызова этого обработчика, и опираться на его состояние нельзя.
+     * После изменения [selected] состояние чипов пересчитывается с нуля
+     * (см. [updatePresetChips]) — визуально они всегда совпадают с выбором.
+     */
     private fun applyPreset(title: String, packages: List<String>) {
         if (installed.isEmpty()) {
             toast("Список приложений ещё загружается")
@@ -274,10 +307,12 @@ class AppPickerDialogFragment : BottomSheetDialogFragment() {
         if (_binding == null) return
         val q = query.trim().lowercase()
         val filtered = allEntries
-            .filter {
-                q.isEmpty() ||
-                    it.label.lowercase().contains(q) ||
-                    it.packageName.lowercase().contains(q)
+            .filter { entry ->
+                val matchesQuery = q.isEmpty() ||
+                    entry.label.lowercase().contains(q) ||
+                    entry.packageName.lowercase().contains(q)
+                // «Выбранные» — дополнительный фильтр поверх поиска, не вместо него.
+                matchesQuery && (!showOnlySelected || entry.packageName in selected)
             }
             .map { it.copy(selected = it.packageName in selected) }
         adapter.submitList(filtered)
@@ -291,17 +326,41 @@ class AppPickerDialogFragment : BottomSheetDialogFragment() {
         } else {
             "Выбрано приложений: ${selected.size} · через VPN идут только они"
         }
+        updateSelectedChip()
     }
 
-    /** Пресеты без установленных пакетов не должны выглядеть рабочими. */
+    /**
+     * Пресеты без установленных пакетов не должны выглядеть рабочими, а выбранный
+     * пресет — быть в цвете: чип включён ровно тогда, когда отмечены все его
+     * установленные пакеты.
+     */
     private fun updatePresetChips() {
-        binding.chipPresetGoogle.isEnabled =
-            AppPresets.installedOnly(AppPresets.GOOGLE_GEMINI, installed).isNotEmpty()
-        binding.chipPresetAi.isEnabled =
-            AppPresets.installedOnly(AppPresets.AI_APPS, installed).isNotEmpty()
-        binding.chipPresetBrowsers.isEnabled =
-            AppPresets.installedOnly(AppPresets.BROWSERS, installed).isNotEmpty()
+        syncPresetChip(binding.chipPresetGoogle, AppPresets.GOOGLE_GEMINI)
+        syncPresetChip(binding.chipPresetAi, AppPresets.AI_APPS)
+        syncPresetChip(binding.chipPresetBrowsers, AppPresets.BROWSERS)
         binding.chipPresetReset.isEnabled = selected.isNotEmpty()
+        updateSelectedChip()
+    }
+
+    /** Состояние одного пресета: доступность и «включено» считаются из [selected]. */
+    private fun syncPresetChip(chip: Chip, preset: List<String>) {
+        val available = AppPresets.installedOnly(preset, installed)
+        chip.isEnabled = available.isNotEmpty()
+        chip.isChecked = available.isNotEmpty() && available.all { it in selected }
+    }
+
+    /**
+     * Фильтр «Выбранные»: подпись со счётчиком, а при пустом выборе чип гаснет,
+     * чтобы список не пропадал в пустоту.
+     */
+    private fun updateSelectedChip() {
+        if (_binding == null) return
+        binding.chipFilterSelected.text = "Выбранные · ${selected.size}"
+        binding.chipFilterSelected.isEnabled = selected.isNotEmpty()
+        if (selected.isEmpty() && showOnlySelected) {
+            showOnlySelected = false
+            binding.chipFilterSelected.isChecked = false
+        }
     }
 
     private fun toast(text: String) {

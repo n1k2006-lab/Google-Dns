@@ -186,13 +186,28 @@ for chip in ("chipDelay5", "chipDelay15", "chipDelay30", "chipDelay60"):
 assert "getMonitorStopDelaySec" in settings_code, "Настройки не читают задержку автоотключения"
 assert "setMonitorStopDelaySec" in settings_code, "Настройки не сохраняют задержку автоотключения"
 
-# Кнопка «Разрешения» работает всегда, а не только при первом запуске.
-assert "@+id/permissionsButton" in settings_layout, "Нет кнопки «Разрешения»"
-assert "showPermissionsDialog()" in settings_code, "Кнопка «Разрешения» не обрабатывается"
+# Разрешения — кликабельные строки в карточке «Система» с цветными плашками статуса:
+# диалог-список «Разрешения» больше не нужен.
 assert "ACTION_ACCESSIBILITY_SETTINGS" in settings_code, "Нет перехода в Спецвозможности"
 assert "ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS" in helper_code, \
     "Нет перехода в настройки батареи"
-assert "@+id/permissionsStatus" in settings_layout, "Нет статуса разрешений"
+assert "ACTION_APPLICATION_DETAILS_SETTINGS" in settings_code, \
+    "Нет перехода в системные настройки приложения"
+for row_id in ("permissionAccessibilityRow", "permissionVpnRow",
+               "permissionBatteryRow", "permissionAboutRow"):
+    assert f"@+id/{row_id}" in settings_layout, f"Нет кликабельной строки {row_id}"
+    assert f"binding.{row_id}.setOnClickListener" in settings_code, \
+        f"Строка {row_id} не обрабатывает клик"
+for pill_id in ("accessibilityStatus", "vpnStatus", "batteryStatus"):
+    assert f"@+id/{pill_id}" in settings_layout, f"Нет плашки статуса {pill_id}"
+assert 'android:background="?attr/selectableItemBackground"' in settings_layout, \
+    "Строки разрешений должны быть кликабельными (ripple)"
+assert "setStatusPill(" in settings_code, \
+    "Плашки статусов должны окрашиваться из ресурсов цветов"
+assert 'Не требуется' in settings_code and 'R.color.state_starting_container' in settings_code, \
+    "Плашки: «Не требуется» для exclude и жёлтая «Ограничена» для батареи"
+assert "showPermissionsDialog()" not in settings_code, \
+    "Диалог-список «Разрешения» заменён кликабельными строками"
 
 # --- Экран серверов вместо AlertDialog ---
 assert "RecyclerView" in servers_layout, "Список серверов должен быть RecyclerView"
@@ -453,8 +468,24 @@ for view_id in (
     "notificationStyleHint",
     "pinNodeCheckBox",
     "adBlockCheckBox",
-    "permissionsStatus",
-    "permissionsButton",
+    "themeGroup",
+    "chipThemeSystem",
+    "chipThemeLight",
+    "chipThemeDark",
+    "dynamicColorsSwitch",
+    "subscriptionCard",
+    "optionsCard",
+    "notificationCard",
+    "stopModeSection",
+    "monitorDelayHint",
+    "engineOnlyHint",
+    "permissionAccessibilityRow",
+    "permissionVpnRow",
+    "permissionBatteryRow",
+    "permissionAboutRow",
+    "accessibilityStatus",
+    "vpnStatus",
+    "batteryStatus",
     "backupButton",
     "logsButton",
 ):
@@ -1019,8 +1050,8 @@ assert settings_code.count("MaterialAlertDialogBuilder(") >= 4, \
 assert "private fun dialogContent(" in settings_code, \
     "Кастомные View диалогов (JSON и логи) не обёрнуты в контейнер с отступами"
 assert "dialogContent(input)" in settings_code and \
-    "dialogContent(scroll, logHeight)" in settings_code, \
-    "Контейнер с отступами не применён к EditText и логам"
+    "dialogContent(content, logHeight)" in settings_code, \
+    "Контейнер с отступами не применён к EditText и логам (панель + прокрутка)"
 assert "colorSurfaceContainerHigh" in settings_code, \
     "У блока логов нет мягкого фона (?attr/colorSurfaceContainerHigh)"
 assert "Typeface.MONOSPACE" in settings_code and \
@@ -1313,7 +1344,7 @@ assert 'android:layout_marginTop="6dp"' in stop_hint_element, \
     "Отступ подсказки режима — 6dp"
 
 # CheckBox заменены на MaterialSwitch, id сохранены.
-for switch_id in ("adBlockCheckBox", "pinNodeCheckBox"):
+for switch_id in ("adBlockCheckBox", "pinNodeCheckBox", "dynamicColorsSwitch"):
     assert_element_tag(
         settings_layout, switch_id,
         "com.google.android.material.materialswitch.MaterialSwitch",
@@ -1323,7 +1354,7 @@ assert "com.google.android.material.checkbox.MaterialCheckBox" not in settings_l
     "Галочки в настройках должны быть заменены MaterialSwitch"
 assert settings_layout.count(
     "com.google.android.material.materialswitch.MaterialSwitch"
-) == 2, "Ровно два нативных переключателя — закрепление сервера и блокировка рекламы"
+) == 3, "Три нативных переключателя — закрепление, реклама и Material You"
 assert "com.google.android.material.divider.MaterialDivider" in settings_layout, \
     "Между строками переключателей нужен MaterialDivider"
 for switch_attr in ('android:minHeight="48dp"', 'android:textSize="14sp"'):
@@ -1346,7 +1377,6 @@ assert 'android:textSize="13sp"' in settings_layout, "Поле подписок 
 for button_id, icon in (
     ("pickAppsButton", "@drawable/ic_apps"),
     ("pasteButton", "@drawable/ic_content_paste"),
-    ("permissionsButton", "@drawable/ic_security"),
     ("backupButton", "@drawable/ic_backup"),
     ("logsButton", "@drawable/ic_article"),
 ):
@@ -1468,6 +1498,74 @@ assert "colorSurfaceContainer" in app_adapter_code and \
 
 # Локальные настройки VS Code не должны попадать в git status.
 assert ".vscode/" in read_text(".gitignore"), "В .gitignore нет .vscode/"
+
+# --- Оформление: тема приложения и Material You ---
+app_code = read_text(f"{BASE}/App.kt")
+theme_code = read_text(f"{BASE}/AppThemeMode.kt")
+assert "object AppThemeMode" in theme_code, "Нет чистой модели темы AppThemeMode"
+for const in ('const val SYSTEM = "system"', 'const val LIGHT = "light"',
+              'const val DARK = "dark"'):
+    assert const in theme_code, f"В AppThemeMode нет {const}"
+assert "const val DEFAULT = SYSTEM" in theme_code, "Тема по умолчанию — системная"
+assert "fun normalize(raw: String?): String" in theme_code, \
+    "Неизвестная тема должна нормализоваться в системную"
+assert "fun applyNightMode(" in app_code and "applyNightMode(this)" in app_code, \
+    "Тема не применяется при старте приложения"
+for night_mode in ("AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM",
+                   "AppCompatDelegate.MODE_NIGHT_NO",
+                   "AppCompatDelegate.MODE_NIGHT_YES"):
+    assert night_mode in app_code, f"Нет режима ночной темы {night_mode}"
+assert "KEY_THEME_MODE" in prefs_code and "KEY_DYNAMIC_COLORS" in prefs_code, \
+    "Prefs не хранит тему и динамические цвета"
+assert "fun getThemeMode(" in prefs_code and "fun setThemeMode(" in prefs_code, \
+    "Prefs не читает/не сохраняет тему"
+assert "fun isDynamicColorsEnabled(" in prefs_code and \
+    "fun setDynamicColorsEnabled(" in prefs_code, \
+    "Prefs не читает/не сохраняет динамические цвета"
+assert "DynamicColors.isDynamicColorAvailable()" in settings_code, \
+    "Переключатель Material You не проверяет доступность"
+assert "DynamicColors.applyToActivityIfAvailable(" in main_code, \
+    "Material You не применяется в MainActivity"
+assert "private fun setupThemeSelector()" in settings_code, \
+    "Нет выбора темы в настройках"
+assert "private fun setupDynamicColors()" in settings_code, \
+    "Нет переключателя динамических цветов"
+for theme_chip in ("chipThemeSystem", "chipThemeLight", "chipThemeDark"):
+    assert f"@+id/{theme_chip}" in settings_layout, f"Нет чипа темы {theme_chip}"
+    assert f"R.id.{theme_chip}" in settings_code, f"{theme_chip} не обрабатывается"
+assert '"theme_mode"' in settings_code and '"dynamic_colors"' in settings_code, \
+    "Экспорт/импорт бэкапа не сохраняет тему и динамические цвета"
+
+# --- Контекстная доступность настроек ---
+assert "private fun updateContextualAvailability()" in settings_code, \
+    "Нет переключения доступности настроек под режим"
+for card in ("subscriptionCard", "optionsCard", "notificationCard", "stopModeSection"):
+    assert f"binding.{card}.isVisible = !v2ray" in settings_code, \
+        f"В режиме v2rayNG блок {card} должен скрываться"
+assert "binding.engineOnlyHint.isVisible = v2ray" in settings_code, \
+    "В v2rayNG нужен короткий поясняющий текст вместо скрытых блоков"
+assert "binding.monitorDelayGroup.isEnabled = !exclude" in settings_code and \
+    "binding.monitorDelayGroup.alpha = if (exclude) 0.5f else 1f" in settings_code, \
+    "В exclude чипы задержки автоотключения должны гаснуть"
+assert "Не используется в режиме «Весь телефон, кроме выбранных»" in settings_code, \
+    "Нет пояснения, почему задержка не работает в exclude"
+
+# --- Логи: маскировка секретов, очистка и просмотрщик ---
+log_sharing_code = read_text(f"{BASE}/LogSharing.kt")
+assert "fun redactSecrets(text: String): String" in log_sharing_code, \
+    "Нет маскировки секретов в логах"
+assert "redact: Boolean = true" in log_sharing_code, \
+    "Маскировка должна быть включена по умолчанию"
+for marker in ("vless", "trojan", "hysteria2", "[UUID]", "pbk"):
+    assert marker in log_sharing_code, f"redactSecrets не покрывает {marker}"
+assert "fun clear()" in read_text(f"{BASE}/AppLog.kt"), "Нет очистки логов в AppLog"
+assert "AppLog.clear()" in settings_code, "Кнопка «Очистить» не чистит логи"
+assert "highlightLog(" in settings_code and "filterSevereOnly(" in settings_code, \
+    "Просмотрщик логов без подсветки уровней и фильтра ошибок"
+assert "scroll.fullScroll(View.FOCUS_DOWN)" in settings_code, \
+    "Лог должен открываться на последних строках"
+assert "Только ошибки и предупреждения" in settings_code, "Нет фильтра «только ошибки»"
+
 
 print("OK: вкладки (главная/серверы/настройки), список серверов, режимы, шторка, "
       "Edge-to-Edge, ночная палитра, M3-диалоги, сегментированные настройки и хаптика "

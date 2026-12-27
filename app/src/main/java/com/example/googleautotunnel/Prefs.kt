@@ -27,6 +27,12 @@ object Prefs {
      */
     const val KEY_NOTIFICATION_STYLE = "notification_style"
 
+    /** Тема приложения: `system` (по умолчанию) / `light` / `dark` (см. [AppThemeMode]). */
+    const val KEY_THEME_MODE = "theme_mode"
+
+    /** Динамические цвета Material You: по умолчанию выключены (см. [isDynamicColorsEnabled]). */
+    const val KEY_DYNAMIC_COLORS = "dynamic_colors"
+
     /** Пресеты задержки автоотключения VPN после ухода из целевого приложения. */
     val MONITOR_STOP_DELAY_SEC_PRESETS = intArrayOf(5, 15, 30, 60)
 
@@ -117,6 +123,33 @@ object Prefs {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         if (prefs.getString(KEY_NOTIFICATION_STYLE, null) == normalized) return
         prefs.edit().putString(KEY_NOTIFICATION_STYLE, normalized).apply()
+    }
+
+    /** Тема приложения из prefs; неизвестное значение сводится к системной теме. */
+    fun getThemeMode(context: Context): String = AppThemeMode.normalize(
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_THEME_MODE, AppThemeMode.DEFAULT)
+    )
+
+    fun setThemeMode(context: Context, mode: String) {
+        val normalized = AppThemeMode.normalize(mode)
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        if (prefs.getString(KEY_THEME_MODE, null) == normalized) return
+        prefs.edit().putString(KEY_THEME_MODE, normalized).apply()
+    }
+
+    /**
+     * Динамические цвета Material You. По умолчанию выключены: палитра из обоев
+     * меняет весь интерфейс, и включать её без ведома пользователя нельзя.
+     */
+    fun isDynamicColorsEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_DYNAMIC_COLORS, false)
+
+    fun setDynamicColorsEnabled(context: Context, enabled: Boolean) {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_DYNAMIC_COLORS, false) == enabled) return
+        prefs.edit().putBoolean(KEY_DYNAMIC_COLORS, enabled).apply()
     }
 
     /** Ближайший допустимый пресет задержки (5/15/30/60 секунд). */

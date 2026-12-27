@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -13,20 +14,31 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.ColorRes
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.isVisible
 import androidx.core.widget.doAfterTextChanged
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.setFragmentResultListener
 import com.example.googleautotunnel.databinding.FragmentSettingsBinding
+import com.google.android.material.checkbox.MaterialCheckBox
+import com.google.android.material.chip.Chip
+import com.google.android.material.color.DynamicColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
 import com.google.android.material.textfield.TextInputEditText
@@ -118,11 +130,14 @@ class SettingsFragment : Fragment(), TabScrollable {
         setupStopModeSelector()
         setupMonitorDelaySelector()
         setupNotificationStyleSelector()
+        setupThemeSelector()
         setupListeners()
 
         updateAppsSummary()
         updateSubscriptionSummary()
         updatePermissionsStatus()
+        // Скрываем блоки, которые не работают в выбранном движке/режиме Split.
+        updateContextualAvailability()
     }
 
     override fun onPause() {
@@ -137,6 +152,7 @@ class SettingsFragment : Fragment(), TabScrollable {
         super.onResume()
         // Разрешения могли выдать в системных настройках, пока экран был неактивен.
         updatePermissionsStatus()
+        updateContextualAvailability()
     }
 
     /**
@@ -157,6 +173,7 @@ class SettingsFragment : Fragment(), TabScrollable {
             return
         }
         updatePermissionsStatus()
+        updateContextualAvailability()
         updateSubscriptionSummary()
         val saved = Prefs.getProxyUri(requireContext())
         if (saved != binding.proxyInput.text?.toString().orEmpty()) {
@@ -201,6 +218,8 @@ class SettingsFragment : Fragment(), TabScrollable {
                 if (checkedId == R.id.rbV2rayNg) Prefs.MODE_V2RAYNG else Prefs.MODE_BUILTIN
             )
             // Движок подхватывается при следующем запуске VPN: TUN пересобирать не нужно.
+            // Блоки, которые в v2rayNG не используются, сразу скрываются.
+            updateContextualAvailability()
         }
     }
 
@@ -225,6 +244,10 @@ class SettingsFragment : Fragment(), TabScrollable {
                 if (checkedId == R.id.rbSplitExclude) SplitMode.EXCLUDE else SplitMode.INCLUDE
             )
             updateAppsSummary()
+            // В exclude монитор не управляет туннелем, а Спецвозможности не нужны:
+            // пояснение под чипами и плашка разрешений меняются вместе с режимом.
+            updateContextualAvailability()
+            updatePermissionsStatus()
             promptApplyRestart()
         }
     }
@@ -360,10 +383,109 @@ class SettingsFragment : Fragment(), TabScrollable {
         }
     }
 
+    /**
+     * Тема: «Системная» / «Светлая» / «Тёмная». Значение сохраняется сразу, а ночной
+     * режим применяется через [applyNightMode]: AppCompat сам пересоздаёт экраны,
+     * поэтому вручную `recreate()` здесь не нужен.
+     */
+    private fun setupThemeSelector() {
+        syncThemeChips()
+        binding.themeGroup.setOnCheckedStateChangeListener { _, checkedIds ->
+            if (suppressListeners) return@setOnCheckedStateChangeListener
+            val mode = when (checkedIds.firstOrNull()) {
+                R.id.chipThemeLight -> AppThemeMode.LIGHT
+                R.id.chipThemeDark -> AppThemeMode.DARK
+                else -> AppThemeMode.SYSTEM
+            }
+            TunnelUi.hapticTap(binding.themeGroup)
+            Prefs.setThemeMode(requireContext(), mode)
+            applyNightMode(requireContext())
+        }
+        setupDynamicColors()
+    }
+
+    /** Показывает в группе тему из prefs (старт экрана и импорт бэкапа). */
+    private fun syncThemeChips() {
+        val id = when (AppThemeMode.normalize(Prefs.getThemeMode(requireContext()))) {
+            AppThemeMode.LIGHT -> R.id.chipThemeLight
+            AppThemeMode.DARK -> R.id.chipThemeDark
+            else -> R.id.chipThemeSystem
+        }
+        binding.themeGroup.check(id)
+    }
+
+    /**
+     * Material You: переключатель показываем только там, где динамические цвета реально
+     * доступны (Android 12+). Включение пересоздаёт Activity — палитра применяется в
+     * `MainActivity.onCreate` до `setContentView`, иначе цвета не подхватятся.
+     */
+    private fun setupDynamicColors() {
+        val available = DynamicColors.isDynamicColorAvailable()
+        binding.dynamicColorsSwitch.isVisible = available
+        binding.dynamicColorsHint.isVisible = available
+        binding.dynamicColorsSwitch.isChecked = Prefs.isDynamicColorsEnabled(requireContext())
+        binding.dynamicColorsSwitch.setOnCheckedChangeListener { buttonView, checked ->
+            if (suppressListeners) return@setOnCheckedChangeListener
+            TunnelUi.hapticTap(buttonView)
+            Prefs.setDynamicColorsEnabled(requireContext(), checked)
+            activity?.recreate()
+        }
+    }
+
+    /**
+     * Контекстная доступность настроек.
+     *
+     * Внешний движок v2rayNG сам держит подписки, DNS и уведомление, а экран
+     * продолжал показывать их «настройками» — пользователь менял то, что ни на что
+     * не влияет. В режиме `exclude` ([MonitorDecision]) монитор приложений не
+     * управляет туннелем, поэтому задержка автоотключения не работает: чипы гасим
+     * и объясняем почему.
+     */
+    private fun updateContextualAvailability() {
+        if (_binding == null) return
+        val v2ray = Prefs.getMode(requireContext()) == Prefs.MODE_V2RAYNG
+        binding.subscriptionCard.isVisible = !v2ray
+        binding.optionsCard.isVisible = !v2ray
+        binding.notificationCard.isVisible = !v2ray
+        binding.stopModeSection.isVisible = !v2ray
+        binding.engineOnlyHint.isVisible = v2ray
+
+        val exclude = SplitMode.isExclude(Prefs.getSplitMode(requireContext()))
+        binding.monitorDelayGroup.isEnabled = !exclude
+        binding.monitorDelayGroup.alpha = if (exclude) 0.5f else 1f
+        binding.monitorDelayHint.text = if (exclude) {
+            "Не используется в режиме «Весь телефон, кроме выбранных»"
+        } else {
+            "Выключать VPN после ухода из приложения:"
+        }
+    }
+
     private fun setupListeners() {
         binding.pickAppsButton.setOnClickListener { openAppPicker() }
         binding.pasteButton.setOnClickListener { pasteFromClipboard() }
-        binding.permissionsButton.setOnClickListener { showPermissionsDialog() }
+        // Разрешения — кликом по строке, без диалога-списка: сразу видно статус
+        // и сразу открывается нужный системный экран.
+        binding.permissionAccessibilityRow.setOnClickListener {
+            TunnelUi.hapticTap(it)
+            // В exclude Спецвозможности не требуются, но открыть настройки не мешаем.
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
+        binding.permissionVpnRow.setOnClickListener {
+            TunnelUi.hapticTap(it)
+            requestVpnPermission()
+        }
+        binding.permissionBatteryRow.setOnClickListener {
+            TunnelUi.hapticTap(it)
+            TunnelUi.openBatteryOptimizationSettings(requireContext())
+        }
+        binding.permissionAboutRow.setOnClickListener {
+            TunnelUi.hapticTap(it)
+            startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.parse("package:${requireContext().packageName}")
+                }
+            )
+        }
         binding.backupButton.setOnClickListener { showBackupDialog() }
         binding.logsButton.setOnClickListener { shareLogs() }
 
@@ -506,17 +628,86 @@ class SettingsFragment : Fragment(), TabScrollable {
             "Подписок: ${sources.size} · узлов в кэше проверок: ${cache.size}$fetched"
     }
 
+    /**
+     * Разрешения прямо в карточке «Система»: у каждой строки — цветная плашка статуса.
+     *
+     * В режиме `exclude` Спецвозможности не используются ([MonitorDecision]), поэтому
+     * плашка нейтральная («Не требуется»), а не красная: пугать тем, что и так не
+     * нужно, нельзя.
+     */
     private fun updatePermissionsStatus() {
         if (_binding == null || !isAdded) return
         val context = requireContext()
-        val accessibility =
-            if (TunnelUi.isAccessibilityEnabled(context)) "ВКЛ" else "ВЫКЛ"
-        val vpn = if (TunnelUi.isVpnPermissionGranted(context)) "ВЫДАНО" else "НЕТ"
-        val battery =
-            if (TunnelUi.isBatteryOptimizationIgnored(context)) "не ограничена" else "ограничена"
-        binding.permissionsStatus.text =
-            "Спецвозможности: $accessibility · VPN-разрешение: $vpn\n" +
-                "Оптимизация батареи: $battery"
+        val exclude = SplitMode.isExclude(Prefs.getSplitMode(context))
+        val accessibilityOn = TunnelUi.isAccessibilityEnabled(context)
+        when {
+            exclude -> setStatusPill(
+                binding.accessibilityStatus,
+                "Не требуется",
+                R.color.state_stopped_container,
+                R.color.state_stopped
+            )
+            accessibilityOn -> setStatusPill(
+                binding.accessibilityStatus,
+                "Включено",
+                R.color.state_running_container,
+                R.color.state_running
+            )
+            else -> setStatusPill(
+                binding.accessibilityStatus,
+                "Выключено",
+                R.color.state_blocked_container,
+                R.color.state_blocked
+            )
+        }
+        if (TunnelUi.isVpnPermissionGranted(context)) {
+            setStatusPill(
+                binding.vpnStatus,
+                "Выдано",
+                R.color.state_running_container,
+                R.color.state_running
+            )
+        } else {
+            setStatusPill(
+                binding.vpnStatus,
+                "Не выдано",
+                R.color.state_blocked_container,
+                R.color.state_blocked
+            )
+        }
+        if (TunnelUi.isBatteryOptimizationIgnored(context)) {
+            setStatusPill(
+                binding.batteryStatus,
+                "Не ограничена",
+                R.color.state_running_container,
+                R.color.state_running
+            )
+        } else {
+            // «Ограничена» — предупреждение, а не ошибка: туннель работает,
+            // но система может его выгрузить.
+            setStatusPill(
+                binding.batteryStatus,
+                "Ограничена",
+                R.color.state_starting_container,
+                R.color.state_starting
+            )
+        }
+    }
+
+    /** Плашка статуса: фон и текст — из ресурсов цветов, ночная тема подхватится сама. */
+    private fun setStatusPill(
+        view: TextView,
+        text: String,
+        @ColorRes containerColor: Int,
+        @ColorRes textColor: Int
+    ) {
+        val context = requireContext()
+        view.text = text
+        ViewCompat.setBackgroundTintList(
+            view,
+            ColorStateList.valueOf(ContextCompat.getColor(context, containerColor))
+        )
+        view.setTextColor(ContextCompat.getColor(context, textColor))
     }
 
     private fun requestVpnPermission() {
@@ -526,32 +717,6 @@ class SettingsFragment : Fragment(), TabScrollable {
         } else {
             toast("VPN-разрешение уже выдано")
         }
-    }
-
-    /** «Разрешения»: Спецвозможности, VPN и батарея доступны в любой момент. */
-    private fun showPermissionsDialog() {
-        val items = arrayOf(
-            "Спецвозможности",
-            "Разрешение VPN",
-            "Оптимизация батареи",
-            "Настройки приложения"
-        )
-        MaterialAlertDialogBuilder(requireContext())
-            .setTitle("Разрешения")
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                    1 -> requestVpnPermission()
-                    2 -> TunnelUi.openBatteryOptimizationSettings(requireContext())
-                    else -> startActivity(
-                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                            data = Uri.parse("package:${requireContext().packageName}")
-                        }
-                    )
-                }
-            }
-            .setNegativeButton("Закрыть", null)
-            .show()
     }
 
     /**
@@ -625,6 +790,10 @@ class SettingsFragment : Fragment(), TabScrollable {
             put("monitor_stop_delay_sec", Prefs.getMonitorStopDelaySec(requireContext()))
             // Стиль уведомления переживает переустановку вместе с остальными настройками.
             put("notification_style", Prefs.getNotificationStyle(requireContext()))
+            // Тема и динамические цвета: без них после импорта экран остался бы
+            // в теме «по умолчанию», хотя пользователь её выбирал.
+            put("theme_mode", Prefs.getThemeMode(requireContext()))
+            put("dynamic_colors", Prefs.isDynamicColorsEnabled(requireContext()))
         }
     }
 
@@ -833,6 +1002,26 @@ class SettingsFragment : Fragment(), TabScrollable {
                     )
                 }
             }
+            // Тема и Material You: старый бэкап этих полей не содержит — тогда текущие
+            // настройки не сбрасываются.
+            if (obj.has("theme_mode")) {
+                Prefs.setThemeMode(
+                    requireContext(),
+                    obj.optString("theme_mode", AppThemeMode.DEFAULT)
+                )
+                syncThemeChips()
+                applyNightMode(requireContext())
+            }
+            if (obj.has("dynamic_colors")) {
+                Prefs.setDynamicColorsEnabled(
+                    requireContext(),
+                    obj.optBoolean("dynamic_colors", false)
+                )
+                binding.dynamicColorsSwitch.isChecked =
+                    Prefs.isDynamicColorsEnabled(requireContext())
+            }
+            // Движок и Split-режим могли прийти из бэкапа: пересчитываем видимость блоков.
+            updateContextualAvailability()
             // Конфиг собран из старых настроек — пересоберём его при следующем запуске.
             java.io.File(requireContext().filesDir, TunnelVpnService.CACHE_FILE_NAME).delete()
             updateSubscriptionSummary()
@@ -868,12 +1057,14 @@ class SettingsFragment : Fragment(), TabScrollable {
             return
         }
 
-        val prepared = LogSharing.prepare(dump, buildLogHeader())
+        val header = buildLogHeader()
+        val prepared = LogSharing.prepare(dump, header)
+        // Тело без шапки: в режиме «только ошибки» шапка остаётся на месте.
+        val body = prepared.text.removePrefix(header)
 
         val density = resources.displayMetrics.density
         val innerPadding = (12 * density).toInt()
         val textView = TextView(requireContext()).apply {
-            text = prepared.text
             typeface = Typeface.MONOSPACE
             textSize = 11f
             // Выделение текста сохранено: лог можно скопировать вручную.
@@ -892,6 +1083,54 @@ class SettingsFragment : Fragment(), TabScrollable {
             }
         }
         val scroll = ScrollView(requireContext()).apply { addView(textView) }
+
+        /**
+         * Перерисовка лога: подсветка уровней и переход в самый низ, чтобы свежие
+         * события (и ошибки) были видны сразу после открытия диалога.
+         */
+        fun renderLog(errorsOnly: Boolean) {
+            val text = if (errorsOnly) filterSevereOnly(body) else body
+            textView.text = highlightLog(header + text)
+            scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        }
+        renderLog(errorsOnly = false)
+
+        val errorsOnlyBox = MaterialCheckBox(requireContext()).apply {
+            text = "Только ошибки и предупреждения"
+            textSize = 12f
+            setOnCheckedChangeListener { _, checked -> renderLog(checked) }
+        }
+        val clearChip = Chip(requireContext()).apply {
+            text = "Очистить"
+            isCheckable = false
+            isClickable = true
+            setOnClickListener { }
+        }
+        val panel = LinearLayout(requireContext()).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(
+                errorsOnlyBox,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            addView(clearChip, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ))
+        }
+        val content = LinearLayout(requireContext()).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(panel)
+            addView(
+                scroll,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    0,
+                    1f
+                )
+            )
+        }
+
         val sizeNote = if (prepared.truncated) {
             "показаны последние строки (всего ${prepared.totalChars} символов)"
         } else {
@@ -900,9 +1139,10 @@ class SettingsFragment : Fragment(), TabScrollable {
         // Блок лога — не выше половины экрана, иначе кнопки диалога уезжают вниз.
         val logHeight = (resources.displayMetrics.heightPixels * 0.45f).toInt()
 
-        MaterialAlertDialogBuilder(requireContext())
+        val dialog = MaterialAlertDialogBuilder(requireContext())
             .setTitle("Логи: $sizeNote")
-            .setView(dialogContent(scroll, logHeight))
+            .setView(dialogContent(content, logHeight))
+            // «Поделиться» и «Копировать» отдают уже очищенный текст (LogSharing.prepare).
             .setPositiveButton("Поделиться") { _, _ -> shareLogText(prepared.text) }
             .setNeutralButton("Копировать") { _, _ ->
                 if (copyLogsToClipboard(prepared.text)) {
@@ -910,8 +1150,48 @@ class SettingsFragment : Fragment(), TabScrollable {
                 }
             }
             .setNegativeButton("Закрыть", null)
-            .show()
+            .create()
+
+        clearChip.setOnClickListener {
+            // Чистим и буфер, и файлы: иначе следующий «Поделиться» показал бы старый лог.
+            AppLog.clear()
+            dialog.dismiss()
+            toast("Логи очищены")
+        }
+        dialog.show()
     }
+
+    /**
+     * Подсветка уровней: строки с ` E/` — красным, с ` W/` — жёлтым, остальные —
+     * обычным цветом текста темы. Ошибку видно сразу, без чтения всего лога.
+     */
+    private fun highlightLog(text: String): CharSequence {
+        val defaultColor = themeColor(com.google.android.material.R.attr.colorOnSurface, 0)
+        val errorColor = ContextCompat.getColor(requireContext(), R.color.state_blocked)
+        val warnColor = ContextCompat.getColor(requireContext(), R.color.state_starting)
+        val builder = SpannableStringBuilder()
+        for (line in text.split('\n')) {
+            val start = builder.length
+            builder.append(line).append('\n')
+            val color = when {
+                line.contains(" E/") -> errorColor
+                line.contains(" W/") -> warnColor
+                else -> defaultColor
+            }
+            builder.setSpan(
+                ForegroundColorSpan(color),
+                start,
+                builder.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
+        return builder
+    }
+
+    /** Оставляет только ошибки и предупреждения — для фильтра в диалоге логов. */
+    private fun filterSevereOnly(text: String): String = text.lines()
+        .filter { it.contains(" E/") || it.contains(" W/") }
+        .joinToString("\n")
 
     /** Шапка лога: версия, Android, модель, состояние туннеля. */
     private fun buildLogHeader(): String = buildString {

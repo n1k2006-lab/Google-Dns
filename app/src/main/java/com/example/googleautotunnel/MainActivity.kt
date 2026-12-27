@@ -14,6 +14,7 @@ import androidx.core.view.updatePadding
 import androidx.fragment.app.FragmentTransaction
 import androidx.fragment.app.commit
 import com.example.googleautotunnel.databinding.ActivityMainBinding
+import com.google.android.material.color.DynamicColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
 
@@ -31,6 +32,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Material You: палитра из обоев. Применяется до setContentView, только если
+        // пользователь включил её сам и Android 12+ умеет динамические цвета.
+        if (Prefs.isDynamicColorsEnabled(this) && DynamicColors.isDynamicColorAvailable()) {
+            DynamicColors.applyToActivityIfAvailable(this)
+        }
         // Edge-to-Edge: контент уходит под статус-бар и полосу навигации,
         // а отступы расставляет applySystemBarInsets() по реальным инсетам.
         enableEdgeToEdge()

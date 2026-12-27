@@ -79,6 +79,30 @@ object AppLog {
         return synchronized(buffer) { buffer.joinToString("\n") }
     }
 
+    /**
+     * Полная очистка логов: кольцевой буфер и оба файла (текущий и предыдущий).
+     *
+     * Перед удалением дожидаемся очереди записи — иначе последняя строка успела бы
+     * лечь в файл уже после очистки. Пустой файл создаём сразу: следующий [dump]
+     * увидит его размер 0 и вернёт пустой буфер вместо «файла нет».
+     */
+    fun clear() {
+        synchronized(buffer) { buffer.clear() }
+        try {
+            fileExecutor.submit {}.get(500L, TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
+        }
+        val file = logFile ?: return
+        synchronized(fileLock) {
+            try {
+                file.delete()
+                File(file.parentFile, OLD_FILE_NAME).delete()
+                file.createNewFile()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     private fun write(priority: Int, tag: String, message: String, tr: Throwable?) {
         Log.println(priority, tag, message)
         val stamp = synchronized(timeFormat) { timeFormat.format(Date()) }
