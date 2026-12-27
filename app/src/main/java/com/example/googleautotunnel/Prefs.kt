@@ -13,6 +13,12 @@ object Prefs {
      * (по умолчанию), `exclude` — весь телефон, кроме выбранных (см. [SplitMode]).
      */
     const val KEY_SPLIT_MODE = "split_mode"
+
+    /**
+     * Обход локальных доменов (`.ru`, `.by`, `.su`, `.xn--p1ai`) в режиме `exclude`:
+     * по умолчанию включён — локальные банки и госсервисы не должны тормозить через VPN.
+     */
+    const val KEY_BYPASS_LOCAL_DOMAINS = "bypass_local_domains"
     private const val KEY_PROXY_URI = "proxy_uri"
     private const val KEY_FORCE_REFRESH = "force_refresh"
     private const val KEY_LAST_FETCH = "last_fetch_time"
@@ -91,6 +97,20 @@ object Prefs {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         if (prefs.getString(KEY_SPLIT_MODE, null) == normalized) return
         prefs.edit().putString(KEY_SPLIT_MODE, normalized).apply()
+    }
+
+    /**
+     * Обход локальных доменов (`.ru`, `.by`, `.su`, `.xn--p1ai`) в режиме `exclude`.
+     * По умолчанию включён: без него локальные банки и госсервисы идут через VPN.
+     */
+    fun isBypassLocalDomains(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_BYPASS_LOCAL_DOMAINS, true)
+
+    fun setBypassLocalDomains(context: Context, enabled: Boolean) {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_BYPASS_LOCAL_DOMAINS, true) == enabled) return
+        prefs.edit().putBoolean(KEY_BYPASS_LOCAL_DOMAINS, enabled).apply()
     }
 
     /**

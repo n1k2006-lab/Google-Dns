@@ -453,9 +453,16 @@ for view_id in (
     "rbSplitExclude",
     "appsSummary",
     "pickAppsButton",
+    "bypassLocalDomainsSwitch",
+    "bypassLocalDomainsHint",
     "proxyInput",
+    "proxyInputLayout",
+    "sourcesListContainer",
+    "sourcesActionsRow",
     "subscriptionSummary",
     "pasteButton",
+    "addSourceButton",
+    "toggleRawSourcesButton",
     "stopModeGroup",
     "rbStopScreenOff",
     "rbStopIdle",
@@ -585,7 +592,7 @@ assert "fun installedOnly(" in app_presets_code, \
 assert "fun toggle(" in app_presets_code, "Повторный тап по пресету не снимает выбор"
 
 # --- Импорт подписок: буфер обмена, ACTION_SEND и VIEW-схемы ---
-assert "Вставить из буфера" in settings_layout, "Нет кнопки «Вставить из буфера»"
+assert 'android:text="Вставить"' in settings_layout, "Нет кнопки «Вставить»"
 assert "private fun pasteFromClipboard()" in settings_code, "Кнопка буфера не обрабатывается"
 assert "Prefs.addSubscriptionSources(" in settings_code, "Вставка из буфера не сохраняется"
 assert "Prefs.addSubscriptionSources(" in main_code, "Принятая извне подписка не сохраняется"
@@ -817,6 +824,9 @@ for path in (
     "LibboxPlatformAdapter.kt",
     "GeminiScanner.kt",
     "NotificationStyle.kt",
+    "NodeQuotaSelector.kt",
+    "ConfigRoutePatcher.kt",
+    "SubscriptionSourceFormatter.kt",
 ):
     assert os.path.exists(f"{BASE}/{path}"), f"Нет {path}"
 for path in (
@@ -837,6 +847,9 @@ for path in (
     "GeminiScannerTest.kt",
     "NotificationStyleTest.kt",
     "ServerAdapterTest.kt",
+    "NodeQuotaSelectorTest.kt",
+    "ConfigRoutePatcherTest.kt",
+    "SubscriptionSourceFormatterTest.kt",
 ):
     assert os.path.exists(f"app/src/test/java/com/example/googleautotunnel/{path}"), \
         f"Нет тестов {path}"
@@ -1344,7 +1357,8 @@ assert 'android:layout_marginTop="6dp"' in stop_hint_element, \
     "Отступ подсказки режима — 6dp"
 
 # CheckBox заменены на MaterialSwitch, id сохранены.
-for switch_id in ("adBlockCheckBox", "pinNodeCheckBox", "dynamicColorsSwitch"):
+for switch_id in ("adBlockCheckBox", "pinNodeCheckBox", "dynamicColorsSwitch",
+                  "bypassLocalDomainsSwitch"):
     assert_element_tag(
         settings_layout, switch_id,
         "com.google.android.material.materialswitch.MaterialSwitch",
@@ -1354,7 +1368,7 @@ assert "com.google.android.material.checkbox.MaterialCheckBox" not in settings_l
     "Галочки в настройках должны быть заменены MaterialSwitch"
 assert settings_layout.count(
     "com.google.android.material.materialswitch.MaterialSwitch"
-) == 3, "Три нативных переключателя — закрепление, реклама и Material You"
+) == 4, "Четыре нативных переключателя — закрепление, реклама, Material You и локальные сайты"
 assert "com.google.android.material.divider.MaterialDivider" in settings_layout, \
     "Между строками переключателей нужен MaterialDivider"
 for switch_attr in ('android:minHeight="48dp"', 'android:textSize="14sp"'):
@@ -1425,7 +1439,7 @@ assert "syncModeButtons()" in import_backup_body, \
     "Импорт бэкапа не синхронизирует переключатель движка"
 
 # Тактильный отклик у нативных переключателей.
-for switch_name in ("adBlockCheckBox", "pinNodeCheckBox"):
+for switch_name in ("adBlockCheckBox", "pinNodeCheckBox", "bypassLocalDomainsSwitch"):
     switch_listener = settings_code.split(
         f"binding.{switch_name}.setOnCheckedChangeListener"
     )[1][:400]
@@ -1566,6 +1580,81 @@ assert "scroll.fullScroll(View.FOCUS_DOWN)" in settings_code, \
     "Лог должен открываться на последних строках"
 assert "Только ошибки и предупреждения" in settings_code, "Нет фильтра «только ошибки»"
 
+
+# --- Часть 4: квоты по странам, докачка через прокси, локальные домены и список источников ---
+quota_code = read_text(f"{BASE}/NodeQuotaSelector.kt")
+assert "PER_COUNTRY_QUOTA = 8" in quota_code, "Мягкая квота на страну — 8 узлов"
+assert "fun select(" in quota_code, "Нет чистого отбора узлов по квотам"
+assert "overflow" in quota_code, "Добор overflow по кругу потерян"
+assert "NodeQuotaSelector.select(" in parser_code, "Парсер не применяет квоты по странам"
+assert "directNodes" in parser_code and "regionalNodes" in parser_code, \
+    "Прямые ключи должны собираться отдельно от узлов подписок"
+assert "useLocalProxyFallback: Boolean = false" in parser_code, \
+    "Нет резервной докачки через локальный прокси"
+assert "downloadViaLocalProxy(" in parser_code and \
+    "LocalProxyAuth.authorize(" in parser_code, \
+    "Докачка через локальный прокси не авторизуется"
+assert 'setRequestProperty("Connection", "close")' in parser_code, \
+    "Прокси-соединение должно закрываться после загрузки"
+
+route_code = read_text(f"{BASE}/ConfigRoutePatcher.kt")
+assert 'val LOCAL_DOMAIN_SUFFIXES = listOf(".ru", ".by", ".su", ".xn--p1ai")' in route_code, \
+    "Список локальных суффиксов потерян"
+assert "fun patchLocalDomains(configJson: String, bypassLocalDomains: Boolean): String" in route_code, \
+    "Нет идемпотентной правки локальных доменов"
+assert "ip_is_private" in route_code, \
+    "Правило локальных доменов ставится рядом с ip_is_private"
+assert "ConfigRoutePatcher.patchLocalDomains(" in service, \
+    "Сервис не применяет обход локальных доменов при сборке конфига"
+assert "isBypassLocalDomainsActive()" in service, \
+    "Обход локальных доменов должен зависеть от Split EXCLUDE и галочки"
+
+assert "const val KEY_BYPASS_LOCAL_DOMAINS" in prefs_code, \
+    "В Prefs нет KEY_BYPASS_LOCAL_DOMAINS"
+assert "fun isBypassLocalDomains(" in prefs_code and \
+    "fun setBypassLocalDomains(" in prefs_code, \
+    "Prefs не читает/не сохраняет обход локальных доменов"
+assert "binding.bypassLocalDomainsSwitch.isVisible = !v2ray && exclude" in settings_code, \
+    "Переключатель локальных сайтов виден только во встроенном движке и EXCLUDE"
+assert "setupBypassLocalDomainsSwitch()" in settings_code, \
+    "Нет обработчика переключателя локальных сайтов"
+assert 'put("bypass_local_domains"' in settings_code and \
+    'obj.has("bypass_local_domains")' in settings_code, \
+    "Обход локальных доменов должен попадать в бэкап и восстанавливаться"
+
+assert "const val ACTION_REFRESH_SUBSCRIPTION" in service, \
+    "В TunnelVpnService нет ACTION_REFRESH_SUBSCRIPTION"
+assert "ACTION_REFRESH_SUBSCRIPTION ->" in service, \
+    "ACTION_REFRESH_SUBSCRIPTION не обрабатывается в onStartCommand"
+assert "private fun refreshSubscriptionInBackground()" in service, \
+    "Нет безопасного обновления базы при работающем VPN"
+assert "useLocalProxyFallback = true" in service, \
+    "Обновление базы должно пробовать локальный прокси"
+assert "TunnelVpnService.ACTION_REFRESH_SUBSCRIPTION" in helper_code, \
+    "Кнопка «Обновить базу» не отправляет ACTION_REFRESH_SUBSCRIPTION"
+assert "fun refreshNodeBase(context: Context): Boolean" in helper_code, \
+    "refreshNodeBase должен сообщать, что обновление идёт в фоне"
+assert "if (refreshing) return@setOnClickListener" in servers_code, \
+    "Список серверов нельзя стирать, пока идёт фоновое обновление"
+
+formatter_code = read_text(f"{BASE}/SubscriptionSourceFormatter.kt")
+assert "data class SourceItem(" in formatter_code, "Нет модели строки источника"
+assert "fun format(raw: String): SourceItem" in formatter_code, \
+    "Нет форматирования источника подписки"
+assert "SubscriptionSourceFormatter.format(" in settings_code, \
+    "Список источников не использует SubscriptionSourceFormatter"
+assert "private fun showAddSourceDialog()" in settings_code, \
+    "Нет диалога «Добавить источник»"
+assert "private fun renderSourcesList()" in settings_code, \
+    "Список источников не перерисовывается"
+assert "SubscriptionParser.extractSources(" in settings_code, \
+    "Ручной ввод источника не проверяется парсером"
+assert 'Snackbar.make(binding.root, "Источник удалён"' in settings_code, \
+    "Удаление источника должно предлагать «Отменить»"
+assert 'android:visibility="gone"' in settings_layout, \
+    "Многострочное поле подписок по умолчанию скрыто (список источников)"
+assert "Локальные сайты напрямую" in settings_layout, \
+    "Нет переключателя «Локальные сайты напрямую (.ru, .by)»"
 
 print("OK: вкладки (главная/серверы/настройки), список серверов, режимы, шторка, "
       "Edge-to-Edge, ночная палитра, M3-диалоги, сегментированные настройки и хаптика "

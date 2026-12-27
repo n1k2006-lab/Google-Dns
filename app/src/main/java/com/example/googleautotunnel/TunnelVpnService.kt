@@ -32,6 +32,13 @@ class TunnelVpnService : VpnService() {
          * поэтому быстрые старт/стоп/рестарт не оставляют второй libbox без владельца.
          */
         const val ACTION_RESTART = "com.example.googleautotunnel.RESTART"
+        /**
+         * «Обновить базу» при работающем VPN: подписка скачивается через активный
+         * туннель (при необходимости — через локальный прокси), кэш меняется только
+         * после успеха, и лишь затем туннель перезапускается. Если загрузка упала,
+         * старая база остаётся рабочей.
+         */
+        const val ACTION_REFRESH_SUBSCRIPTION = "com.example.googleautotunnel.REFRESH_SUBSCRIPTION"
         const val ACTION_SWITCH_SERVER = "com.example.googleautotunnel.SWITCH_SERVER"
         const val ACTION_UPDATE_MODE = "com.example.googleautotunnel.UPDATE_MODE"
         /**
@@ -348,6 +355,10 @@ class TunnelVpnService : VpnService() {
             )
             ACTION_STOP -> stopTunnel()
             ACTION_RESTART -> restartTunnel()
+            ACTION_REFRESH_SUBSCRIPTION ->
+                // Без активного туннеля скачивать некуда (и нечем): следующий старт
+                // соберёт конфиг сам, а сервис не держим в памяти зря.
+                if (!isRunning) stopSelf() else refreshSubscriptionInBackground()
             ACTION_SWITCH_SERVER ->
                 switchToNextServer(manual = intent.getBooleanExtra(EXTRA_MANUAL, false))
             ACTION_UPDATE_MODE -> applyStopMode()
@@ -520,7 +531,7 @@ class TunnelVpnService : VpnService() {
                 val nodeCount: Int
 
                 if (!forceRefresh && cacheFile.exists() && cacheFile.length() > 100) {
-                    configJson = patchDnsForAdBlock(cacheFile.readText())
+                    configJson = applyRuntimePatches(cacheFile.readText())
                     nodeCount = Prefs.getLastNodeCount(this)
                     if (isStale) {
                         refreshCacheInBackground(cacheFile)
@@ -538,7 +549,7 @@ class TunnelVpnService : VpnService() {
                     Prefs.setLastFetchTime(this, now)
                     Prefs.setLastNodeCount(this, result.nodeCount)
                     geminiScanner.pruneCountryCacheKeepTrusted(result.nodeTags)
-                    configJson = result.configJson
+                    configJson = applyRuntimePatches(result.configJson)
                     nodeCount = result.nodeCount
                 }
 
@@ -925,6 +936,77 @@ class TunnelVpnService : VpnService() {
     }
 
     /**
+     * «Обновить базу» при работающем VPN: скачиваем подписки, пока старый libbox
+     * ещё работает (и локальный прокси `127.0.0.1:2080` доступен), и только после
+     * успеха атомарно меняем кэш и перезапускаем туннель.
+     *
+     * Если загрузка не удалась, старый кэш и активный туннель НЕ трогаются:
+     * пользователь остаётся со рабочей базой и видит понятную причину.
+     */
+    private fun refreshSubscriptionInBackground() {
+        val cacheFile = File(filesDir, CACHE_FILE_NAME)
+        // Снимок подписок: если пользователь поменяет их, пока идёт загрузка,
+        // свежий (уже сохранённый) список не должен быть перетёрт старым.
+        val urlsSnapshot = Prefs.getSubscriptionUrls(this)
+        notifications.update("Обновляю подписки...")
+        workers.start(WORKER_CACHE_REFRESH) {
+            try {
+                val result = SubscriptionParser.fetchAndBuildConfig(
+                    urlsSnapshot.joinToString("\n"),
+                    Prefs.FALLBACK_SUB_URLS,
+                    clashSecret = Prefs.getClashSecret(this),
+                    httpProxyPassword = Prefs.getLocalProxyPassword(this),
+                    adBlockDns = isAdBlockDnsEnabled(),
+                    // Провайдер может резать прямой запрос даже при живом VPN:
+                    // локальный прокси туннеля — резервный путь загрузки.
+                    useLocalProxyFallback = true
+                )
+                if (isCancelled()) return@start
+                if (Prefs.getSubscriptionUrls(this) != urlsSnapshot) {
+                    AppLog.i(TAG, "Обновление подписок отменено: список источников изменился")
+                    toast("Подписки изменились — обновление отменено")
+                    return@start
+                }
+                writeCacheAtomically(cacheFile, result.configJson)
+                Prefs.setLastFetchTime(this, System.currentTimeMillis())
+                Prefs.setLastNodeCount(this, result.nodeCount)
+                // Кэш уже собран из актуального списка источников: флаг «перекачать»
+                // больше не нужен, иначе перезапуск снова пошёл бы в сеть.
+                Prefs.consumeForceRefresh(this)
+                // Стабильные теги: проверки оставшихся в подписке узлов не теряем.
+                geminiScanner.pruneCountryCacheKeepTrusted(result.nodeTags)
+                // Номера узлов поменялись вместе с базой: last_node больше не актуален.
+                val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                val editor = prefs.edit()
+                for (key in NodeSelection.keysToResetOnRefresh()) {
+                    editor.remove(key)
+                }
+                editor.apply()
+                AppLog.i(TAG, "Подписки обновлены: ${result.nodeCount} узлов — перезапуск туннеля")
+                mainHandler.post {
+                    if (!isRunning) return@post
+                    // Фазу STARTING и количество узлов выставит сам перезапуск:
+                    // снимок не должен «мигать» промежуточным состоянием.
+                    requestTileAndWidget()
+                    notifications.onNodeStatusUpdated("Подписки обновлены (${result.nodeCount} узлов)")
+                    restartTunnel()
+                }
+            } catch (e: Exception) {
+                AppLog.w(TAG, "Обновление подписок не удалось", e)
+                if (isCancelled()) return@start
+                val reason = e.message?.takeIf { it.isNotBlank() } ?: "нет соединения"
+                val message = "Не удалось обновить подписки: $reason"
+                toast("$message — оставлена прежняя база")
+                // Причина остаётся в снимке: ярлык Gemini и логи покажут её без тоста.
+                TunnelState.failure(message)
+                notifications.onNodeStatusUpdated(
+                    if (isPinMode()) "Туннель активен 🔒" else "Туннель активен"
+                )
+            }
+        }
+    }
+
+    /**
      * `last_node` и набор избранных должны указывать на один узел.
      *
      * Приложение меняет набор избранного звёздочкой, сервис — `last_node` при каждом
@@ -1235,20 +1317,35 @@ class TunnelVpnService : VpnService() {
     private fun isExcludeSplitMode(): Boolean = SplitMode.isExclude(Prefs.getSplitMode(this))
 
     /**
-     * Подменяет DNS-сервер в готовом конфиге, не изменяя файл кэша:
-     * иначе фоновая докачка конфига возвращала бы обычный DNS и AdGuard «отключался» сам.
-     *
-     * Разбор идёт через [ConfigDnsPatcher]: строковая замена адреса попадала в любые
-     * совпадения (`remark`, `sni`, `path`) и делала конфиг невалидным — sing-box
-     * отвергал его целиком, и VPN не запускался.
+     * Обход локальных доменов работает только в `exclude`: в режиме «только выбранные»
+     * мимо VPN и так идут все остальные приложения.
      */
-    private fun patchDnsForAdBlock(configJson: String): String =
-        ConfigDnsPatcher.patch(
+    private fun isBypassLocalDomainsActive(): Boolean =
+        isExcludeSplitMode() && Prefs.isBypassLocalDomains(this)
+
+    /**
+     * Правки готового конфига, которые не требуют перекачивания подписок:
+     *  - DNS (обычный 1.1.1.1 ↔ AdGuard 94.140.14.14);
+     *  - обход локальных доменов (`.ru`, `.by`, `.su`, `.xn--p1ai`) в exclude.
+     *
+     * Разбор идёт через [ConfigDnsPatcher] и [ConfigRoutePatcher]: строковая замена
+     * адреса попадала в любые совпадения (`remark`, `sni`, `path`) и делала конфиг
+     * невалидным — sing-box отвергал его целиком, и VPN не запускался.
+     * Файл кэша не трогаем: иначе фоновая докачка возвращала бы обычный DNS и
+     * AdGuard «отключался» сам.
+     */
+    private fun applyRuntimePatches(configJson: String): String {
+        val withDns = ConfigDnsPatcher.patch(
             configJson = configJson,
             defaultDns = SubscriptionParser.DEFAULT_DNS_ADDRESS,
             adBlockDns = SubscriptionParser.ADGUARD_DNS_ADDRESS,
             adBlock = isAdBlockDnsEnabled()
         )
+        return ConfigRoutePatcher.patchLocalDomains(
+            withDns,
+            bypassLocalDomains = isBypassLocalDomainsActive()
+        )
+    }
 
     private fun startProMonitor() {
         stopProMonitor()

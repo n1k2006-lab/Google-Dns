@@ -219,6 +219,23 @@
                     style="@style/CardHint"
                     android:text="Режим: только выбранные приложения · выбрано: 0" />
 
+                <!-- Обход локальных доменов: только для режима «Кроме выбранных»
+                     (включается в updateContextualAvailability). -->
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/bypassLocalDomainsSwitch"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:minHeight="48dp"
+                    android:text="Локальные сайты напрямую (.ru, .by)"
+                    android:textColor="?attr/colorOnSurface"
+                    android:textSize="14sp" />
+
+                <TextView
+                    android:id="@+id/bypassLocalDomainsHint"
+                    style="@style/CardHint"
+                    android:text="Банки и госсервисы (.ru, .by, .su, .рф) идут мимо VPN — без перекачивания подписок" />
+
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/pickAppsButton"
                     style="@style/Widget.Material3.Button.TonalButton"
@@ -254,12 +271,25 @@
                     style="@style/CardTitle"
                     android:text="Подписки" />
 
+                <!-- Список источников: компактные строки (название + путь/протокол).
+                     Секретные токены query-параметров и UUID в списке не показываются. -->
+                <LinearLayout
+                    android:id="@+id/sourcesListContainer"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:orientation="vertical" />
+
+                <!-- Продвинутое массовое редактирование: по умолчанию поле скрыто,
+                     если список источников не пуст (см. SettingsFragment). -->
                 <com.google.android.material.textfield.TextInputLayout
+                    android:id="@+id/proxyInputLayout"
                     style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
                     android:hint="Подписки: по одной ссылке в строке"
+                    android:visibility="gone"
                     app:boxCornerRadiusBottomEnd="14dp"
                     app:boxCornerRadiusBottomStart="14dp"
                     app:boxCornerRadiusTopEnd="14dp"
@@ -287,16 +317,52 @@
                     style="@style/CardHint"
                     android:text="Изменения сохраняются автоматически — отдельная кнопка «Сохранить» больше не нужна." />
 
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/pasteButton"
-                    style="@style/Widget.Material3.Button.TonalButton"
+                <LinearLayout
+                    android:id="@+id/sourcesActionsRow"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="Вставить из буфера"
-                    app:cornerRadius="14dp"
-                    app:icon="@drawable/ic_content_paste"
-                    app:iconSize="18dp" />
+                    android:orientation="horizontal">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/pasteButton"
+                        style="@style/Widget.Material3.Button.TonalButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:text="Вставить"
+                        android:textSize="12sp"
+                        app:cornerRadius="14dp"
+                        app:icon="@drawable/ic_content_paste"
+                        app:iconSize="18dp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/addSourceButton"
+                        style="@style/Widget.Material3.Button.TonalButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="6dp"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:text="Добавить"
+                        android:textSize="12sp"
+                        app:cornerRadius="14dp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/toggleRawSourcesButton"
+                        style="@style/Widget.Material3.Button.TextButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="6dp"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:text="Текст"
+                        android:textSize="12sp"
+                        app:cornerRadius="14dp" />
+                </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

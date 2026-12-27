@@ -151,9 +151,13 @@ class ServersFragment : Fragment(), TabScrollable {
         }
         updateSortButton()
         binding.refreshBaseButton.setOnClickListener {
-            TunnelUi.refreshNodeBase(requireContext())
-            // Старый список относился к прежнему конфигу: покажем пустое состояние,
-            // а узлы загрузятся заново после повторного запуска VPN.
+            // При работающем VPN подписки скачиваются в фоне через активный туннель:
+            // список не стираем — он сам перезагрузится, когда сервис перезапустит
+            // туннель с новой базой. Если загрузка упадёт, старая база останется.
+            val refreshing = TunnelUi.refreshNodeBase(requireContext())
+            if (refreshing) return@setOnClickListener
+            // VPN выключен — кэш уже очищен: показываем пустое состояние, узлы
+            // загрузятся при следующем запуске VPN.
             state.clear()
             loadedFromCache = false
             // Новый список — новый автопинг: без сброса флага пинги после

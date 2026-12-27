@@ -3,6 +3,7 @@ package com.example.googleautotunnel
 import android.app.Activity
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.DialogInterface
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Typeface
@@ -16,6 +17,7 @@ import android.provider.Settings
 import android.text.InputType
 import android.text.SpannableStringBuilder
 import android.text.Spanned
+import android.text.TextUtils
 import android.text.style.ForegroundColorSpan
 import android.util.TypedValue
 import android.view.Gravity
@@ -76,6 +78,13 @@ class SettingsFragment : Fragment(), TabScrollable {
     /** Подавляет слушатели на время программного обновления полей (импорт, вставка). */
     private var suppressListeners = false
 
+    /**
+     * Сколько источников было в списке на прошлой отрисовке: многострочное поле
+     * (`proxyInput`) показывается, только когда список опустел — иначе ручной
+     * редактор оставался бы открытым после каждого обновления списка.
+     */
+    private var renderedSourceCount = -1
+
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
@@ -131,10 +140,14 @@ class SettingsFragment : Fragment(), TabScrollable {
         setupMonitorDelaySelector()
         setupNotificationStyleSelector()
         setupThemeSelector()
+        setupBypassLocalDomainsSwitch()
         setupListeners()
 
         updateAppsSummary()
         updateSubscriptionSummary()
+        // Новое представление — видимость редактора пересчитываем с нуля.
+        renderedSourceCount = -1
+        renderSourcesList()
         updatePermissionsStatus()
         // Скрываем блоки, которые не работают в выбранном движке/режиме Split.
         updateContextualAvailability()
@@ -184,6 +197,7 @@ class SettingsFragment : Fragment(), TabScrollable {
                 suppressListeners = false
             }
         }
+        renderSourcesList()
     }
 
     override fun onDestroyView() {
@@ -458,11 +472,33 @@ class SettingsFragment : Fragment(), TabScrollable {
         } else {
             "Выключать VPN после ухода из приложения:"
         }
+
+        // Обход локальных доменов имеет смысл только во встроенном движке и только
+        // в режиме «Кроме выбранных»: в include остальные приложения и так вне VPN.
+        binding.bypassLocalDomainsSwitch.isVisible = !v2ray && exclude
+        binding.bypassLocalDomainsHint.isVisible = !v2ray && exclude
+    }
+
+    /**
+     * «Локальные сайты напрямую (.ru, .by)»: значение сохраняется сразу, а туннель
+     * пересобирает конфиг по «Применить» — подписки заново не качаются.
+     */
+    private fun setupBypassLocalDomainsSwitch() {
+        binding.bypassLocalDomainsSwitch.isChecked = Prefs.isBypassLocalDomains(requireContext())
+        binding.bypassLocalDomainsSwitch.setOnCheckedChangeListener { buttonView, checked ->
+            if (suppressListeners) return@setOnCheckedChangeListener
+            TunnelUi.hapticTap(buttonView)
+            Prefs.setBypassLocalDomains(requireContext(), checked)
+            promptApplyRestart()
+        }
     }
 
     private fun setupListeners() {
         binding.pickAppsButton.setOnClickListener { openAppPicker() }
         binding.pasteButton.setOnClickListener { pasteFromClipboard() }
+        binding.addSourceButton.setOnClickListener { showAddSourceDialog() }
+        // «Текст»: продвинутое массовое редактирование многострочного поля.
+        binding.toggleRawSourcesButton.setOnClickListener { toggleRawSourcesEditor() }
         // Разрешения — кликом по строке, без диалога-списка: сразу видно статус
         // и сразу открывается нужный системный экран.
         binding.permissionAccessibilityRow.setOnClickListener {
@@ -549,6 +585,7 @@ class SettingsFragment : Fragment(), TabScrollable {
         if (SubscriptionParser.sameSourceList(previous, raw)) return
         Prefs.setProxyUri(requireContext(), raw)
         updateSubscriptionSummary()
+        renderSourcesList()
         promptApplyRestart()
     }
 
@@ -571,6 +608,7 @@ class SettingsFragment : Fragment(), TabScrollable {
             suppressListeners = false
         }
         updateSubscriptionSummary()
+        renderSourcesList()
         if (added > 0) {
             toast(
                 if (added == 1) "Подписка добавлена"
@@ -579,6 +617,208 @@ class SettingsFragment : Fragment(), TabScrollable {
             promptApplyRestart()
         } else {
             toast("Такая подписка уже есть в списке")
+        }
+    }
+
+    // --- Список источников подписок: компактные строки вместо длинного EditText ---
+
+    /**
+     * Перерисовывает список источников из prefs. Секретные query-токены, UUID и
+     * пароли в подписях не показываются — их выносит [SubscriptionSourceFormatter].
+     */
+    private fun renderSourcesList() {
+        if (_binding == null || !isAdded) return
+        val sources = SubscriptionParser.splitSourceUrls(Prefs.getProxyUri(requireContext()))
+        val container = binding.sourcesListContainer
+        container.removeAllViews()
+        for (raw in sources) {
+            container.addView(buildSourceRow(SubscriptionSourceFormatter.format(raw)))
+        }
+        container.isVisible = sources.isNotEmpty()
+        // Многострочное поле показываем, только когда список опустел (или его
+        // открыл пользователь кнопкой «Текст»). Иначе список оставался бы скрытым
+        // за раскрытым редактором при каждом обновлении.
+        if (sources.size != renderedSourceCount) {
+            renderedSourceCount = sources.size
+            binding.proxyInputLayout.isVisible = sources.isEmpty()
+        }
+    }
+
+    /** Одна строка списка: название, приглушённый подзаголовок и «✕». */
+    private fun buildSourceRow(item: SubscriptionSourceFormatter.SourceItem): View {
+        val density = resources.displayMetrics.density
+        val row = LinearLayout(requireContext()).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = (48 * density).toInt()
+        }
+        val texts = LinearLayout(requireContext()).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val title = TextView(requireContext()).apply {
+            text = item.title
+            textSize = 14f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(themeColor(com.google.android.material.R.attr.colorOnSurface, 0))
+        }
+        val subtitle = TextView(requireContext()).apply {
+            text = item.subtitle
+            textSize = 11f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            alpha = 0.7f
+            setTextColor(
+                themeColor(com.google.android.material.R.attr.colorOnSurfaceVariant, 0)
+            )
+        }
+        texts.addView(title)
+        if (item.subtitle.isNotEmpty()) texts.addView(subtitle)
+        row.addView(
+            texts,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+
+        val remove = TextView(requireContext()).apply {
+            text = "✕"
+            textSize = 16f
+            gravity = Gravity.CENTER
+            contentDescription = "Удалить источник"
+            setTextColor(
+                themeColor(com.google.android.material.R.attr.colorOnSurfaceVariant, 0)
+            )
+            val padding = (12 * density).toInt()
+            setPadding(padding, padding, padding, padding)
+            background = rippleBackground()
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { removeSource(item.raw) }
+        }
+        row.addView(remove)
+        return row
+    }
+
+    /** Удаление с «Отменить»: список и prefs возвращаются к прежнему состоянию. */
+    private fun removeSource(raw: String) {
+        if (_binding == null || !isAdded) return
+        val before = SubscriptionParser.splitSourceUrls(Prefs.getProxyUri(requireContext()))
+        val after = before.filterNot { it == raw }
+        if (after.size == before.size) return
+        applySources(after)
+        Snackbar.make(binding.root, "Источник удалён", Snackbar.LENGTH_LONG)
+            .setAction("Отменить") { applySources(before) }
+            .show()
+    }
+
+    /**
+     * Единая точка сохранения списка источников: prefs, многострочное поле (под
+     * [suppressListeners]), сводка и список всегда меняются вместе.
+     */
+    private fun applySources(sources: List<String>) {
+        if (_binding == null || !isAdded) return
+        saveHandler.removeCallbacks(saveSubscriptionRunnable)
+        Prefs.setProxyUri(requireContext(), sources.joinToString("\n"))
+        suppressListeners = true
+        try {
+            binding.proxyInput.setText(Prefs.getProxyUri(requireContext()))
+        } finally {
+            suppressListeners = false
+        }
+        updateSubscriptionSummary()
+        renderSourcesList()
+        promptApplyRestart()
+    }
+
+    /** Фон «✕» с ripple из темы: без литеральных цветов и без «плоской» кнопки. */
+    private fun rippleBackground(): android.graphics.drawable.Drawable? {
+        val value = TypedValue()
+        return if (requireContext().theme.resolveAttribute(
+                android.R.attr.selectableItemBackgroundBorderless,
+                value,
+                true
+            )
+        ) {
+            ContextCompat.getDrawable(requireContext(), value.resourceId)
+        } else {
+            null
+        }
+    }
+
+    /**
+     * «Добавить»: аккуратный диалог с рамкой вместо ручного ввода в общем поле.
+     * Проверка — через [SubscriptionParser.extractSources]: строка считается
+     * источником, только если это ссылка или поддерживаемый ключ.
+     */
+    private fun showAddSourceDialog() {
+        if (_binding == null || !isAdded) return
+        val corner = (14 * resources.displayMetrics.density).toInt().toFloat()
+        val input = TextInputLayout(requireContext()).apply {
+            boxBackgroundMode = TextInputLayout.BOX_BACKGROUND_OUTLINE
+            hint = "Ссылка на подписку или ключ"
+            setBoxCornerRadii(corner, corner, corner, corner)
+        }
+        val editor = TextInputEditText(requireContext()).apply {
+            textSize = 13f
+            minLines = 1
+            maxLines = 3
+            gravity = Gravity.TOP or Gravity.START
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        }
+        input.addView(
+            editor,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        val dialog = MaterialAlertDialogBuilder(requireContext())
+            .setTitle("Добавить источник")
+            .setView(dialogContent(input))
+            .setPositiveButton("Добавить", null)
+            .setNegativeButton("Отмена", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+                val sources = SubscriptionParser.extractSources(editor.text?.toString().orEmpty())
+                if (sources.isEmpty()) {
+                    input.error =
+                        "Нет ссылки или ключа (https://, vless://, trojan://, ss://, hy2://)"
+                    return@setOnClickListener
+                }
+                val added = Prefs.addSubscriptionSources(
+                    requireContext(),
+                    sources.joinToString("\n")
+                )
+                applySources(
+                    SubscriptionParser.splitSourceUrls(Prefs.getProxyUri(requireContext()))
+                )
+                toast(
+                    if (added > 0) {
+                        if (added == 1) "Источник добавлен" else "Добавлено источников: $added"
+                    } else {
+                        "Такой источник уже есть в списке"
+                    }
+                )
+                dialog.dismiss()
+            }
+        }
+        dialog.show()
+    }
+
+    /** «Текст»: показать/скрыть многострочное поле для массового редактирования. */
+    private fun toggleRawSourcesEditor() {
+        if (_binding == null) return
+        val show = !binding.proxyInputLayout.isVisible
+        binding.proxyInputLayout.isVisible = show
+        if (show) {
+            // Поле всегда синхронизировано со списком: правим те же источники.
+            suppressListeners = true
+            try {
+                binding.proxyInput.setText(Prefs.getProxyUri(requireContext()))
+            } finally {
+                suppressListeners = false
+            }
+            binding.proxyInput.requestFocus()
         }
     }
 
@@ -767,6 +1007,8 @@ class SettingsFragment : Fragment(), TabScrollable {
             put("mode", Prefs.getMode(requireContext()))
             // Режим Split Tunneling переживает переустановку и переносится на другое устройство.
             put("split_mode", Prefs.getSplitMode(requireContext()))
+            // Обход локальных доменов (.ru, .by) — часть режима «Кроме выбранных».
+            put("bypass_local_domains", Prefs.isBypassLocalDomains(requireContext()))
             // Наборы узлов: звёздочек может быть несколько, а 🙈 — постоянный список.
             put("favorite_nodes", org.json.JSONArray(favorites.toList()))
             put("blacklisted_nodes", org.json.JSONArray(blacklisted.toList()))
@@ -938,6 +1180,16 @@ class SettingsFragment : Fragment(), TabScrollable {
             )
             syncSplitModeButtons()
             updateAppsSummary()
+            // Обход локальных доменов: старый бэкап этого ключа не содержит —
+            // тогда текущее значение не сбрасываем.
+            if (obj.has("bypass_local_domains")) {
+                Prefs.setBypassLocalDomains(
+                    requireContext(),
+                    obj.optBoolean("bypass_local_domains", true)
+                )
+                binding.bypassLocalDomainsSwitch.isChecked =
+                    Prefs.isBypassLocalDomains(requireContext())
+            }
             val adBlock = obj.optBoolean("adblock_dns", false)
             val pinNode = obj.optBoolean("pin_node", false)
             // Новые наборы + старый одиночный favorite_node: бэкап прошлой версии
@@ -1025,6 +1277,9 @@ class SettingsFragment : Fragment(), TabScrollable {
             // Конфиг собран из старых настроек — пересоберём его при следующем запуске.
             java.io.File(requireContext().filesDir, TunnelVpnService.CACHE_FILE_NAME).delete()
             updateSubscriptionSummary()
+            // Импортированные подписки сразу видны списком, а не только в поле.
+            renderedSourceCount = -1
+            renderSourcesList()
         } catch (e: Exception) {
             toast("Ошибка JSON: ${e.message}")
             return

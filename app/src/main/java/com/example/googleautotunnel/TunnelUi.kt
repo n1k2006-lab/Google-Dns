@@ -252,13 +252,26 @@ object TunnelUi {
         ClashApiClient.forContext(context).measureDelay(name, timeoutMs = 2_000)
 
     /**
-     * «Обновить базу»: удаляет кэш конфига и сбрасывает `last_node`.
+     * «Обновить базу».
      *
+     * При работающем VPN кэш НЕ трогаем: сервис ([TunnelVpnService.ACTION_REFRESH_SUBSCRIPTION])
+     * скачивает подписку через активный туннель (локальный прокси как резерв) и только
+     * после успеха атомарно меняет кэш и перезапускает туннель. Если скачивание упало,
+     * старая база и текущий туннель остаются рабочими.
+     *
+     * Когда VPN выключен, чистим кэш сразу: следующий старт скачает свежую базу.
      * Теги узлов стабильны (`<CODE>-<hash8>` из отпечатка сервера, см. [NodeId]),
      * поэтому избранное, чёрный список и проверенные страны переживают обновление
      * подписки: номер узла больше не «съезжает» на чужой сервер.
+     *
+     * @return true — обновление запущено в фоне сервисом (список не нужно стирать).
      */
-    fun refreshNodeBase(context: Context) {
+    fun refreshNodeBase(context: Context): Boolean {
+        if (TunnelVpnService.isRunning) {
+            Toast.makeText(context, "Обновляю подписки…", Toast.LENGTH_SHORT).show()
+            sendServiceAction(context, TunnelVpnService.ACTION_REFRESH_SUBSCRIPTION)
+            return true
+        }
         File(context.filesDir, TunnelVpnService.CACHE_FILE_NAME).delete()
         val prefs = tunnelPrefs(context)
         val editor = prefs.edit()
@@ -276,12 +289,10 @@ object TunnelUi {
         ).apply()
         Toast.makeText(
             context,
-            "Кэш серверов очищен. Избранное и 🙈 сохранены. Перезапустите VPN.",
+            "Кэш серверов очищен. Избранное и 🙈 сохранены. Запустите VPN.",
             Toast.LENGTH_SHORT
         ).show()
-        if (TunnelVpnService.isRunning) {
-            sendServiceAction(context, TunnelVpnService.ACTION_STOP)
-        }
+        return false
     }
 
     /** Открывает системную страницу отключения оптимизации батареи. */

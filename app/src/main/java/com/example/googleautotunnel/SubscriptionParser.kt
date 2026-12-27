@@ -4,6 +4,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.URL
 import java.net.URLDecoder
 import java.util.Base64
@@ -150,27 +152,40 @@ object SubscriptionParser {
         fallbacks: List<String> = emptyList(),
         clashSecret: String = "",
         httpProxyPassword: String = "",
-        adBlockDns: Boolean = false
+        adBlockDns: Boolean = false,
+        /**
+         * Докачка подписок через локальный HTTP-прокси (`127.0.0.1:2080`), когда
+         * провайдер режет прямой запрос. Включается только при работающем VPN:
+         * прокси поднимает сам туннель, поэтому без него повтор бессмысленен.
+         */
+        useLocalProxyFallback: Boolean = false
     ): ParseResult {
-        val (primarySources, backupSources) = resolveSources(primarySource, fallbacks)
-        val sources = primarySources + backupSources
-        val primaryCount = primarySources.size
+        val plan = resolveSources(primarySource, fallbacks)
+        val sources = plan.primary + plan.backups
+        val primaryCount = plan.primary.size
 
-        // Дедупликацию делает seenServers, поэтому здесь достаточно списка:
+        // Дедупликацию делает seenServers, поэтому здесь достаточно списков:
         // LinkedHashSet тратил память на хэши и не давал никакого выигрыша.
-        val collected = ArrayList<NodeSource>()
+        // Прямые ключи пользователя отделены от узлов подписок: они всегда первые
+        // и не режутся мягкой квотой по странам.
+        val directNodes = ArrayList<NodeSource>()
+        val regionalNodes = ArrayList<NodeSource>()
         val unknownNodes = ArrayList<NodeSource>()
         // Один и тот же сервер часто приходит из нескольких подписок с разными тегами.
         val seenServers = HashSet<String>()
         var lastError: Exception? = null
 
         for ((srcIndex, src) in sources.withIndex()) {
-            // Резервные подписки не качаем, если пользовательские уже дали достаточно узлов.
-            // Все пользовательские источники (подписки и прямые ключи) читаем целиком.
-            if (srcIndex >= primaryCount && collected.size >= MAX_COLLECTED) break
+            // Резервные подписки не качаем, если пользовательские уже дали достаточно
+            // региональных узлов. Пользовательские источники (подписки и прямые ключи)
+            // читаем целиком — обрыв по MAX_COLLECTED относится только к резервным.
+            if (srcIndex >= primaryCount && regionalNodes.size >= MAX_COLLECTED) break
+            // Прямые ключи: источник, который не является http(s)-ссылкой (сырые ключи
+            // или вставленный base64-блок). Квота по странам к ним не применяется.
+            val isDirectSource = srcIndex < plan.directKeySources
             try {
                 val rawText = if (isHttpUrl(src)) {
-                    downloadText(src)
+                    downloadText(src, httpProxyPassword, useLocalProxyFallback)
                 } else {
                     src
                 }
@@ -201,8 +216,10 @@ object SubscriptionParser {
                         if (unknownNodes.size < MAX_UNKNOWN_NODES) {
                             unknownNodes.add(NodeSource(node, null))
                         }
+                    } else if (isDirectSource) {
+                        directNodes.add(NodeSource(node, code))
                     } else {
-                        collected.add(NodeSource(node, code))
+                        regionalNodes.add(NodeSource(node, code))
                     }
                 }
             } catch (e: Exception) {
@@ -217,29 +234,38 @@ object SubscriptionParser {
         // конфиг sing-box (tags должны быть уникальны) — второй такой узел просто пропускаем.
         val usedTags = HashSet<String>()
         var index = 0
-        for (source in collected) {
-            if (index >= MAX_NODES) break
-            val tag = NodeId.tag(source.code, source.node.serverKey)
-            if (!usedTags.add(tag)) continue
-            val node = source.node.toOutbound(tag) ?: continue
+
+        fun appendNode(source: NodeSource, code: String?) {
+            if (index >= MAX_NODES) return
+            val tag = NodeId.tag(code, source.node.serverKey)
+            if (!usedTags.add(tag)) return
+            val node = source.node.toOutbound(tag) ?: return
             outbounds.put(node)
             nodeTags.put(tag)
             tags.add(tag)
             index++
         }
 
+        // 1. Прямые ключи пользователя — без квоты и всегда первыми.
+        for (source in directNodes) appendNode(source, source.code)
+
+        // 2. Узлы HTTP(S)-подписок: мягкая квота на страну + добор overflow по кругу.
+        val selected = NodeQuotaSelector.select(
+            directCount = index,
+            regionalCodes = regionalNodes.map { it.code ?: "" },
+            maxNodes = MAX_NODES,
+            perCountryQuota = NodeQuotaSelector.PER_COUNTRY_QUOTA
+        )
+        for (position in selected) {
+            val source = regionalNodes[position]
+            appendNode(source, source.code)
+        }
+
         // Узлы без понятной страны — только если региональных совсем мало:
         // их выход может оказаться где угодно, поэтому держим их резервом.
         if (nodeTags.length() < MIN_REGION_NODES) {
             for (source in unknownNodes) {
-                if (index >= MAX_NODES) break
-                val tag = NodeId.tag(null, source.node.serverKey)
-                if (!usedTags.add(tag)) continue
-                val node = source.node.toOutbound(tag) ?: continue
-                outbounds.put(node)
-                nodeTags.put(tag)
-                tags.add(tag)
-                index++
+                appendNode(source, null)
             }
         }
 
@@ -513,6 +539,20 @@ object SubscriptionParser {
     }
 
     /**
+     * Разложенные по приоритету источники:
+     *  - [primary] — пользовательские: сначала блок прямых ключей (если есть),
+     *    затем http(s)-подписки;
+     *  - [backups] — резервные подписки (качаются, только если своих узлов мало);
+     *  - [directKeySources] — сколько первых элементов [primary] являются прямыми
+     *    ключами. Их узлы получают приоритет и не режутся квотой по странам.
+     */
+    private class SourcePlan(
+        val primary: List<String>,
+        val backups: List<String>,
+        val directKeySources: Int
+    )
+
+    /**
      * Разделяет пользовательские источники и резервные:
      *  - прямые ключи (`vless://`, `trojan://`, ...) идут первыми, чтобы публичная
      *    подписка не вытеснила их за лимит MAX_NODES;
@@ -523,10 +563,11 @@ object SubscriptionParser {
     private fun resolveSources(
         primarySource: String,
         fallbacks: List<String>
-    ): Pair<List<String>, List<String>> {
+    ): SourcePlan {
         val lines = splitSourceUrls(primarySource)
         if (lines.isEmpty() || lines.none { isHttpUrl(it) }) {
-            return listOf(primarySource) to emptyList()
+            // Всё, что вставлено напрямую, — пользовательские ключи: приоритет.
+            return SourcePlan(listOf(primarySource), emptyList(), 1)
         }
         val rawLines = lines.filterNot { isHttpUrl(it) }
         val httpUrls = lines.filter { isHttpUrl(it) }
@@ -535,7 +576,7 @@ object SubscriptionParser {
             primary.add(rawLines.joinToString("\n"))
         }
         primary.addAll(httpUrls)
-        return primary to fallbacks
+        return SourcePlan(primary, fallbacks, if (rawLines.isEmpty()) 0 else 1)
     }
 
     private fun isHttpUrl(value: String): Boolean =
@@ -555,18 +596,73 @@ object SubscriptionParser {
     }
 
     /**
-     * Скачивание подписки: таймауты, понятная ошибка на не-2xx, лимит размера и
-     * гарантированный [HttpURLConnection.disconnect] — иначе сокет висел бы до GC.
+     * Скачивание подписки: сначала напрямую, а при включённом [useLocalProxyFallback]
+     * — повтор через локальный HTTP-прокси туннеля (`127.0.0.1:2080`).
+     *
+     * Провайдеры и GitHub периодически режут прямой запрос даже при работающем VPN:
+     * локальный прокси уже ходит через выбранный узел, поэтому второй попытке сеть
+     * обычно доступна. Если не вышло и через прокси, наружу уходит понятная ошибка
+     * с обеими причинами.
      */
-    private fun downloadText(urlStr: String): String {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 8_000
-            readTimeout = 8_000
-            instanceFollowRedirects = true
-            requestMethod = "GET"
-            // Некоторые панели отдают подписку только «обычному» клиенту.
-            setRequestProperty("User-Agent", "GoogleAutoTunnel/1.0")
+    private fun downloadText(
+        urlStr: String,
+        httpProxyPassword: String,
+        useLocalProxyFallback: Boolean
+    ): String {
+        try {
+            return downloadDirect(urlStr)
+        } catch (directError: Exception) {
+            if (!useLocalProxyFallback) throw directError
+            try {
+                return downloadViaLocalProxy(urlStr, httpProxyPassword)
+            } catch (proxyError: Exception) {
+                throw IllegalStateException(
+                    "${directError.message ?: "прямой запрос не удался"}; " +
+                        "через локальный прокси: ${proxyError.message ?: "ошибка"}"
+                )
+            }
         }
+    }
+
+    /** Прямой запрос без прокси — обычный путь загрузки подписки. */
+    private fun downloadDirect(urlStr: String): String {
+        val conn = (URL(urlStr).openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
+            configureSubscriptionConnection()
+        }
+        return readSubscription(conn)
+    }
+
+    /**
+     * Повтор через локальный HTTP-прокси sing-box. Пароль тот же, что у `http-in`
+     * (см. [LOCAL_PROXY_USER]); без него прокси ответил бы 407.
+     */
+    private fun downloadViaLocalProxy(urlStr: String, httpProxyPassword: String): String {
+        val proxy = Proxy(
+            Proxy.Type.HTTP,
+            InetSocketAddress("127.0.0.1", LOCAL_PROXY_PORT)
+        )
+        val conn = (URL(urlStr).openConnection(proxy) as HttpURLConnection).apply {
+            configureSubscriptionConnection()
+            // Прокси-соединение не переиспользуем: иначе keep-alive держал бы
+            // сокет после отключения туннеля.
+            setRequestProperty("Connection", "close")
+            LocalProxyAuth.authorize(this, LOCAL_PROXY_USER, httpProxyPassword)
+        }
+        return readSubscription(conn)
+    }
+
+    /** Общие таймауты и заголовки подписки. */
+    private fun HttpURLConnection.configureSubscriptionConnection() {
+        connectTimeout = 8_000
+        readTimeout = 8_000
+        instanceFollowRedirects = true
+        requestMethod = "GET"
+        // Некоторые панели отдают подписку только «обычному» клиенту.
+        setRequestProperty("User-Agent", "GoogleAutoTunnel/1.0")
+    }
+
+    /** Чтение ответа: понятная ошибка на не-2xx, лимит размера и [disconnect]. */
+    private fun readSubscription(conn: HttpURLConnection): String {
         return try {
             val code = conn.responseCode
             if (code !in 200..299) {

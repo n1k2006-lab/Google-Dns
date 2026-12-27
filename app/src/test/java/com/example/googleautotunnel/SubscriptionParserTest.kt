@@ -7,6 +7,8 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.util.Base64
 
 /**
@@ -1063,5 +1065,140 @@ class SubscriptionParserTest {
         val realityTls = node(0, SubscriptionParser.fetchAndBuildConfig(reality).configJson)
             .getJSONObject("tls")
         assertFalse(realityTls.has("insecure"))
+    }
+
+    // --- Мягкие квоты по странам и приоритет прямых ключей ---
+
+    /**
+     * Локальный HTTP-сервер подписки на голом [ServerSocket]: тесты не ходят в
+     * интернет, а `com.sun.net.httpserver` недоступен в android.jar unit-тестов.
+     */
+    private fun serveSubscription(body: String): Pair<ServerSocket, String> {
+        val socket = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val payload = body.toByteArray(Charsets.UTF_8)
+        val thread = Thread {
+            try {
+                while (!socket.isClosed) {
+                    val client = socket.accept()
+                    client.use { connection ->
+                        val reader = connection.getInputStream().bufferedReader()
+                        // Заголовки читаем до пустой строки: тело запроса GET отсутствует.
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val header = "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: text/plain; charset=utf-8\r\n" +
+                            "Content-Length: ${payload.size}\r\n" +
+                            "Connection: close\r\n\r\n"
+                        val output = connection.getOutputStream()
+                        output.write(header.toByteArray(Charsets.ISO_8859_1))
+                        output.write(payload)
+                        output.flush()
+                    }
+                }
+            } catch (_: Exception) {
+                // Сокет закрыли после теста — штатный выход.
+            }
+        }
+        thread.isDaemon = true
+        thread.start()
+        return socket to "http://127.0.0.1:${socket.localPort}/sub"
+    }
+
+    /** Подписка из [count] узлов каждой страны (порядок стран сохраняется). */
+    private fun subscriptionBody(pairs: List<Pair<String, Int>>): String {
+        var port = 30_000
+        val lines = ArrayList<String>()
+        for ((code, count) in pairs) {
+            repeat(count) { index ->
+                lines.add(
+                    uri(
+                        "type=tcp&security=tls&sni=example.com",
+                        remark = "$code-$index Home",
+                        port = port++
+                    )
+                )
+            }
+        }
+        return lines.joinToString("\n")
+    }
+
+    @Test
+    fun countryQuotaDoesNotLetOneCountryDisplaceOthers() {
+        val (server, url) = serveSubscription(
+            subscriptionBody(listOf("DE" to 25, "NL" to 10, "US" to 10))
+        )
+        try {
+            val result = SubscriptionParser.fetchAndBuildConfig(url)
+
+            // Германия в начале подписки не должна вытеснить NL и US.
+            assertEquals(10, tagsWithCode(result, "NL").size)
+            assertEquals(10, tagsWithCode(result, "US").size)
+            // 25 DE не обрезаются до квоты 8: overflow добирается, пока есть место.
+            assertEquals(25, tagsWithCode(result, "DE").size)
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun singleCountrySubscriptionOfFifteenNodesKeepsAllFifteen() {
+        val (server, url) = serveSubscription(subscriptionBody(listOf("DE" to 15)))
+        try {
+            val result = SubscriptionParser.fetchAndBuildConfig(url)
+
+            assertEquals(15L, result.nodeCount.toLong())
+            assertEquals(15, tagsWithCode(result, "DE").size)
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun directKeysGoFirstAndAreNotCutByCountryQuota() {
+        val directDe = uri(
+            "type=tcp&security=tls&sni=example.com",
+            remark = "DE-personal",
+            port = 10_001
+        )
+        val directNl = uri(
+            "type=tcp&security=tls&sni=example.com",
+            remark = "NL-personal",
+            port = 10_002
+        )
+        val (server, url) = serveSubscription(subscriptionBody(listOf("DE" to 25)))
+        try {
+            val result = SubscriptionParser.fetchAndBuildConfig(
+                listOf(directDe, directNl, url).joinToString("\n")
+            )
+
+            assertEquals(27L, result.nodeCount.toLong())
+            assertEquals(tagForPort(result, 10_001), result.nodeTags[0])
+            assertEquals(tagForPort(result, 10_002), result.nodeTags[1])
+            // Квота на DE считает только узлы подписки: личные ключи уже в списке.
+            assertEquals(26, tagsWithCode(result, "DE").size)
+            assertEquals(1, tagsWithCode(result, "NL").size)
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun proxyFallbackErrorMentionsBothAttempts() {
+        // Недоступный URL и недоступный локальный прокси: наружу — понятная причина.
+        try {
+            SubscriptionParser.fetchAndBuildConfig(
+                "http://127.0.0.1:1/sub",
+                httpProxyPassword = "secret",
+                useLocalProxyFallback = true
+            )
+            fail("Ожидалась ошибка загрузки подписки")
+        } catch (e: IllegalStateException) {
+            assertTrue(
+                "ошибка должна упоминать локальный прокси: ${e.message}",
+                e.message.orEmpty().contains("прокси")
+            )
+        }
     }
 }
