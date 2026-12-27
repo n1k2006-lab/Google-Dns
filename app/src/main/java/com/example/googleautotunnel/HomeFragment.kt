@@ -267,7 +267,7 @@ class HomeFragment : Fragment(), TabScrollable {
         renderError(snapshot)
         renderConnection(snapshot, phase)
         renderScan(snapshot)
-        renderQuickActions(phase)
+        renderQuickActions(phase, snapshot)
     }
 
     /**
@@ -285,14 +285,19 @@ class HomeFragment : Fragment(), TabScrollable {
      * сама поднять туннель, поэтому нужна и при выключенном VPN. Смена сервера и
      * «Доверять» имеют смысл только на живом туннеле, а в фазе STARTING повторный
      * запуск Gemini только мешал бы — кнопка видна, но неактивна.
+     *
+     * В режиме «Только Smart DNS» «Доверять» скрыта: доступность там проверяется
+     * прямой пробой DNS, и помечать сервер «доверенным» нечего.
      */
-    private fun renderQuickActions(phase: TunnelState.Phase) {
+    private fun renderQuickActions(phase: TunnelState.Phase, snapshot: TunnelState.Snapshot) {
         val running = phase == TunnelState.Phase.RUNNING
+        // Режим мог включить только что в настройках: снимок сервиса ещё старый.
+        val smartDns = snapshot.smartDnsMode || Prefs.isSmartDnsMode(requireContext())
         // Контейнер остаётся на экране всегда: «Gemini» нужна в любой фазе, а при
         // скрытых соседях она растягивается на всю ширину и не выглядит «обрубком».
         binding.quickActions.isVisible = true
         binding.quickSwitchServer.isVisible = running
-        binding.quickTrust.isVisible = running
+        binding.quickTrust.isVisible = running && !smartDns
         binding.quickOpenGemini.isEnabled = phase != TunnelState.Phase.STARTING
     }
 
@@ -424,14 +429,28 @@ class HomeFragment : Fragment(), TabScrollable {
         val stopped = phase == TunnelState.Phase.STOPPED
         binding.connMetrics.isVisible = !stopped
         if (stopped) {
-            renderStartNode(snapshot.currentNode)
+            // Выключенный туннель: показываем то, что поднимется при запуске. В режиме
+            // «Только Smart DNS» это следующий DNS-сервер, а не узел подписки.
+            if (Prefs.isSmartDnsMode(requireContext())) {
+                renderSmartDnsStart()
+            } else {
+                renderStartNode(snapshot.currentNode)
+            }
         } else {
-            binding.connFlag.text = TunnelState.flag(snapshot)
-            val country = TunnelUi.countryNameOfTag(snapshot.currentNode)
-            binding.connNode.text = when {
-                snapshot.currentNode.isEmpty() -> "Узел не выбран"
-                country.isEmpty() -> snapshot.currentNode
-                else -> "$country · ${snapshot.currentNode}"
+            if (snapshot.smartDnsMode) {
+                // «Сервер» Smart DNS — адрес DNS, а не тег узла: разбирать его как
+                // ISO-код страны нельзя, поэтому флаг нейтральный, а подпись — имя.
+                binding.connFlag.text = TunnelState.flag(snapshot)
+                binding.connNode.text = snapshot.currentNodeLabel.ifEmpty { snapshot.currentNode }
+                    .ifEmpty { "Smart DNS" }
+            } else {
+                binding.connFlag.text = TunnelState.flag(snapshot)
+                val country = TunnelUi.countryNameOfTag(snapshot.currentNode)
+                binding.connNode.text = when {
+                    snapshot.currentNode.isEmpty() -> "Узел не выбран"
+                    country.isEmpty() -> snapshot.currentNode
+                    else -> "$country · ${snapshot.currentNode}"
+                }
             }
             // Подпись «Пинг» уже вынесена в заголовок плитки: здесь только значение.
             binding.connPing.text = if (snapshot.pingMs > 0) "${snapshot.pingMs} мс" else "—"
@@ -442,6 +461,26 @@ class HomeFragment : Fragment(), TabScrollable {
                 "↑ ${TunnelState.formatSpeed(snapshot.txBytesPerSec)}"
         }
         renderGeminiPill(snapshot, phase)
+    }
+
+    /**
+     * Выключенный туннель в режиме «Только Smart DNS»: какой сервер поднимется.
+     *
+     * Правила те же, что у сервиса ([SmartDnsSelector.pickOnStart]): сохранённый выбор
+     * остаётся, если про него нет свежего «регион закрыт», иначе берётся быстрый
+     * подтверждённый сервер.
+     */
+    private fun renderSmartDnsStart() {
+        val context = requireContext()
+        val entry = SmartDnsSelector.pickOnStart(
+            Prefs.getSmartDnsEntries(context),
+            Prefs.getSelectedSmartDns(context),
+            null,
+            Prefs.getSmartDnsCache(context),
+            System.currentTimeMillis()
+        )
+        binding.connFlag.text = TunnelState.SMART_DNS_FLAG
+        binding.connNode.text = entry?.let { "Smart DNS: ${it.name}" } ?: "Smart DNS не выбран"
     }
 
     /**

@@ -75,6 +75,19 @@
                         android:paddingHorizontal="6dp"
                         android:text="v2rayNG"
                         android:textSize="12sp" />
+
+                    <!-- Третий движок: «Только Smart DNS» — без подписки и без единого узла. -->
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/rbSmartDns"
+                        style="?attr/materialButtonOutlinedStyle"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:paddingHorizontal="6dp"
+                        android:text="Smart DNS"
+                        android:textSize="12sp" />
                 </com.google.android.material.button.MaterialButtonToggleGroup>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
@@ -546,6 +559,7 @@
                     android:textSize="14sp" />
 
                 <com.google.android.material.divider.MaterialDivider
+                    android:id="@+id/adBlockDivider"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content" />
 
@@ -557,6 +571,28 @@
                     android:text="Блокировка рекламы (AdGuard DNS)"
                     android:textColor="?attr/colorOnSurface"
                     android:textSize="14sp" />
+
+                <!-- Smart DNS: QUIC (HTTP/3) идёт по UDP/443 мимо SNI-прокси, поэтому
+                     его блокировка нужна, чтобы Gemini не обошёл DNS. Виден только
+                     в режиме Smart DNS (см. updateContextualAvailability). -->
+                <com.google.android.material.divider.MaterialDivider
+                    android:id="@+id/smartDnsBlockQuicDivider"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/smartDnsBlockQuicSwitch"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:text="Блокировать QUIC (UDP 443)"
+                    android:textColor="?attr/colorOnSurface"
+                    android:textSize="14sp" />
+
+                <TextView
+                    android:id="@+id/smartDnsBlockQuicHint"
+                    style="@style/CardHint"
+                    android:text="Не даёт приложению Gemini обходить Smart DNS по UDP" />
 
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>

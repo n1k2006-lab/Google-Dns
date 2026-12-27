@@ -260,7 +260,11 @@ class TunnelVpnService : VpnService() {
             delayTimeoutMs = DELAY_TIMEOUT_MS,
             delayParallelism = DELAY_CHECK_PARALLELISM,
             styleProvider = { Prefs.getNotificationStyle(this) },
-            isPinMode = ::isPinMode
+            isPinMode = ::isPinMode,
+            // Шторка в режиме «Только Smart DNS» показывает каталог DNS, а не узлы:
+            // Clash API там нет, статусы берутся из кэша честных проверок.
+            isSmartDnsActive = { activeSmartDnsSession },
+            smartDnsAddress = { activeSmartDnsAddress }
         )
     }
 

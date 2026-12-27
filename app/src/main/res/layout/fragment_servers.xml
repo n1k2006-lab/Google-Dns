@@ -266,6 +266,26 @@
             app:icon="@drawable/ic_refresh"
             app:iconPadding="6dp"
             app:iconSize="18dp" />
+
+        <!-- Режим «Только Smart DNS»: каталог DNS-серверов вместо узлов подписки.
+             Кнопка видна только в этом режиме (см. ServersFragment.syncDisplayMode). -->
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/addSmartDnsButton"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:minWidth="0dp"
+            android:text="Добавить DNS"
+            android:textSize="12sp"
+            android:visibility="gone"
+            app:cornerRadius="14dp"
+            app:icon="@drawable/ic_add"
+            app:iconPadding="6dp"
+            app:iconSize="18dp" />
     </LinearLayout>
 
     <!-- Тонкий прогресс батчевого пинга: виден только во время замера задержек. -->

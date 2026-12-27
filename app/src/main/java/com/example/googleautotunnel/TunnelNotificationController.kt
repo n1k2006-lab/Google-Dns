@@ -46,7 +46,14 @@ class TunnelNotificationController(
     /** Закреплён ли сервер: в заголовке появляется 🔒. */
     private val isPinMode: () -> Boolean,
     /** Живой снимок [TunnelState]: страна, вердикт Gemini, пинг и скорости. */
-    private val snapshotProvider: () -> TunnelState.Snapshot = { TunnelState.snapshot() }
+    private val snapshotProvider: () -> TunnelState.Snapshot = { TunnelState.snapshot() },
+    /**
+     * Режим «Только Smart DNS»: строки шторки — каталог DNS-серверов, а не узлы
+     * подписки. Список строится из [Prefs.getSmartDnsEntries], статусы — из кэша.
+     */
+    private val isSmartDnsActive: () -> Boolean = { false },
+    /** Адрес активного Smart DNS: подсветка «▶» и порядок строк в шторке. */
+    private val smartDnsAddress: () -> String = { "" }
 ) {
 
     /** Кнопка шторки: набор зависит от стиля уведомления. */
@@ -441,49 +448,92 @@ class TunnelNotificationController(
             var blockedCount = 0
             var unknownCount = 0
             try {
-                val proxies = clashApi.fetchProxies()
-                val group = proxies?.optJSONObject("proxy")
-                val all = group?.optJSONArray("all")
-                if (proxies != null && group != null && all != null) {
-                    val current = ClashApiClient.currentProxyNode(proxies)
-                    val favorites = loadFavorites()
-                    val blacklisted = loadBlacklisted()
+                if (isSmartDnsActive()) {
+                    // «Только Smart DNS»: Clash API в этом режиме нет — список берём из
+                    // каталога, а статус и задержку — из кэша честных проверок.
                     val now = System.currentTimeMillis()
-                    val cache = loadCountryCache()
-                    val list = ArrayList<PickerEntry>(all.length())
-                    for (i in 0 until all.length()) {
-                        val name = all.optString(i, "")
-                        if (name.isEmpty() || name == "auto") continue
-                        val state = NodeStatusView.of(name, cache[name], now)
-                        when (state.status) {
+                    val cache = Prefs.getSmartDnsCache(context)
+                    val rows = SmartDnsListModel.rows(
+                        entries = Prefs.getSmartDnsEntries(context),
+                        currentAddress = smartDnsAddress(),
+                        selectedAddress = Prefs.getSelectedSmartDns(context),
+                        cache = cache,
+                        query = "",
+                        now = now
+                    )
+                    val list = ArrayList<PickerEntry>(rows.size)
+                    for (row in rows) {
+                        val rank = when (row.status) {
+                            GeminiRegions.Status.OK -> 0
+                            GeminiRegions.Status.UNKNOWN -> 1
+                            GeminiRegions.Status.UNSUPPORTED -> 2
+                        }
+                        when (row.status) {
                             GeminiRegions.Status.OK -> okCount++
                             GeminiRegions.Status.UNSUPPORTED -> blockedCount++
                             GeminiRegions.Status.UNKNOWN -> unknownCount++
                         }
                         list.add(
                             PickerEntry(
-                                name = name,
-                                label = formatNodeLabel(name, 0),
-                                badge = NodeStatusView.badge(state),
-                                delay = ClashApiClient.lastDelay(proxies.optJSONObject(name)),
-                                current = name == current,
-                                favorite = name in favorites,
-                                blacklisted = name in blacklisted,
-                                rank = NodeStatusView.rank(state)
+                                // В шторке «имя» строки — адрес DNS: его и присылает
+                                // ACTION_SELECT_SERVER как EXTRA_SERVER_NAME.
+                                name = row.address,
+                                label = row.name,
+                                badge = row.badgeText,
+                                delay = row.latencyMs,
+                                current = row.isCurrent,
+                                favorite = false,
+                                blacklisted = false,
+                                rank = rank
                             )
                         )
                     }
-                    entries = list.sortedWith(
-                        compareBy<PickerEntry>(
-                            // Скрытые узлы — в самом низу: они не должны мешать выбору.
-                            { it.blacklisted },
-                            { !it.current },
-                            { !it.favorite },
-                            { it.rank },
-                            { it.delay <= 0 },
-                            { it.delay.coerceAtLeast(0) }
+                    entries = list
+                } else {
+                    val proxies = clashApi.fetchProxies()
+                    val group = proxies?.optJSONObject("proxy")
+                    val all = group?.optJSONArray("all")
+                    if (proxies != null && group != null && all != null) {
+                        val current = ClashApiClient.currentProxyNode(proxies)
+                        val favorites = loadFavorites()
+                        val blacklisted = loadBlacklisted()
+                        val now = System.currentTimeMillis()
+                        val cache = loadCountryCache()
+                        val list = ArrayList<PickerEntry>(all.length())
+                        for (i in 0 until all.length()) {
+                            val name = all.optString(i, "")
+                            if (name.isEmpty() || name == "auto") continue
+                            val state = NodeStatusView.of(name, cache[name], now)
+                            when (state.status) {
+                                GeminiRegions.Status.OK -> okCount++
+                                GeminiRegions.Status.UNSUPPORTED -> blockedCount++
+                                GeminiRegions.Status.UNKNOWN -> unknownCount++
+                            }
+                            list.add(
+                                PickerEntry(
+                                    name = name,
+                                    label = formatNodeLabel(name, 0),
+                                    badge = NodeStatusView.badge(state),
+                                    delay = ClashApiClient.lastDelay(proxies.optJSONObject(name)),
+                                    current = name == current,
+                                    favorite = name in favorites,
+                                    blacklisted = name in blacklisted,
+                                    rank = NodeStatusView.rank(state)
+                                )
+                            )
+                        }
+                        entries = list.sortedWith(
+                            compareBy<PickerEntry>(
+                                // Скрытые узлы — в самом низу: они не должны мешать выбору.
+                                { it.blacklisted },
+                                { !it.current },
+                                { !it.favorite },
+                                { it.rank },
+                                { it.delay <= 0 },
+                                { it.delay.coerceAtLeast(0) }
+                            )
                         )
-                    )
+                    }
                 }
             } catch (e: Exception) {
                 AppLog.w(TunnelVpnService.TAG, "Не удалось получить список серверов для шторки", e)
@@ -510,7 +560,8 @@ class TunnelNotificationController(
                 pageCount = pageCount
             )
 
-            if (initialPageEntries.isEmpty() || isCancelled()) return@start
+            // В Smart DNS пинг берётся из кэша честных проб: Clash API здесь нет.
+            if (initialPageEntries.isEmpty() || isCancelled() || isSmartDnsActive()) return@start
 
             // 2. Уточняем пинги видимых строк: пять запросов — быстро, зато рядом
             //    с сервером видно задержку, а мёртвый узел получает метку ⛔.

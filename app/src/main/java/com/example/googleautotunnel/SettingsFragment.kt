@@ -150,6 +150,7 @@ class SettingsFragment : Fragment(), TabScrollable {
         setupNotificationStyleSelector()
         setupThemeSelector()
         setupBypassLocalDomainsSwitch()
+        setupSmartDnsOptions()
         setupListeners()
 
         updateAppsSummary()
@@ -230,26 +231,60 @@ class SettingsFragment : Fragment(), TabScrollable {
      * Движок: сегментированный переключатель. У `MaterialButtonToggleGroup` своё
      * событие `addOnButtonCheckedListener`, а выбор выставляется через `check(id)`,
      * поэтому слушатели RadioGroup здесь больше не используются.
+     *
+     * Три движка: встроенный sing-box, внешний v2rayNG и «Только Smart DNS»
+     * ([Prefs.MODE_SMART_DNS]). Переключение между встроенным и Smart DNS меняет
+     * конфиг целиком (подписка ↔ минимальный DNS-конфиг), поэтому работающему
+     * туннелю сразу предлагается «Применить» — иначе до перезапуска остался бы
+     * старый режим и пользователь видел бы «ничего не изменилось».
      */
     private fun setupModeSelector() {
         syncModeButtons()
         binding.modeGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked || suppressListeners) return@addOnButtonCheckedListener
             TunnelUi.hapticTap(binding.modeGroup)
-            Prefs.setMode(
-                requireContext(),
-                if (checkedId == R.id.rbV2rayNg) Prefs.MODE_V2RAYNG else Prefs.MODE_BUILTIN
-            )
-            // Движок подхватывается при следующем запуске VPN: TUN пересобирать не нужно.
-            // Блоки, которые в v2rayNG не используются, сразу скрываются.
+            val previous = Prefs.getMode(requireContext())
+            val mode = when (checkedId) {
+                R.id.rbV2rayNg -> Prefs.MODE_V2RAYNG
+                R.id.rbSmartDns -> Prefs.MODE_SMART_DNS
+                else -> Prefs.MODE_BUILTIN
+            }
+            Prefs.setMode(requireContext(), mode)
+            // Блоки, которые в выбранном движке не используются, сразу скрываются.
             updateContextualAvailability()
+            // v2rayNG подхватит сам себя при следующем запуске, а встроенный режим и
+            // Smart DNS отличаются конфигом TUN — работающему туннелю нужен перезапуск.
+            val tunnelSwitch = (previous == Prefs.MODE_BUILTIN && mode == Prefs.MODE_SMART_DNS) ||
+                (previous == Prefs.MODE_SMART_DNS && mode == Prefs.MODE_BUILTIN)
+            if (tunnelSwitch) promptApplyRestart()
         }
     }
 
     /** Показывает в группе движок из prefs (старт экрана и импорт бэкапа). */
     private fun syncModeButtons() {
-        val v2ray = Prefs.getMode(requireContext()) == Prefs.MODE_V2RAYNG
-        binding.modeGroup.check(if (v2ray) R.id.rbV2rayNg else R.id.rbBuiltin)
+        val id = when (Prefs.getMode(requireContext())) {
+            Prefs.MODE_V2RAYNG -> R.id.rbV2rayNg
+            Prefs.MODE_SMART_DNS -> R.id.rbSmartDns
+            else -> R.id.rbBuiltin
+        }
+        binding.modeGroup.check(id)
+    }
+
+    /**
+     * Блокировка QUIC для режима «Только Smart DNS».
+     *
+     * Мобильный Gemini и Chrome ходят в Google по HTTP/3 (UDP/443), и без этого
+     * правила заблокированный SNI-прокси обходился бы мимо DNS. Значение читает
+     * сервис при сборке конфига, поэтому работающему туннелю предлагается «Применить».
+     */
+    private fun setupSmartDnsOptions() {
+        binding.smartDnsBlockQuicSwitch.isChecked = Prefs.isSmartDnsBlockQuic(requireContext())
+        binding.smartDnsBlockQuicSwitch.setOnCheckedChangeListener { buttonView, checked ->
+            if (suppressListeners) return@setOnCheckedChangeListener
+            TunnelUi.hapticTap(buttonView)
+            Prefs.setSmartDnsBlockQuic(requireContext(), checked)
+            promptApplyRestart()
+        }
     }
 
     /**
@@ -480,18 +515,43 @@ class SettingsFragment : Fragment(), TabScrollable {
      *
      * Внешний движок v2rayNG сам держит подписки, DNS и уведомление, а экран
      * продолжал показывать их «настройками» — пользователь менял то, что ни на что
-     * не влияет. В режиме `exclude` ([MonitorDecision]) монитор приложений не
+     * не влияет. В режиме «Только Smart DNS» подписка не нужна вовсе (трафик идёт
+     * напрямую), зато появляется блокировка QUIC; Split Tunneling, уведомление и
+     * автоотключение продолжают работать по прежним правилам.
+     *
+     * В режиме `exclude` ([MonitorDecision]) монитор приложений не
      * управляет туннелем, поэтому задержка автоотключения не работает: чипы гасим
      * и объясняем почему.
      */
     private fun updateContextualAvailability() {
         if (_binding == null) return
-        val v2ray = Prefs.getMode(requireContext()) == Prefs.MODE_V2RAYNG
-        binding.subscriptionCard.isVisible = !v2ray
+        val mode = Prefs.getMode(requireContext())
+        val v2ray = mode == Prefs.MODE_V2RAYNG
+        val smartDns = mode == Prefs.MODE_SMART_DNS
+
+        // Подписки не нужны ни v2rayNG (у него свои), ни Smart DNS (DNS без узлов).
+        binding.subscriptionCard.isVisible = !v2ray && !smartDns
         binding.optionsCard.isVisible = !v2ray
         binding.notificationCard.isVisible = !v2ray
         binding.stopModeSection.isVisible = !v2ray
-        binding.engineOnlyHint.isVisible = v2ray
+        // Пояснение вместо скрытых блоков: у v2rayNG и Smart DNS причины разные.
+        binding.engineOnlyHint.isVisible = v2ray || smartDns
+        binding.engineOnlyHint.text = when {
+            v2ray -> "В режиме v2rayNG подписки, DNS и уведомление настраиваются внутри v2rayNG"
+            smartDns ->
+                "Режим Smart DNS: трафик идёт напрямую, подменяется только DNS. " +
+                    "Список и проверка серверов — на вкладке «Серверы»"
+            else -> ""
+        }
+
+        // Реклама блокируется своим DNS (AdGuard) — в Smart DNS DNS задаётся сервером.
+        binding.adBlockCheckBox.isVisible = !v2ray && !smartDns
+        binding.adBlockDivider.isVisible = !v2ray && !smartDns
+        // В Smart DNS закрепление запрещает автопереключение на другой DNS.
+        binding.pinNodeCheckBox.isVisible = !v2ray
+        binding.smartDnsBlockQuicSwitch.isVisible = smartDns
+        binding.smartDnsBlockQuicHint.isVisible = smartDns
+        binding.smartDnsBlockQuicDivider.isVisible = smartDns
 
         val exclude = SplitMode.isExclude(Prefs.getSplitMode(requireContext()))
         // «Автозапуск при открытии приложений» выключен — AppMonitorService
@@ -516,10 +576,10 @@ class SettingsFragment : Fragment(), TabScrollable {
             else -> "Выключать VPN после ухода из приложения:"
         }
 
-        // Обход локальных доменов имеет смысл только во встроенном движке и только
-        // в режиме «Кроме выбранных»: в include остальные приложения и так вне VPN.
-        binding.bypassLocalDomainsSwitch.isVisible = !v2ray && exclude
-        binding.bypassLocalDomainsHint.isVisible = !v2ray && exclude
+        // Обход локальных доменов имеет смысл только во встроенном VPN-режиме и только
+        // в «Кроме выбранных»: в Smart DNS весь трафик и так идёт напрямую.
+        binding.bypassLocalDomainsSwitch.isVisible = !v2ray && !smartDns && exclude
+        binding.bypassLocalDomainsHint.isVisible = !v2ray && !smartDns && exclude
     }
 
     /**
@@ -1218,6 +1278,17 @@ class SettingsFragment : Fragment(), TabScrollable {
             // в теме «по умолчанию», хотя пользователь её выбирал.
             put("theme_mode", Prefs.getThemeMode(requireContext()))
             put("dynamic_colors", Prefs.isDynamicColorsEnabled(requireContext()))
+            // Режим «Только Smart DNS»: каталог серверов, выбранный адрес и блокировка
+            // QUIC. Без них после переноса настроек пользователь получил бы пустой
+            // список DNS — режим включить было бы нечем.
+            put(
+                "smart_dns_entries",
+                org.json.JSONArray(
+                    SmartDnsCatalog.serializeEntries(Prefs.getSmartDnsEntries(requireContext()))
+                )
+            )
+            put("smart_dns_selected", Prefs.getSelectedSmartDns(requireContext()))
+            put("smart_dns_block_quic", Prefs.isSmartDnsBlockQuic(requireContext()))
         }
     }
 
@@ -1472,6 +1543,31 @@ class SettingsFragment : Fragment(), TabScrollable {
                 binding.dynamicColorsSwitch.isChecked =
                     Prefs.isDynamicColorsEnabled(requireContext())
             }
+            // Режим «Только Smart DNS»: каждое поле восстанавливается, только если оно
+            // есть в бэкапе — старый бэкап не должен обнулять каталог DNS и QUIC.
+            if (obj.has("smart_dns_entries")) {
+                Prefs.setSmartDnsEntries(
+                    requireContext(),
+                    SmartDnsCatalog.parseEntries(obj.opt("smart_dns_entries")?.toString())
+                )
+            }
+            if (obj.has("smart_dns_selected")) {
+                Prefs.setSelectedSmartDns(
+                    requireContext(),
+                    obj.optString("smart_dns_selected", "")
+                )
+            }
+            if (obj.has("smart_dns_block_quic")) {
+                Prefs.setSmartDnsBlockQuic(
+                    requireContext(),
+                    obj.optBoolean("smart_dns_block_quic", true)
+                )
+                binding.smartDnsBlockQuicSwitch.isChecked =
+                    Prefs.isSmartDnsBlockQuic(requireContext())
+            }
+            // Движок мог прийти из бэкапа (в том числе Smart DNS): группа кнопок и
+            // видимость блоков должны догнать prefs.
+            syncModeButtons()
             // Движок и Split-режим могли прийти из бэкапа: пересчитываем видимость блоков.
             updateContextualAvailability()
             // Конфиг собран из старых настроек — пересоберём его при следующем запуске.

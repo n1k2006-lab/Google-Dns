@@ -30,6 +30,13 @@
 # как тега узла), bootstrap-DNS TUN в LibboxPlatformAdapter и ветки TunnelVpnService
 # (минимальный конфиг без подписок, скан SmartDnsProbe, health-check без measureDelay).
 # UI вкладок и бэкап остаются на Часть 11.
+# Часть 11: проверяем UI режима «Только Smart DNS» — чистую модель строк
+# (SmartDnsListModel: порядок, поиск, фильтры, сводка) и отдельный адаптер
+# SmartDnsAdapter с карточкой item_smart_dns (item_server и ServerAdapter остаются
+# для обычного VPN), третий движок rbSmartDns и тумблер QUIC в настройках, экран
+# серверов (кнопка «Добавить DNS», проверка каталога без VPN, меню ⋮ с удалением и
+# откатом), главную вкладку (флаг 🌐 и имя Smart DNS), список серверов в шторке
+# уведомлений и поля smart_dns_* в JSON-бэкапе.
 
 import os
 import re
@@ -393,6 +400,8 @@ for icon_name in (
     "ic_visibility_off",
     "ic_speed",
     "ic_refresh",
+    # Часть 11: «Добавить DNS» в списке Smart DNS.
+    "ic_add",
 ):
     icon_path = f"app/src/main/res/drawable/{icon_name}.xml"
     assert os.path.exists(icon_path), f"Нет иконки {icon_name}.xml"
@@ -471,6 +480,9 @@ for view_id in (
     "modeGroup",
     "rbBuiltin",
     "rbV2rayNg",
+    "rbSmartDns",
+    "smartDnsBlockQuicSwitch",
+    "smartDnsBlockQuicHint",
     "splitModeGroup",
     "rbSplitInclude",
     "rbSplitExclude",
@@ -1057,6 +1069,7 @@ for layout_name in (
     "fragment_servers",
     "fragment_settings",
     "item_server",
+    "item_smart_dns",
     "item_app",
     "dialog_app_picker",
     "activity_gemini_launcher",
@@ -1363,7 +1376,7 @@ assert settings_layout.count('app:singleSelection="true"') >= 3 and \
     settings_layout.count('app:selectionRequired="true"') >= 3, \
     "Группы кнопок: singleSelection + selectionRequired"
 for button_id in (
-    "rbBuiltin", "rbV2rayNg",
+    "rbBuiltin", "rbV2rayNg", "rbSmartDns",
     "rbSplitInclude", "rbSplitExclude",
     "rbStopScreenOff", "rbStopIdle", "rbStopManual",
 ):
@@ -1372,9 +1385,10 @@ for button_id in (
         "com.google.android.material.button.MaterialButton",
         "fragment_settings.xml"
     )
-assert settings_layout.count('style="?attr/materialButtonOutlinedStyle"') == 7, \
-    "У каждой из семи кнопок групп — outlined-стиль"
-for short_label in ("Встроенный", "v2rayNG", "Только выбранные", "Кроме выбранных",
+assert settings_layout.count('style="?attr/materialButtonOutlinedStyle"') == 8, \
+    "У каждой из восьми кнопок групп — outlined-стиль"
+for short_label in ("Встроенный", "v2rayNG", "Smart DNS",
+                    "Только выбранные", "Кроме выбранных",
                     "Экран", "Простой", "Вручную"):
     assert f'android:text="{short_label}"' in settings_layout, \
         f"Нет подписи кнопки «{short_label}»"
@@ -1391,7 +1405,8 @@ assert 'android:layout_marginTop="6dp"' in stop_hint_element, \
 
 # CheckBox заменены на MaterialSwitch, id сохранены.
 for switch_id in ("adBlockCheckBox", "pinNodeCheckBox", "dynamicColorsSwitch",
-                  "bypassLocalDomainsSwitch", "autoMonitorSwitch"):
+                  "bypassLocalDomainsSwitch", "autoMonitorSwitch",
+                  "smartDnsBlockQuicSwitch"):
     assert_element_tag(
         settings_layout, switch_id,
         "com.google.android.material.materialswitch.MaterialSwitch",
@@ -1401,8 +1416,8 @@ assert "com.google.android.material.checkbox.MaterialCheckBox" not in settings_l
     "Галочки в настройках должны быть заменены MaterialSwitch"
 assert settings_layout.count(
     "com.google.android.material.materialswitch.MaterialSwitch"
-) == 5, ("Пять нативных переключателей — закрепление, реклама, Material You, "
-         "локальные сайты и автозапуск по приложениям")
+) == 6, ("Шесть нативных переключателей — закрепление, реклама, Material You, "
+         "локальные сайты, автозапуск по приложениям и блокировка QUIC в Smart DNS")
 assert "com.google.android.material.divider.MaterialDivider" in settings_layout, \
     "Между строками переключателей нужен MaterialDivider"
 for switch_attr in ('android:minHeight="48dp"', 'android:textSize="14sp"'):
@@ -1473,7 +1488,8 @@ assert "syncModeButtons()" in import_backup_body, \
     "Импорт бэкапа не синхронизирует переключатель движка"
 
 # Тактильный отклик у нативных переключателей.
-for switch_name in ("adBlockCheckBox", "pinNodeCheckBox", "bypassLocalDomainsSwitch"):
+for switch_name in ("adBlockCheckBox", "pinNodeCheckBox", "bypassLocalDomainsSwitch",
+                    "smartDnsBlockQuicSwitch"):
     switch_listener = settings_code.split(
         f"binding.{switch_name}.setOnCheckedChangeListener"
     )[1][:400]
@@ -1587,11 +1603,14 @@ assert '"theme_mode"' in settings_code and '"dynamic_colors"' in settings_code, 
 # --- Контекстная доступность настроек ---
 assert "private fun updateContextualAvailability()" in settings_code, \
     "Нет переключения доступности настроек под режим"
-for card in ("subscriptionCard", "optionsCard", "notificationCard", "stopModeSection"):
+# Подписка не нужна ни v2rayNG (у него свои), ни Smart DNS (DNS без узлов).
+assert "binding.subscriptionCard.isVisible = !v2ray && !smartDns" in settings_code, \
+    "Подписки скрываются в v2rayNG и в режиме Smart DNS"
+for card in ("optionsCard", "notificationCard", "stopModeSection"):
     assert f"binding.{card}.isVisible = !v2ray" in settings_code, \
         f"В режиме v2rayNG блок {card} должен скрываться"
-assert "binding.engineOnlyHint.isVisible = v2ray" in settings_code, \
-    "В v2rayNG нужен короткий поясняющий текст вместо скрытых блоков"
+assert "binding.engineOnlyHint.isVisible = v2ray || smartDns" in settings_code, \
+    "В v2rayNG и Smart DNS нужен короткий поясняющий текст вместо скрытых блоков"
 assert "binding.monitorDelayGroup.isEnabled = !monitorDelayInactive" in settings_code and \
     "binding.monitorDelayGroup.alpha = if (monitorDelayInactive) 0.5f else 1f" in settings_code, \
     "Чипы задержки автоотключения должны гаснуть в exclude и при выключенном автозапуске"
@@ -1653,8 +1672,9 @@ assert "const val KEY_BYPASS_LOCAL_DOMAINS" in prefs_code, \
 assert "fun isBypassLocalDomains(" in prefs_code and \
     "fun setBypassLocalDomains(" in prefs_code, \
     "Prefs не читает/не сохраняет обход локальных доменов"
-assert "binding.bypassLocalDomainsSwitch.isVisible = !v2ray && exclude" in settings_code, \
-    "Переключатель локальных сайтов виден только во встроенном движке и EXCLUDE"
+assert "binding.bypassLocalDomainsSwitch.isVisible = !v2ray && !smartDns && exclude" in \
+    settings_code, \
+    "Переключатель локальных сайтов виден только во встроенном VPN и EXCLUDE"
 assert "setupBypassLocalDomainsSwitch()" in settings_code, \
     "Нет обработчика переключателя локальных сайтов"
 assert 'put("bypass_local_domains"' in settings_code and \
@@ -2509,6 +2529,186 @@ for expected in (
 assert "fun smartDnsUsesServerLabelInAllCompactStyles(" in read_text(
     "app/src/test/java/com/example/googleautotunnel/TunnelNotificationControllerTest.kt"
 ), "TunnelNotificationControllerTest: нет проверки имени сервера Smart DNS в шторке"
+
+
+
+# --- Часть 11: UI режима «Только Smart DNS» на трёх вкладках и в шторке ---
+# Чистая модель строк и отдельный адаптер: обычный режим остаётся на
+# ServerAdapter/item_server, а Smart DNS получает свой список и карточку.
+smart_model_path = f"{BASE}/SmartDnsListModel.kt"
+smart_adapter_path = f"{BASE}/SmartDnsAdapter.kt"
+smart_item_layout_path = "app/src/main/res/layout/item_smart_dns.xml"
+smart_model_test_path = \
+    "app/src/test/java/com/example/googleautotunnel/SmartDnsListModelTest.kt"
+for part11_path in (smart_model_path, smart_adapter_path,
+                    smart_item_layout_path, smart_model_test_path,
+                    "app/src/main/res/drawable/ic_add.xml"):
+    assert os.path.exists(part11_path), f"Часть 11: нет {part11_path}"
+
+smart_model_code = read_text(smart_model_path)
+assert "import android" not in smart_model_code, \
+    "SmartDnsListModel должен оставаться без Android API (JVM-тесты)"
+assert "enum class Filter { ALL, GEMINI, FAST }" in smart_model_code, \
+    "В SmartDnsListModel нет фильтров ALL/GEMINI/FAST"
+for smart_data in ("data class Row(", "data class FilterCounts(", "data class Summary("):
+    assert smart_data in smart_model_code, f"SmartDnsListModel: нет {smart_data}"
+for row_field in (
+    "val address: String",
+    "val name: String",
+    "val protocolLabel: String",
+    "val builtIn: Boolean",
+    "val status: GeminiRegions.Status",
+    "val badgeText: String",
+    "val latencyMs: Int",
+    "val resolvedIp: String?",
+    "val reason: String?",
+    "val isCurrent: Boolean",
+    "val isSelected: Boolean",
+):
+    assert row_field in smart_model_code, f"SmartDnsListModel.Row: нет поля {row_field}"
+assert "SmartDnsSelector.orderForDisplay(entries, highlight, cache, now)" in smart_model_code, \
+    "Порядок строк обязан приходить из SmartDnsSelector.orderForDisplay"
+assert "SmartDnsResultCache.isFresh(" in smart_model_code, \
+    "Просроченный кэш должен сбрасывать задержку и IP"
+assert "SmartDnsResultCache.geminiStatus(" in smart_model_code, \
+    "Статус строки берётся из кэша проверок"
+assert "SmartDnsCatalog.protocolLabel(" in smart_model_code, \
+    "Подпись протокола DoH/DoT/UDP — из каталога"
+for smart_badge in ("Gemini OK", "Заблокирован", "Не проверен", "Недоступен"):
+    assert f'"{smart_badge}"' in smart_model_code, \
+        f"Плашка Smart DNS не умеет показывать «{smart_badge}»"
+for smart_fun in ("fun rows(", "fun filterRows(", "fun filterCounts(", "fun summary("):
+    assert smart_fun in smart_model_code, f"SmartDnsListModel: нет {smart_fun}"
+
+smart_adapter_code = read_text(smart_adapter_path)
+for adapter_marker in ("ListAdapter<SmartDnsListModel.Row",
+                       "DiffUtil.ItemCallback<SmartDnsListModel.Row>",
+                       "TunnelUi.pingColor(row.latencyMs)",
+                       "BadgeStyle(R.color.state_running_container",
+                       "onActions(row)"):
+    assert adapter_marker in smart_adapter_code, f"SmartDnsAdapter: нет {adapter_marker}"
+for smart_color in ("R.color.state_running_container", "R.color.state_blocked_container",
+                    "R.color.state_stopped_container"):
+    assert smart_color in smart_adapter_code, f"SmartDnsAdapter не использует {smart_color}"
+
+smart_item_layout = read_text(smart_item_layout_path)
+for smart_view in ("smartDnsCard", "smartDnsCurrent", "smartDnsProtocol",
+                   "smartDnsName", "smartDnsAddress", "smartDnsDetails",
+                   "smartDnsPing", "smartDnsBadge", "smartDnsMore"):
+    assert f"@+id/{smart_view}" in smart_item_layout, \
+        f"В item_smart_dns.xml нет {smart_view}"
+assert "@drawable/bg_pill" in smart_item_layout, \
+    "Плашка протокола и статуса в item_smart_dns.xml должны использовать bg_pill"
+assert 'android:fontFamily="monospace"' in smart_item_layout and \
+    'android:alpha="0.75"' in smart_item_layout, \
+    "Адрес Smart DNS — моноширинный и приглушённый (alpha 0.75)"
+assert "@drawable/ic_more_vert" in smart_item_layout, \
+    "В строке Smart DNS нет кнопки «⋮»"
+
+# Обычный режим не тронут: у него остаются свой адаптер и своя карточка.
+assert "class ServerAdapter(" in adapter_code and "@+id/serverCard" in item_layout, \
+    "Smart DNS не должен заменять ServerAdapter/item_server.xml обычного режима"
+
+# Экран серверов: кнопка добавления, отдельный список и проверка без VPN.
+assert "@+id/addSmartDnsButton" in servers_layout and \
+    'android:text="Добавить DNS"' in servers_layout, \
+    "В fragment_servers.xml нет кнопки «Добавить DNS»"
+assert "private fun syncDisplayMode()" in servers_code, \
+    "Нет переключения списка между узлами и каталогом Smart DNS"
+assert "binding.serversList.adapter = expected" in servers_code, \
+    "syncDisplayMode обязан переключать адаптер списка"
+for smart_hide in ("binding.pingButton.isVisible = !smart",
+                   "binding.refreshBaseButton.isVisible = !smart",
+                   "binding.sortButton.isVisible = !smart",
+                   "binding.chipFavorites.isVisible = !smart",
+                   "binding.chipHidden.isVisible = !smart",
+                   "binding.addSmartDnsButton.isVisible = smart"):
+    assert smart_hide in servers_code, f"Smart DNS: нет {smart_hide}"
+assert '"Smart DNS выключен · нажмите на сервер для подключения"' in servers_code, \
+    "Баннер выключенного Smart DNS не объясняет, что список всё равно рабочий"
+assert "SmartDnsProbe.probeAll(" in servers_code and \
+    "Prefs.saveSmartDnsCache(" in servers_code, \
+    "Проверка каталога без VPN должна писать результаты в кэш"
+assert "smartDnsProbeJob?.cancel()" in servers_code and \
+    "singleSmartDnsProbeJob?.cancel()" in servers_code, \
+    "Фоновые пробы Smart DNS отменяются при уходе с экрана"
+for smart_action in ("private fun selectSmartDnsServer(",
+                     "private fun showSmartDnsActions(",
+                     "private fun showAddSmartDnsDialog(",
+                     "private fun removeSmartDns(",
+                     "private fun probeSmartDns("):
+    assert smart_action in servers_code, f"ServersFragment: нет {smart_action}"
+assert '"Нельзя удалить последний Smart DNS"' in servers_code, \
+    "Удаление последнего Smart DNS должно быть запрещено"
+assert "SmartDnsCatalog.removeEntry(" in servers_code and \
+    "SmartDnsCatalog.addEntry(" in servers_code, \
+    "Удаление и добавление идут через чистый каталог"
+assert "TunnelVpnService.ACTION_RESTART" in servers_code, \
+    "Тап по Smart DNS в обычном работающем режиме должен перезапускать туннель"
+assert "SmartDnsCatalog.DEFAULT_ENTRIES" in servers_code, \
+    "«Сбросить пресеты» возвращает стартовый каталог"
+
+# Настройки: третий движок, тумблер QUIC и бэкап.
+assert "@+id/rbSmartDns" in settings_layout and 'android:text="Smart DNS"' in settings_layout, \
+    "В modeGroup нет третьей кнопки «Smart DNS»"
+assert "Prefs.MODE_SMART_DNS -> R.id.rbSmartDns" in settings_code, \
+    "syncModeButtons не знает про режим Smart DNS"
+assert "R.id.rbSmartDns -> Prefs.MODE_SMART_DNS" in settings_code, \
+    "setupModeSelector не сохраняет режим Smart DNS"
+assert "Prefs.isSmartDnsBlockQuic(requireContext())" in settings_code and \
+    "Prefs.setSmartDnsBlockQuic(requireContext(), checked)" in settings_code, \
+    "Тумблер QUIC не читает и не сохраняет настройку"
+assert "binding.smartDnsBlockQuicSwitch.isVisible = smartDns" in settings_code and \
+    "binding.smartDnsBlockQuicHint.isVisible = smartDns" in settings_code, \
+    "Тумблер и подсказка QUIC видны только в режиме Smart DNS"
+assert "binding.adBlockCheckBox.isVisible = !v2ray && !smartDns" in settings_code, \
+    "В Smart DNS блокировка рекламы скрыта: DNS задаётся сервером"
+export_body = settings_code.split("private fun buildBackupJson(")[1].split(
+    "private fun importBackup("
+)[0]
+for backup_key in ('"smart_dns_entries"', '"smart_dns_selected"', '"smart_dns_block_quic"'):
+    assert backup_key in export_body, f"Экспорт JSON не сохраняет {backup_key}"
+    assert f"obj.has({backup_key})" in settings_code, \
+        f"Импорт JSON не восстанавливает {backup_key} (обратная совместимость)"
+assert "SmartDnsCatalog.serializeEntries(Prefs.getSmartDnsEntries(requireContext()))" in \
+    settings_code, "Каталог Smart DNS в бэкап сохраняется через SmartDnsCatalog"
+assert "SmartDnsCatalog.parseEntries(" in settings_code, \
+    "Импорт каталога идёт через SmartDnsCatalog.parseEntries"
+backup_body = settings_code.split("private fun importBackup(")[1]
+for restored in ("syncModeButtons()", "updateContextualAvailability()",
+                 "binding.smartDnsBlockQuicSwitch.isChecked"):
+    assert restored in backup_body, f"Импорт бэкапа не обновляет {restored}"
+
+# Главная: нейтральный флаг и имя Smart DNS вместо разбора URL как тега узла.
+assert "TunnelState.SMART_DNS_FLAG" in home_code, \
+    "Главная не показывает нейтральный флаг Smart DNS"
+assert "snapshot.currentNodeLabel.ifEmpty { snapshot.currentNode }" in home_code, \
+    "Главная должна показывать имя Smart DNS, а не разбирать URL как тег страны"
+assert "SmartDnsSelector.pickOnStart(" in home_code and \
+    '"Smart DNS: ${it.name}"' in home_code, \
+    "При выключенном VPN главная показывает сервер следующего запуска"
+assert "binding.quickTrust.isVisible = running && !smartDns" in home_code, \
+    "В Smart DNS кнопка «Доверять» не нужна: проверка идёт напрямую"
+
+# Шторка: в Smart DNS её строки — DNS-серверы с тем же ACTION_SELECT_SERVER.
+assert "isSmartDnsActive()" in notifications_code and \
+    "smartDnsAddress()" in notifications_code, \
+    "Список серверов в шторке не умеет режим Smart DNS"
+assert "SmartDnsListModel.rows(" in notifications_code, \
+    "Строки шторки Smart DNS строятся той же моделью, что и экран"
+assert "isSmartDnsActive = { activeSmartDnsSession }" in service and \
+    "smartDnsAddress = { activeSmartDnsAddress }" in service, \
+    "Сервис не передаёт шторке состояние Smart DNS"
+
+smart_test_code = read_text(smart_model_test_path)
+for smart_test in (
+    "fun rowsBuildStatusLatencyAndProtocolLabels(",
+    "fun rowsShowShortErrorBadgeForFreshFailure(",
+    "fun rowsSearchMatchesNameAddressProtocolAndResolvedIp(",
+    "fun filtersAndCountsSplitGeminiAndFast(",
+    "fun summaryCountsStatusesAndAveragesMeasuredLatency(",
+):
+    assert smart_test in smart_test_code, f"SmartDnsListModelTest: нет {smart_test}"
 
 
 print("OK: вкладки (главная/серверы/настройки), список серверов, режимы, шторка, "
