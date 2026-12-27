@@ -29,13 +29,14 @@ import kotlin.math.roundToInt
  *
  * @param onSelect тап по строке — переключить узел
  * @param onFavorite ⭐/☆ — избранное
- * @param onTrust ✅ — «Gemini здесь работает»
  * @param onLongPress долгое нажатие и кнопка «⋮» — шторка действий с сервером
+ *
+ * «Доверять» (Gemini здесь работает) живёт только в шторке: в строке действие
+ * дублировало цветную плашку статуса и перегружало правый край карточки.
  */
 class ServerAdapter(
     private val onSelect: (ServerPickerModel.Row) -> Unit,
     private val onFavorite: (ServerPickerModel.Row) -> Unit,
-    private val onTrust: (ServerPickerModel.Row) -> Unit,
     private val onLongPress: (ServerPickerModel.Row) -> Unit
 ) : ListAdapter<ServerPickerModel.Row, ServerAdapter.RowHolder>(DIFF) {
 
@@ -167,19 +168,6 @@ class ServerAdapter(
                 ColorStateList.valueOf(favoriteTint)
             )
 
-            // «Доверять» подсвечивается только у подтверждённого ✅ узла.
-            val trustActive = !row.isBlacklisted && !row.dead && row.badge.startsWith("✅")
-            val trustTint = if (trustActive) {
-                ContextCompat.getColor(context, R.color.state_running)
-            } else {
-                MaterialColors.getColor(
-                    binding.rowTrust,
-                    com.google.android.material.R.attr.colorOnSurfaceVariant
-                )
-            }
-            ImageViewCompat.setImageTintList(binding.rowTrust, ColorStateList.valueOf(trustTint))
-            binding.rowTrust.alpha = if (row.isBlacklisted) 0.35f else 1f
-
             ImageViewCompat.setImageTintList(
                 binding.rowMore,
                 ColorStateList.valueOf(
@@ -203,10 +191,6 @@ class ServerAdapter(
             binding.rowFavorite.setOnClickListener {
                 TunnelUi.hapticTap(it)
                 onFavorite(row)
-            }
-            binding.rowTrust.setOnClickListener {
-                TunnelUi.hapticTap(it)
-                onTrust(row)
             }
             // «⋮» открывает ту же шторку, что и долгое нажатие по карточке.
             binding.rowMore.setOnClickListener {

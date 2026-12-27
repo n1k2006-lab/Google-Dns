@@ -14,16 +14,75 @@
         android:paddingTop="12dp"
         android:paddingEnd="16dp">
 
-        <TextView
-            android:id="@+id/serversSummary"
+        <!-- Сводка и компактный переключатель сортировки: «Умная» → «По пингу» → «По стране». -->
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:ellipsize="end"
-            android:fontFeatureSettings="tnum"
-            android:maxLines="1"
-            android:text="Серверы не загружены"
-            android:textColor="?attr/colorOnSurfaceVariant"
-            android:textSize="12sp" />
+            android:baselineAligned="false"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/serversSummary"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:fontFeatureSettings="tnum"
+                android:maxLines="1"
+                android:text="Серверы не загружены"
+                android:textColor="?attr/colorOnSurfaceVariant"
+                android:textSize="12sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/sortButton"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:insetBottom="0dp"
+                android:insetTop="0dp"
+                android:minHeight="0dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="10dp"
+                android:paddingVertical="4dp"
+                android:text="Умная"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <!-- Оффлайн-режим: список читается из кэша конфига, туннель поднимается
+             тапом по серверу. Баннер виден только когда VPN выключен. -->
+        <LinearLayout
+            android:id="@+id/serversOfflineBanner"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:baselineAligned="false"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/serversOfflineText"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="VPN выключен · нажмите на сервер для подключения"
+                android:textColor="?attr/colorOnSurfaceVariant"
+                android:textSize="12sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/serversOfflineStart"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:insetBottom="0dp"
+                android:insetTop="0dp"
+                android:minWidth="0dp"
+                android:text="Включить"
+                android:textSize="13sp" />
+        </LinearLayout>
 
         <LinearLayout
             android:id="@+id/serversScanBox"
@@ -192,6 +251,20 @@
             app:iconPadding="6dp"
             app:iconSize="18dp" />
     </LinearLayout>
+
+    <!-- Тонкий прогресс батчевого пинга: виден только во время замера задержек. -->
+    <com.google.android.material.progressindicator.LinearProgressIndicator
+        android:id="@+id/serversPingBar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="16dp"
+        android:layout_marginTop="6dp"
+        android:layout_marginEnd="16dp"
+        android:indeterminate="false"
+        android:max="100"
+        android:visibility="gone"
+        app:trackCornerRadius="4dp"
+        app:trackThickness="4dp" />
 
     <!-- Список с Pull-to-Refresh: свайп вниз запускает пинги всех узлов.
          Пустое состояние — оверлей поверх списка в том же контейнере. -->

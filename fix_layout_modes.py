@@ -241,7 +241,6 @@ for view_id in (
     "rowTag",
     "rowPing",
     "rowFavorite",
-    "rowTrust",
     "rowMore",
 ):
     assert f"@+id/{view_id}" in item_layout, f"В item_server.xml нет {view_id}"
@@ -251,9 +250,15 @@ for attr in ('app:cardCornerRadius="16dp"', 'app:cardElevation="0dp"',
     assert attr in item_layout, f"Карточка сервера: нет {attr}"
 assert "@drawable/bg_pill" in item_layout, \
     "Индикатор узла и плашка статуса должны использовать bg_pill"
-for icon in ("@drawable/ic_star_border", "@drawable/ic_verified_user",
-             "@drawable/ic_more_vert"):
+for icon in ("@drawable/ic_star_border", "@drawable/ic_more_vert"):
     assert icon in item_layout, f"В строке сервера нет иконки {icon}"
+# Правая часть строки очищена: «Доверять» (Gemini здесь работает) живёт только
+# в шторке действий (⋮ / долгое нажатие), а статус виден на цветной плашке.
+assert "rowTrust" not in item_layout, "Кнопка «Доверять» убрана из строки сервера"
+assert "rowTrust" not in adapter_code, \
+    "ServerAdapter больше не держит кнопку «Доверять»: действие в шторке"
+# Тег узла лёгкий: моноширинный, мелкий и приглушённый — взгляд цепляет страну и пинг.
+assert 'android:alpha="0.75"' in item_layout, "Тег узла должен быть приглушён (alpha 0.75)"
 assert 'android:fontFamily="monospace"' in item_layout, \
     "Тег узла (rowTag) должен быть моноширинным"
 for color in ("ping_fast", "ping_medium", "ping_slow"):
@@ -1067,11 +1072,35 @@ assert "pingAllServers(fromSwipe = true)" in servers_code, \
     "Pull-to-Refresh должен звать pingAllServers(fromSwipe = true)"
 assert servers_code.count("serversSwipeRefresh.isRefreshing = false") >= 3, \
     "Индикатор обновления должен сбрасываться и в finally, и при раннем выходе"
-assert "binding.serversSwipeRefresh.isVisible = running && !empty" in servers_code and \
-    "binding.serversList.isVisible = running && !empty" in servers_code, \
+assert "binding.serversSwipeRefresh.isVisible = loaded && hasRows" in servers_code and \
+    "binding.serversList.isVisible = loaded && hasRows" in servers_code, \
     "Список и Pull-to-Refresh прячутся вместе с пустым состоянием"
 assert "binding.serversSwipeRefresh.isEnabled =" in servers_code, \
     "Во время скана Pull-to-Refresh должен отключаться"
+
+# Оффлайн-режим: список серверов читается из кэша конфига и доступен без VPN,
+# а тап по серверу поднимает туннель сразу на выбранном узле.
+assert "CachedServerList.parse(" in servers_code, \
+    "Оффлайн-список серверов должен собираться из кэша конфига"
+assert "TunnelVpnService.CACHE_FILE_NAME" in servers_code, \
+    "Оффлайн-режим читает кэш конфига (CACHE_FILE_NAME)"
+assert "binding.serversOfflineBanner.isVisible = !running && loaded && hasRows" in servers_code, \
+    "Баннер «VPN выключен» показывается только без VPN и при непустом списке"
+assert "TunnelVpnService.ACTION_START" in servers_code and \
+    "TunnelVpnService.EXTRA_SERVER_NAME" in servers_code, \
+    "Тап по серверу без VPN должен стартовать туннель с выбранным узлом"
+assert "loadedFromCache" in servers_code, \
+    "Оффлайн-кэш должен перечитываться живыми данными после подъёма туннеля"
+
+# Батчевый пинг: тонкий прогресс-бар и постепенные обновления вместо одного ожидания.
+assert "@+id/serversPingBar" in servers_layout, "Нет прогресс-бара пингов"
+assert "serversPingBar.isVisible = true" in servers_code and \
+    "serversPingBar.isVisible = false" in servers_code, \
+    "Прогресс пингов показывается на время замера и прячется в finally"
+assert "onProgress" in helper_code, \
+    "TunnelUi.pingAllNodes должен прокидывать колбэк прогресса"
+assert "state.applyDelays(batch)" in servers_code, \
+    "Результаты пингов должны применяться пачками"
 
 # Компактная шапка: три TonalButton с векторными иконками и короткими подписями.
 for button_id, icon in (
@@ -1100,6 +1129,31 @@ assert "updateFilterChips(null)" in servers_code, \
     "При выключенном VPN чипы должны сбрасываться к базовым подписям"
 assert "Показано $visible из ${summary.total}" in servers_code, \
     "Сводка должна оставаться одной аккуратной строкой"
+
+# Сортировка списка: компактная кнопка-цикл рядом со сводкой и три режима в модели.
+assert "@+id/sortButton" in servers_layout, "Нет кнопки сортировки рядом со сводкой"
+assert "enum class SortMode { SMART, PING, COUNTRY }" in picker_model_code, \
+    "Нет режимов сортировки в ServerPickerModel"
+assert "sortMode: SortMode = SortMode.SMART" in picker_model_code, \
+    "SMART должен оставаться режимом сортировки по умолчанию"
+assert "sortMode: ServerPickerModel.SortMode = ServerPickerModel.SortMode.SMART" in \
+    read_text(f"{BASE}/ServerPickerState.kt"), \
+    "ServerPickerState.rows должен принимать sortMode с дефолтом SMART"
+assert "private fun cycleSortMode()" in servers_code, "Кнопка сортировки не переключает режим"
+for sort_label in ("Умная", "По пингу", "По стране"):
+    assert sort_label in servers_code, f"Нет подписи сортировки «{sort_label}»"
+
+# Отмена действий: скрытие узла и снятие звезды откатываются из Snackbar.
+assert "Snackbar.make(" in servers_code, \
+    "Скрытие/снятие звезды должно откатываться через Snackbar"
+assert '.setAction("Отменить")' in servers_code, "У Snackbar нет кнопки «Отменить»"
+assert "private fun restoreSelection(" in servers_code, \
+    "«Отменить» должен возвращать избранное и чёрный список"
+# Сообщения для пользователя — без эмодзи: смысл несут иконки и цвет плашки.
+assert "🙈 Скрыт" not in servers_code and "⭐ Добавлено" not in servers_code, \
+    "Сообщения списка серверов больше не начинаются с эмодзи"
+assert "· найдено ${snapshot.scanOk}" in servers_code, \
+    "Прогресс скана Gemini пишется без эмодзи"
 
 # Плашка статуса: чистая функция badgeStyle + цвета из палитры (обе темы).
 assert "fun badgeStyle(row: ServerPickerModel.Row)" in adapter_code, \

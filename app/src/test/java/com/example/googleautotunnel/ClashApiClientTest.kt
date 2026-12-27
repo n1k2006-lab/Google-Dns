@@ -6,6 +6,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Разбор ответов Clash API: список узлов, активный узел, история задержек и трафик.
@@ -121,4 +122,36 @@ class ClashApiClientTest {
         assertEquals(listOf(120, 64), servers.map { it.delayMs })
         assertTrue("служебный пункт auto не попадает в список", servers.none { it.name == "auto" })
     }
+
+    @Test
+    fun measureDelaysDoesNotReportProgressForEmptyList() {
+        val callbacks = AtomicInteger(0)
+        val client = ClashApiClient(secretProvider = { "" })
+
+        val result = client.measureDelays(
+            nodes = emptyList(),
+            onProgress = { _, _, _, _ -> callbacks.incrementAndGet() }
+        )
+
+        assertTrue(result.isEmpty())
+        assertEquals("по пустому списку прогресс не отдаём", 0, callbacks.get())
+    }
+
+    @Test
+    fun cancelledMeasureDelaysSkipsNetworkAndProgress() {
+        val callbacks = AtomicInteger(0)
+        // Порт 1 заведомо закрыт: если бы замер всё-таки пошёл, тест ловил бы таймаут.
+        val client = ClashApiClient(baseUrl = "http://127.0.0.1:1", secretProvider = { "" })
+
+        val result = client.measureDelays(
+            nodes = listOf("DE-1", "US-2"),
+            timeoutMs = 50,
+            isCancelled = { true },
+            onProgress = { _, _, _, _ -> callbacks.incrementAndGet() }
+        )
+
+        assertTrue("отменённый замер ничего не измеряет", result.isEmpty())
+        assertEquals(0, callbacks.get())
+    }
+
 }

@@ -26,10 +26,22 @@ class ServerPickerModelTest {
         dead: Set<String> = emptySet(),
         cache: Map<String, NodeCountryCache.Entry> = emptyMap(),
         query: String = "",
+        sortMode: ServerPickerModel.SortMode = ServerPickerModel.SortMode.SMART,
         badge: (NodeStatusView.State, Boolean) -> String = { state, _ ->
             NodeStatusView.badge(state)
         }
-    ) = ServerPickerModel.rows(servers, current, favorites, blacklisted, dead, cache, query, now, badge)
+    ) = ServerPickerModel.rows(
+        servers = servers,
+        current = current,
+        favorites = favorites,
+        blacklisted = blacklisted,
+        dead = dead,
+        cache = cache,
+        query = query,
+        now = now,
+        sortMode = sortMode,
+        badge = badge
+    )
 
     @Test
     fun currentGoesFirstThenAllFavorites() {
@@ -174,6 +186,68 @@ class ServerPickerModelTest {
 
         assertEquals(0, summary.total)
         assertEquals(0, summary.averageDelayMs)
+    }
+
+    @Test
+    fun pingSortOrdersByDelayAndKeepsUnmeasuredAtTheEnd() {
+        val servers = listOf(
+            server("DE-a", 200),
+            server("US-b", -1),
+            server("NL-c", 40),
+            server("FR-d", 0)
+        )
+
+        val rows = render(servers = servers, sortMode = ServerPickerModel.SortMode.PING)
+
+        // Живые — по возрастанию пинга; неизмеренные (-1 и 0) уходят в конец,
+        // а между собой сортируются по статусу и имени, чтобы порядок был стабильным.
+        assertEquals(listOf("NL-c", "DE-a", "FR-d", "US-b"), rows.map { it.name })
+    }
+
+    @Test
+    fun pingSortKeepsCurrentNodeOnTop() {
+        val servers = listOf(server("DE-a", 300), server("NL-c", 20))
+
+        val rows = render(
+            servers = servers,
+            current = "DE-a",
+            sortMode = ServerPickerModel.SortMode.PING
+        )
+
+        assertEquals(listOf("DE-a", "NL-c"), rows.map { it.name })
+    }
+
+    @Test
+    fun countrySortUsesLabelAlphabeticallyThenPing() {
+        val servers = listOf(
+            ServerPickerModel.Server(name = "US-b", label = "🇺🇸 США", delayMs = 50),
+            ServerPickerModel.Server(name = "DE-a", label = "🇩🇪 Германия", delayMs = 300),
+            ServerPickerModel.Server(name = "DE-c", label = "🇩🇪 Германия", delayMs = 100)
+        )
+
+        val rows = render(servers = servers, sortMode = ServerPickerModel.SortMode.COUNTRY)
+
+        // «Германия» раньше «США», внутри одной страны — по пингу.
+        assertEquals(listOf("DE-c", "DE-a", "US-b"), rows.map { it.name })
+    }
+
+    @Test
+    fun countrySortStillPutsHiddenNodesAtTheBottom() {
+        val servers = listOf(
+            ServerPickerModel.Server(name = "US-b", label = "🇺🇸 США", delayMs = 50),
+            ServerPickerModel.Server(name = "DE-a", label = "🇩🇪 Германия", delayMs = 300),
+            ServerPickerModel.Server(name = "NL-c", label = "🇳🇱 Нидерланды", delayMs = 10)
+        )
+
+        val rows = render(
+            servers = servers,
+            current = "NL-c",
+            // Скрытый текущий узел всё равно уезжает вниз: правило чёрного списка сильнее.
+            blacklisted = setOf("NL-c"),
+            sortMode = ServerPickerModel.SortMode.COUNTRY
+        )
+
+        assertEquals(listOf("DE-a", "US-b", "NL-c"), rows.map { it.name })
     }
 }
 

@@ -115,10 +115,16 @@ class ServerPickerState {
         }
     }
 
-    /** Строки для отрисовки: снимок под блокировкой, отрисовка — уже снаружи. */
+    /**
+     * Строки для отрисовки: снимок под блокировкой, отрисовка — уже снаружи.
+     *
+     * [sortMode] стоит перед [badge], чтобы вызов с лямбдой в хвосте
+     * (`state.rows(query, now) { ... }`) продолжал работать без изменений.
+     */
     fun rows(
         query: String,
         now: Long,
+        sortMode: ServerPickerModel.SortMode = ServerPickerModel.SortMode.SMART,
         badge: (NodeStatusView.State, Boolean) -> String = { state, _ ->
             NodeStatusView.badge(state)
         }
@@ -132,6 +138,7 @@ class ServerPickerState {
             cache = cache,
             query = query,
             now = now,
+            sortMode = sortMode,
             badge = badge
         )
     }

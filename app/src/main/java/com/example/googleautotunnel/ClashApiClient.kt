@@ -270,16 +270,22 @@ class ClashApiClient(
 
     /**
      * Параллельный замер задержек с быстрой реакцией на отмену ([isCancelled] / прерывание потока).
+     *
+     * [onProgress] вызывается после каждого замера (счётчик [AtomicInteger] общий для пула):
+     * список пингов «оживает» постепенно, а не после замера всех 80 узлов.
      */
     fun measureDelays(
         nodes: List<String>,
         timeoutMs: Int = DEFAULT_DELAY_TIMEOUT_MS,
         maxWaitMs: Long = 90_000L,
         parallelism: Int = 5,
-        isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted }
+        isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
+        onProgress: ((node: String, delayMs: Int, completed: Int, total: Int) -> Unit)? = null
     ): Map<String, Int> {
         if (nodes.isEmpty() || isCancelled()) return emptyMap()
         val result = ConcurrentHashMap<String, Int>()
+        val completed = AtomicInteger(0)
+        val total = nodes.size
         val pool = Executors.newFixedThreadPool(parallelism.coerceAtLeast(1)) { runnable ->
             Thread(runnable, "clash-delay-${threadCounter.getAndIncrement()}").apply {
                 isDaemon = true
@@ -289,7 +295,9 @@ class ClashApiClient(
             for (node in nodes) {
                 pool.execute {
                     if (!isCancelled() && !Thread.currentThread().isInterrupted) {
-                        result[node] = measureDelay(node, timeoutMs)
+                        val delay = measureDelay(node, timeoutMs)
+                        result[node] = delay
+                        onProgress?.invoke(node, delay, completed.incrementAndGet(), total)
                     }
                 }
             }

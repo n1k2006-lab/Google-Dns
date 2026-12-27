@@ -78,9 +78,24 @@ object ServerPickerModel {
     }
 
     /**
-     * Порядок строк: активный узел, избранные, затем по метке статуса и пингу.
-     * Узлы из чёрного списка всегда в самом низу: они видны, но не мешают выбору.
-     * На этом держится подпись «▶ / ⭐ / 🙈» в начале строки.
+     * Режим сортировки списка: «Умная», «По пингу» или «По стране».
+     *
+     * Активный узел и узлы из чёрного списка подчиняются общим правилам во всех
+     * режимах (текущий — наверху, скрытые — внизу), иначе выбранный сервер уезжал
+     * бы из поля зрения при смене сортировки.
+     */
+    enum class SortMode { SMART, PING, COUNTRY }
+
+    /**
+     * Порядок строк.
+     *
+     * Общее для всех режимов: узлы из чёрного списка в самом низу (они видны, но
+     * не мешают выбору), затем активный узел. Дальше решает [sortMode]:
+     *  - [SortMode.SMART] — избранные, метка статуса Gemini, затем пинг;
+     *  - [SortMode.PING] — по возрастанию пинга (неизмеренные в конце), затем статус;
+     *  - [SortMode.COUNTRY] — по алфавиту страны, при равной стране — по пингу.
+     *
+     * На общем порядке держится подпись «▶ / ⭐ / 🙈» в начале строки.
      */
     fun order(
         servers: List<Server>,
@@ -88,20 +103,37 @@ object ServerPickerModel {
         favorites: Set<String>,
         blacklisted: Set<String>,
         cache: Map<String, NodeCountryCache.Entry>,
-        now: Long
-    ): List<Server> = servers.sortedWith(
-        compareBy(
+        now: Long,
+        sortMode: SortMode = SortMode.SMART
+    ): List<Server> {
+        val leading = compareBy<Server>(
             { it.name in blacklisted },
-            { it.name != current },
-            { it.name !in favorites },
-            { NodeStatusView.rank(stateOf(it.name, cache, now)) },
-            { it.delayMs <= 0 },
-            { it.delayMs.coerceAtLeast(0) }
+            { it.name != current }
         )
-    )
+        val tail = when (sortMode) {
+            SortMode.SMART -> compareBy<Server>(
+                { it.name !in favorites },
+                { NodeStatusView.rank(stateOf(it.name, cache, now)) },
+                { it.delayMs <= 0 },
+                { it.delayMs.coerceAtLeast(0) }
+            )
+            SortMode.PING -> compareBy<Server>(
+                { it.delayMs <= 0 },
+                { it.delayMs.coerceAtLeast(0) },
+                { NodeStatusView.rank(stateOf(it.name, cache, now)) },
+                { it.name }
+            )
+            SortMode.COUNTRY -> compareBy<Server>(
+                { it.label.lowercase() },
+                { it.delayMs <= 0 },
+                { it.delayMs.coerceAtLeast(0) }
+            )
+        }
+        return servers.sortedWith(leading.then(tail))
+    }
 
     /**
-     * Строки для отрисовки: порядок плюс фильтр поиска.
+     * Строки для отрисовки: порядок ([order] с учётом [sortMode]) плюс фильтр поиска.
      *
      * @param badge подпись статуса. Текст («⛔ не отвечает» для мёртвого узла или
      *   [NodeStatusView.badge]) задаёт Activity: строки интерфейса не должны
@@ -117,13 +149,14 @@ object ServerPickerModel {
         cache: Map<String, NodeCountryCache.Entry>,
         query: String,
         now: Long,
+        sortMode: SortMode = SortMode.SMART,
         badge: (NodeStatusView.State, Boolean) -> String = { state, _ ->
             NodeStatusView.badge(state)
         }
     ): List<Row> {
         val q = query.trim().lowercase()
         val result = ArrayList<Row>(servers.size)
-        for (server in order(servers, current, favorites, blacklisted, cache, now)) {
+        for (server in order(servers, current, favorites, blacklisted, cache, now, sortMode)) {
             val isDead = server.name in dead
             val isBlacklisted = server.name in blacklisted
             val row = Row(

@@ -25,11 +25,14 @@ import com.example.googleautotunnel.databinding.BottomSheetServerActionsBinding
 import com.example.googleautotunnel.databinding.FragmentServersBinding
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.color.MaterialColors
+import com.google.android.material.snackbar.Snackbar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Вкладка «Серверы»: полноценный экран вместо старого AlertDialog.
@@ -52,10 +55,24 @@ class ServersFragment : Fragment(), TabScrollable {
     private val ui = Handler(Looper.getMainLooper())
 
     private var filter = Filter.ALL
+
+    /** Режим сортировки строк: переключается компактной кнопкой рядом со сводкой. */
+    private var sortMode = ServerPickerModel.SortMode.SMART
     private var autoPingStarted = false
     private var pinging = false
     private var loading = false
     private var startAfterPermission = false
+
+    /** Узел, который нужно поднять после выдачи VPN-разрешения (тап по серверу). */
+    private var pendingServerName: String? = null
+
+    /** Список отрисован из кэша конфига (VPN выключен): при готовности туннеля перечитаем. */
+    private var loadedFromCache = false
+
+    /** Накопитель батчевого пинга: пишут потоки пула, сбрасывает главный поток. */
+    private val pingBatch = ConcurrentHashMap<String, Int>()
+    private var pingFlushScheduled = false
+    private val pingFlushRunnable = Runnable { flushPingBatch() }
 
     /** Пул пингов: отменяется при уходе с экрана и остановке туннеля. */
     private var pingJob: Job? = null
@@ -72,10 +89,14 @@ class ServersFragment : Fragment(), TabScrollable {
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (startAfterPermission && result.resultCode == Activity.RESULT_OK) {
-            startTunnel()
-        }
+        // Запомненный узел важнее простого «Запустить VPN»: пользователь выбрал сервер.
+        val requestedNode = pendingServerName
+        pendingServerName = null
+        val startPlain = startAfterPermission
         startAfterPermission = false
+        if (result.resultCode == Activity.RESULT_OK) {
+            if (requestedNode != null) startTunnel(requestedNode) else if (startPlain) startTunnel()
+        }
     }
 
     override fun onCreateView(
@@ -91,7 +112,6 @@ class ServersFragment : Fragment(), TabScrollable {
         adapter = ServerAdapter(
             onSelect = ::selectServer,
             onFavorite = ::toggleFavorite,
-            onTrust = ::trustServer,
             onLongPress = ::showServerActionsSheet
         )
         binding.serversList.layoutManager = LinearLayoutManager(requireContext())
@@ -124,11 +144,18 @@ class ServersFragment : Fragment(), TabScrollable {
 
         binding.pingButton.setOnClickListener { pingAllServers() }
         binding.geminiScanButton.setOnClickListener { toggleGeminiScan() }
+        // Сортировка: цикл «Умная» → «По пингу» → «По стране» с подписью на кнопке.
+        binding.sortButton.setOnClickListener {
+            TunnelUi.hapticTap(it)
+            cycleSortMode()
+        }
+        updateSortButton()
         binding.refreshBaseButton.setOnClickListener {
             TunnelUi.refreshNodeBase(requireContext())
             // Старый список относился к прежнему конфигу: покажем пустое состояние,
             // а узлы загрузятся заново после повторного запуска VPN.
             state.clear()
+            loadedFromCache = false
             // Новый список — новый автопинг: без сброса флага пинги после
             // повторного запуска VPN больше не считались бы сами.
             autoPingStarted = false
@@ -137,6 +164,8 @@ class ServersFragment : Fragment(), TabScrollable {
             updateEmptyState()
         }
         binding.serversStartVpn.setOnClickListener { onStartVpnClicked() }
+        // «Включить» в оффлайн-баннере: обычный запуск туннеля без выбранного узла.
+        binding.serversOfflineStart.setOnClickListener { onStartVpnClicked() }
 
         observeTunnelState()
         observeCacheUpdates()
@@ -153,10 +182,12 @@ class ServersFragment : Fragment(), TabScrollable {
         updateEmptyState()
         // Список уже загружен — возврат из шторки не должен перезапускать загрузку
         // и автопинг: иначе пинги и фильтр сбрасывались бы при каждом возврате.
-        if (TunnelVpnService.isRunning && !state.isLoaded()) {
-            loadServers()
-        } else {
-            renderScan(TunnelState.snapshot())
+        when {
+            // Оффлайн-кэш устарел, как только поднялся туннель: нужны живые узлы.
+            TunnelVpnService.isRunning && (!state.isLoaded() || loadedFromCache) -> loadServers()
+            // VPN выключен — показываем базу из кэша конфига, а не пустую заглушку.
+            !TunnelVpnService.isRunning && !state.isLoaded() -> loadCachedServers()
+            else -> renderScan(TunnelState.snapshot())
         }
     }
 
@@ -170,10 +201,10 @@ class ServersFragment : Fragment(), TabScrollable {
         if (hidden || _binding == null) return
         refreshCacheSnapshotAsync()
         updateEmptyState()
-        if (TunnelVpnService.isRunning && !state.isLoaded()) {
-            loadServers()
-        } else if (state.isLoaded()) {
-            refreshRows()
+        when {
+            TunnelVpnService.isRunning && (!state.isLoaded() || loadedFromCache) -> loadServers()
+            !TunnelVpnService.isRunning && !state.isLoaded() -> loadCachedServers()
+            state.isLoaded() -> refreshRows()
         }
     }
 
@@ -213,16 +244,25 @@ class ServersFragment : Fragment(), TabScrollable {
                     renderScan(snapshot)
                     updateEmptyState()
                     if (TunnelVpnService.isRunning) {
-                        if (!state.isLoaded()) {
-                            loadServers()
-                        } else if (snapshot.currentNode.isNotEmpty() &&
-                            snapshot.currentNode != lastCurrentNode
-                        ) {
-                            // Узел сменили из шторки, скана Gemini или автопереключением:
-                            // подсветка строки должна догнать сервис.
-                            lastCurrentNode = snapshot.currentNode
-                            state.setCurrent(snapshot.currentNode)
-                            refreshRows()
+                        val ready = snapshot.isReady || TunnelState.effectivePhase(
+                            snapshot,
+                            serviceRunning = true,
+                            serviceReady = TunnelVpnService.isReady
+                        ) == TunnelState.Phase.RUNNING
+                        when {
+                            // Живые данные важнее оффлайн-кэша. Clash API отвечает только
+                            // после подъёма libbox, поэтому ждём готовность из TunnelState,
+                            // а не «слепые» 1.5 секунды после запуска.
+                            ready && (!state.isLoaded() || loadedFromCache) -> loadServers()
+                            !state.isLoaded() -> Unit
+                            snapshot.currentNode.isNotEmpty() &&
+                                snapshot.currentNode != lastCurrentNode -> {
+                                // Узел сменили из шторки, скана Gemini или автопереключением:
+                                // подсветка строки должна догнать сервис.
+                                lastCurrentNode = snapshot.currentNode
+                                state.setCurrent(snapshot.currentNode)
+                                refreshRows()
+                            }
                         }
                     } else {
                         // Туннель выключили: пинги по Clash API уже бессмысленны,
@@ -230,6 +270,8 @@ class ServersFragment : Fragment(), TabScrollable {
                         pingJob?.cancel()
                         autoPingStarted = false
                         lastCurrentNode = ""
+                        // Список не прячем: оффлайн-база читается из кэша конфига.
+                        if (!state.isLoaded()) loadCachedServers()
                     }
                 }
             }
@@ -272,12 +314,10 @@ class ServersFragment : Fragment(), TabScrollable {
     private fun renderScan(snapshot: TunnelState.Snapshot) {
         binding.serversScanBox.isVisible = snapshot.scanActive
         binding.geminiScanButton.text = if (snapshot.scanActive) "Стоп скан" else "Gemini"
-        binding.pingButton.isEnabled = !snapshot.scanActive && !pinging
-        binding.serversSwipeRefresh.isEnabled =
-            TunnelVpnService.isRunning && !snapshot.scanActive
+        updateActionsEnabled()
         if (!snapshot.scanActive) return
         binding.serversScanText.text =
-            "${snapshot.scanChecked}/${snapshot.scanTotal} · ✅ ${snapshot.scanOk}"
+            "${snapshot.scanChecked}/${snapshot.scanTotal} · найдено ${snapshot.scanOk}"
         // Индикатор всегда determinate: переключение indeterminate у видимого
         // прогресс-бара не поддерживается и могло бы уронить экран.
         binding.serversScanBar.progress = if (snapshot.scanTotal > 0) {
@@ -288,30 +328,52 @@ class ServersFragment : Fragment(), TabScrollable {
     }
 
     /**
-     * Пустое состояние: VPN выключен — предлагаем запустить; список пуст —
-     * «Обновить базу»; фильтр ничего не нашёл — изменить запрос.
+     * Кнопки, которым нужен живой туннель.
+     *
+     * В оффлайне список читается из кэша конфига, а Clash API недоступен: пинги
+     * и скан Gemini выключены. «Стоп скан» остаётся нажимаемым — отмена проверки
+     * не зависит от состояния туннеля.
+     */
+    private fun updateActionsEnabled() {
+        if (_binding == null) return
+        val online = TunnelVpnService.isRunning
+        val scanActive = TunnelState.snapshot().scanActive
+        binding.pingButton.isEnabled = online && !scanActive && !pinging
+        binding.geminiScanButton.isEnabled = online || scanActive
+        binding.serversSwipeRefresh.isEnabled = online && !scanActive
+    }
+
+    /**
+     * Пустое состояние и оффлайн-режим.
+     *
+     * Список показывается и без VPN (база читается из кэша конфига), поэтому
+     * большая заглушка `serversEmpty` остаётся только для реально пустого кэша
+     * и фильтра, который ничего не нашёл.
      */
     private fun updateEmptyState(empty: Boolean = adapter.itemCount == 0) {
         if (_binding == null) return
         val running = TunnelVpnService.isRunning
-        binding.serversEmpty.isVisible = !running || empty
+        val loaded = state.isLoaded()
+        val hasRows = !empty
+        // Список живёт и в оффлайне: избранное, фильтры и шторка работают без VPN.
+        binding.serversList.isVisible = loaded && hasRows
+        binding.serversSwipeRefresh.isVisible = loaded && hasRows
+        binding.serversEmpty.isVisible = !loaded || !hasRows
         binding.serversStartVpn.isVisible = !running
-        binding.serversList.isVisible = running && !empty
-        binding.serversSwipeRefresh.isVisible = running && !empty
-        binding.serversSwipeRefresh.isEnabled =
-            running && !TunnelState.snapshot().scanActive
-        if (!running) {
-            // Список скрыт — индикатор обновления не должен остаться крутиться,
-            // а чипы возвращаются к базовым подписям без счётчиков.
-            binding.serversSwipeRefresh.isRefreshing = false
-            updateFilterChips(null)
-        }
+        // Баннер оффлайна: база показана, а туннель ещё не поднят.
+        binding.serversOfflineBanner.isVisible = !running && loaded && hasRows
+        if (!running) binding.serversSwipeRefresh.isRefreshing = false
+        // Считать нечего — чипы возвращаются к базовым подписям без счётчиков.
+        if (!loaded || !hasRows) updateFilterChips(null)
         binding.serversEmptyText.text = when {
-            !running -> "VPN выключен — список серверов появится после подключения."
-            !state.isLoaded() -> "Загружаю список серверов…"
-            state.isEmpty() -> "Список серверов пуст — нажмите «Обновить базу»."
+            !loaded && running -> "Загружаю список серверов…"
+            !loaded -> "Читаю список серверов из кэша…"
+            state.isEmpty() && running -> "Список серверов пуст — нажмите «Обновить базу»."
+            state.isEmpty() ->
+                "VPN выключен, а база серверов ещё не загружена. Включите VPN один раз."
             else -> "Ничего не найдено: измените запрос или фильтр."
         }
+        updateActionsEnabled()
     }
 
     /** Свежий снимок кэша стран: его обновляет сервис, читает UI-поток. */
@@ -338,6 +400,9 @@ class ServersFragment : Fragment(), TabScrollable {
                 state.setServers(servers)
                 state.setCurrent(current)
                 state.markLoaded()
+                // Живой список заменил оффлайн-кэш: перечитывать его больше не нужно.
+                loadedFromCache = false
+                lastCurrentNode = current
                 refreshRows()
                 when {
                     error != null -> toast("Не удалось получить список: $error")
@@ -345,6 +410,43 @@ class ServersFragment : Fragment(), TabScrollable {
                     else -> triggerAutoPing()
                 }
             }
+        }
+    }
+
+    /**
+     * Оффлайн-режим: список узлов берём из кэша конфига sing-box.
+     *
+     * Clash API живёт только внутри поднятого туннеля, но база серверов уже лежит
+     * в файле ([TunnelVpnService.CACHE_FILE_NAME]). Разбор идёт в фоне: JSON большой
+     * подписки весит сотни килобайт, а главный поток занят списком.
+     */
+    private fun loadCachedServers() {
+        if (_binding == null || loading || state.isLoaded()) return
+        val appContext = context?.applicationContext ?: return
+        loading = true
+        // Избранное и 🙈 — локальные prefs, а не Clash API: работают и без VPN.
+        state.setFavorites(TunnelUi.loadFavoriteNodes(appContext))
+        state.setBlacklisted(TunnelUi.loadBlacklistedNodes(appContext))
+        viewLifecycleOwner.lifecycleScope.launch {
+            val servers = withContext(Dispatchers.IO) {
+                val file = File(appContext.filesDir, TunnelVpnService.CACHE_FILE_NAME)
+                if (!file.exists()) return@withContext emptyList()
+                val json = try {
+                    file.readText()
+                } catch (_: Exception) {
+                    // Кэш удалили или он занят записью — просто покажем пустое состояние.
+                    null
+                }
+                CachedServerList.parse(json) { node -> TunnelUi.nodeLabel(node) }
+            }
+            loading = false
+            if (_binding == null) return@launch
+            state.setServers(servers)
+            // Активного узла без туннеля нет: подсвечивать нечего.
+            state.setCurrent("")
+            state.markLoaded()
+            loadedFromCache = true
+            refreshRows()
         }
     }
 
@@ -363,6 +465,12 @@ class ServersFragment : Fragment(), TabScrollable {
      * до 45 секунд и не блокируют кнопку «Пинги».
      */
     private fun pingAllServers(fromSwipe: Boolean = false) {
+        // Clash API живёт внутри туннеля: в оффлайне пинговать нечего.
+        if (!TunnelVpnService.isRunning) {
+            if (_binding != null) binding.serversSwipeRefresh.isRefreshing = false
+            toast("Сначала запустите туннель")
+            return
+        }
         // Атомарный захват «пингую»: два быстрых нажатия не запускают два пула потоков.
         if (!state.tryBeginPing()) {
             if (_binding != null) binding.serversSwipeRefresh.isRefreshing = false
@@ -377,16 +485,22 @@ class ServersFragment : Fragment(), TabScrollable {
         val appContext = requireContext().applicationContext
         pinging = true
         binding.pingButton.isEnabled = false
+        // Тонкий прогресс-бар: видно, сколько узлов уже измерено из ${names.size}.
+        binding.serversPingBar.progress = 0
+        binding.serversPingBar.isVisible = true
         // При свайпе индикатор обновления уже показывает, что идёт работа.
         if (!fromSwipe) toast("Проверяю пинги: ${names.size} узлов")
         pingJob?.cancel()
         pingJob = viewLifecycleOwner.lifecycleScope.launch {
             try {
                 val delays = runInterruptible(Dispatchers.IO) {
-                    TunnelUi.pingAllNodes(appContext, names)
+                    TunnelUi.pingAllNodes(appContext, names) { node, delay, completed, total ->
+                        onPingProgress(node, delay, completed, total)
+                    }
                 }
+                // Финальный сброс: последние узлы могли не набрать полную пачку.
+                flushPingBatch()
                 if (_binding == null) return@launch
-                // Задержки и метки «⛔ не отвечает» применяются одним обновлением.
                 state.applyDelays(delays)
                 refreshRows()
                 val alive = delays.count { it.value > 0 }
@@ -394,14 +508,55 @@ class ServersFragment : Fragment(), TabScrollable {
             } finally {
                 // Слот освобождаем всегда, иначе «Пинги» остались бы заблокированы
                 // (в том числе после отмены корутины при остановке VPN).
+                ui.removeCallbacks(pingFlushRunnable)
+                pingFlushScheduled = false
+                pingBatch.clear()
                 state.endPing()
                 pinging = false
                 if (_binding != null) {
-                    binding.pingButton.isEnabled = !TunnelState.snapshot().scanActive
+                    binding.serversPingBar.isVisible = false
                     binding.serversSwipeRefresh.isRefreshing = false
+                    updateActionsEnabled()
                 }
             }
         }
+    }
+
+    /**
+     * Результат одного узла из пула пингов: копим в буфере и сбрасываем пачками.
+     *
+     * Метод зовётся из рабочего потока (`measureDelays`), поэтому прогресс и сброс
+     * идут через главный поток: список обновляется пачкой, а не на каждый узел.
+     */
+    private fun onPingProgress(node: String, delayMs: Int, completed: Int, total: Int) {
+        pingBatch[node] = delayMs
+        ui.post {
+            if (_binding == null) {
+                pingBatch.clear()
+                return@post
+            }
+            binding.serversPingBar.progress =
+                if (total > 0) (completed * 100 / total).coerceIn(0, 100) else 0
+            when {
+                pingBatch.size >= PING_BATCH_SIZE -> flushPingBatch()
+                !pingFlushScheduled -> {
+                    pingFlushScheduled = true
+                    // Медленный пул не должен «замерзать» до полной пачки.
+                    ui.postDelayed(pingFlushRunnable, PING_BATCH_DELAY_MS)
+                }
+            }
+        }
+    }
+
+    /** Сброс накопленных пингов в список: одно обновление вместо одного на узел. */
+    private fun flushPingBatch() {
+        ui.removeCallbacks(pingFlushRunnable)
+        pingFlushScheduled = false
+        if (pingBatch.isEmpty()) return
+        val batch = HashMap(pingBatch)
+        pingBatch.clear()
+        state.applyDelays(batch)
+        if (_binding != null) refreshRows()
     }
 
     /** «Проверить Gemini» запускает полный проход, во время скана — отменяет его. */
@@ -419,7 +574,7 @@ class ServersFragment : Fragment(), TabScrollable {
             TunnelVpnService.ACTION_VERIFY_GEMINI,
             TunnelVpnService.EXTRA_SWEEP_ALL to true
         )
-        toast("Проверяю Gemini на всех серверах: метки ✅/🚫 и пинг появятся в списке")
+        toast("Проверяю Gemini на всех серверах: метки и пинг появятся в списке")
     }
 
     private fun onStartVpnClicked() {
@@ -432,10 +587,23 @@ class ServersFragment : Fragment(), TabScrollable {
         }
     }
 
-    private fun startTunnel() {
-        TunnelUi.sendServiceAction(requireContext(), TunnelVpnService.ACTION_START)
-        // Сервис поднимает libbox и локальный Clash API не мгновенно.
-        ui.postDelayed({ if (_binding != null) loadServers() }, 1_500L)
+    /**
+     * Запуск туннеля. [preferredNode] уходит в `ACTION_START` как `EXTRA_SERVER_NAME`:
+     * сервис сделает этот узел стартовым (важнее избранного).
+     *
+     * Живой список подтянется по событию готовности из [TunnelState]
+     * (см. [observeTunnelState]), поэтому «слепая» пауза перед загрузкой больше не нужна.
+     */
+    private fun startTunnel(preferredNode: String? = null) {
+        if (preferredNode.isNullOrEmpty()) {
+            TunnelUi.sendServiceAction(requireContext(), TunnelVpnService.ACTION_START)
+        } else {
+            TunnelUi.sendServiceAction(
+                requireContext(),
+                TunnelVpnService.ACTION_START,
+                TunnelVpnService.EXTRA_SERVER_NAME to preferredNode
+            )
+        }
     }
 
     /** Готовые строки из [ServerPickerState] + фильтр ChipGroup → адаптер. */
@@ -446,7 +614,7 @@ class ServersFragment : Fragment(), TabScrollable {
             return
         }
         val query = binding.serverSearch.text?.toString().orEmpty()
-        val rows = state.rows(query, System.currentTimeMillis()) { status, dead ->
+        val rows = state.rows(query, System.currentTimeMillis(), sortMode) { status, dead ->
             TunnelUi.badgeOf(status, dead)
         }
         val visible = rows.filter(::matchesFilter)
@@ -495,10 +663,37 @@ class ServersFragment : Fragment(), TabScrollable {
         Filter.HIDDEN -> row.isBlacklisted
     }
 
-    /** Тап по строке: переключаем узел в работающем туннеле. */
+    /**
+     * Следующий режим сортировки по кругу: «Умная» → «По пингу» → «По стране».
+     * Подпись кнопки всегда говорит, как отсортирован список, а сами правила живут
+     * в [ServerPickerModel.order] и покрыты unit-тестами.
+     */
+    private fun cycleSortMode() {
+        sortMode = when (sortMode) {
+            ServerPickerModel.SortMode.SMART -> ServerPickerModel.SortMode.PING
+            ServerPickerModel.SortMode.PING -> ServerPickerModel.SortMode.COUNTRY
+            ServerPickerModel.SortMode.COUNTRY -> ServerPickerModel.SortMode.SMART
+        }
+        updateSortButton()
+        refreshRows()
+    }
+
+    private fun updateSortButton() {
+        if (_binding == null) return
+        binding.sortButton.text = when (sortMode) {
+            ServerPickerModel.SortMode.SMART -> "Умная"
+            ServerPickerModel.SortMode.PING -> "По пингу"
+            ServerPickerModel.SortMode.COUNTRY -> "По стране"
+        }
+    }
+
+    /**
+     * Тап по строке: в работающем туннеле переключаем узел, в оффлайне — поднимаем VPN
+     * сразу на этом сервере.
+     */
     private fun selectServer(row: ServerPickerModel.Row) {
         if (!TunnelVpnService.isRunning) {
-            toast("Сначала запустите туннель")
+            startTunnelWith(row)
             return
         }
         TunnelUi.sendServiceAction(
@@ -509,6 +704,28 @@ class ServersFragment : Fragment(), TabScrollable {
         state.setCurrent(row.name)
         refreshRows()
         toast("Переключение на ${row.label}")
+    }
+
+    /**
+     * Оффлайн-режим: тап по серверу поднимает туннель именно на нём.
+     *
+     * Узел запоминается в [pendingServerName]: если система ещё не давала разрешение
+     * VPN, после системного диалога старт произойдёт с тем же сервером.
+     */
+    private fun startTunnelWith(row: ServerPickerModel.Row) {
+        pendingServerName = row.name
+        val intent = VpnService.prepare(requireContext())
+        if (intent != null) {
+            toast("Разрешите VPN — и подключусь к ${row.label}")
+            vpnPermissionLauncher.launch(intent)
+            return
+        }
+        pendingServerName = null
+        // Строка сразу помечается как стартовая: туннель поднимется именно на ней.
+        state.setCurrent(row.name)
+        refreshRows()
+        startTunnel(row.name)
+        toast("Подключаюсь к ${row.label}")
     }
 
     /** «✅» в строке: доверяем серверу, даже если проверка недоступна. */
@@ -526,26 +743,58 @@ class ServersFragment : Fragment(), TabScrollable {
     }
 
     /**
-     * ⭐/☆ в строке: узел добавляется в набор [TunnelVpnService.KEY_FAVORITE_NODES]
+     * Звезда в строке: узел добавляется в набор [TunnelVpnService.KEY_FAVORITE_NODES]
      * (набор читают бэкап и старт туннеля) и сразу поднимается вверх списка.
-     * Избранный узел не может быть скрытым — 🙈 с него снимается.
+     * Избранный узел не может быть скрытым — метка «скрыт» с него снимается.
+     *
+     * Снятие звезды легко промахнуться, поэтому оно откатывается кнопкой «Отменить»
+     * в Snackbar: возвращаются и избранное, и чёрный список.
      */
     private fun toggleFavorite(row: ServerPickerModel.Row) {
-        val updated = NodeSelection.toggle(state.favorites(), row.name)
+        val previousFavorites = state.favorites()
+        val previousBlacklisted = state.blacklisted()
+        val updated = NodeSelection.toggle(previousFavorites, row.name)
         val starred = row.name in updated
         TunnelUi.saveFavoriteNodes(requireContext(), updated)
         state.setFavorites(updated)
         if (starred) {
-            val blacklisted = state.blacklisted() - row.name
-            if (blacklisted.size != state.blacklisted().size) {
+            val blacklisted = previousBlacklisted - row.name
+            if (blacklisted.size != previousBlacklisted.size) {
                 TunnelUi.saveBlacklistedNodes(requireContext(), blacklisted)
                 state.setBlacklisted(blacklisted)
             }
         }
-        toast(
-            if (starred) "⭐ Добавлено в избранное: ${row.label}"
-            else "Убрано из избранного: ${row.label}"
+        refreshRows()
+        if (starred) {
+            // Добавление отменять нечем: короткое подтверждение, ничего не перекрывает.
+            Snackbar.make(
+                binding.root,
+                "Добавлено в избранное: ${row.label}",
+                Snackbar.LENGTH_SHORT
+            ).show()
+            return
+        }
+        Snackbar.make(
+            binding.root,
+            "Убрано из избранного: ${row.label}",
+            Snackbar.LENGTH_LONG
         )
+            .setAction("Отменить") { restoreSelection(previousFavorites, previousBlacklisted) }
+            .show()
+    }
+
+    /**
+     * Откат избранного и чёрного списка к снимку «до действия».
+     *
+     * Звезда и скрытие связаны: снятие одной могло снять и метку «скрыт», поэтому
+     * Snackbar возвращает оба набора сразу — иначе узел вернулся бы «наполовину».
+     */
+    private fun restoreSelection(favorites: Set<String>, blacklisted: Set<String>) {
+        if (_binding == null) return
+        TunnelUi.saveFavoriteNodes(requireContext(), favorites)
+        TunnelUi.saveBlacklistedNodes(requireContext(), blacklisted)
+        state.setFavorites(favorites)
+        state.setBlacklisted(blacklisted)
         refreshRows()
     }
 
@@ -554,22 +803,25 @@ class ServersFragment : Fragment(), TabScrollable {
      * ([TunnelVpnService.KEY_BLACKLISTED_NODES]) или возвращается из него.
      *
      * Скрытые узлы исключаются из автопереключения и скана Gemini, уходят в самый низ
-     * списка с меткой «🙈 скрыт» и снимаются из избранного. Если скрыли текущий узел,
+     * списка с меткой «скрыт» и снимаются из избранного. Если скрыли текущий узел,
      * сервис сразу переключится на другой (ACTION_SWITCH_SERVER + EXTRA_MANUAL).
+     * Действие откатывается кнопкой «Отменить»: возвращаются оба набора.
      */
     private fun toggleBlacklist(row: ServerPickerModel.Row) {
-        val updated = NodeSelection.toggle(state.blacklisted(), row.name)
+        val previousFavorites = state.favorites()
+        val previousBlacklisted = state.blacklisted()
+        val updated = NodeSelection.toggle(previousBlacklisted, row.name)
         val hidden = row.name in updated
         TunnelUi.saveBlacklistedNodes(requireContext(), updated)
         state.setBlacklisted(updated)
         if (hidden) {
-            val favorites = state.favorites() - row.name
-            if (favorites.size != state.favorites().size) {
+            val favorites = previousFavorites - row.name
+            if (favorites.size != previousFavorites.size) {
                 TunnelUi.saveFavoriteNodes(requireContext(), favorites)
                 state.setFavorites(favorites)
             }
-            // Переключаемся только если скрыли именно текущий узел: иначе любой
-            // 🙈 на другом сервере рвал бы рабочее соединение.
+            // Переключаемся только если скрыли именно текущий узел: иначе любое
+            // скрытие на другом сервере рвало бы рабочее соединение.
             if (row.isCurrent && TunnelVpnService.isRunning) {
                 TunnelUi.sendServiceAction(
                     requireContext(),
@@ -578,11 +830,15 @@ class ServersFragment : Fragment(), TabScrollable {
                 )
             }
         }
-        toast(
-            if (hidden) "🙈 Скрыт: ${row.label} (не участвует в автопереключении)"
-            else "Узел снова доступен: ${row.label}"
-        )
         refreshRows()
+        val text = if (hidden) {
+            "Скрыт из автовыбора: ${row.label}"
+        } else {
+            "Узел снова доступен: ${row.label}"
+        }
+        Snackbar.make(binding.root, text, Snackbar.LENGTH_LONG)
+            .setAction("Отменить") { restoreSelection(previousFavorites, previousBlacklisted) }
+            .show()
     }
 
     /**
@@ -674,5 +930,13 @@ class ServersFragment : Fragment(), TabScrollable {
 
     private fun toast(text: String) {
         Toast.makeText(requireContext(), text, Toast.LENGTH_SHORT).show()
+    }
+
+    private companion object {
+        /** Сколько результатов пинга копим до сброса в список. */
+        const val PING_BATCH_SIZE = 5
+
+        /** Максимальная пауза между сбросами: медленный пул не должен «замерзать». */
+        const val PING_BATCH_DELAY_MS = 350L
     }
 }

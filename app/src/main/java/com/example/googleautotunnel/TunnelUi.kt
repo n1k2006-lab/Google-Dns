@@ -229,14 +229,22 @@ object TunnelUi {
     /**
      * Параллельно (по 5) спрашивает `/proxies/{name}/delay` у Clash API:
      * значения из истории urltest могут быть трёхминутной давности.
+     *
+     * [onProgress] отдаёт результат каждого узла сразу (с главного потока его
+     * перекидывает вызывающий): список пингов оживает постепенно, батчами.
      */
-    fun pingAllNodes(context: Context, names: List<String>): Map<String, Int> =
+    fun pingAllNodes(
+        context: Context,
+        names: List<String>,
+        onProgress: ((node: String, delayMs: Int, completed: Int, total: Int) -> Unit)? = null
+    ): Map<String, Int> =
         ClashApiClient.forContext(context).measureDelays(
             nodes = names,
             timeoutMs = 2_000,
             maxWaitMs = 45_000L,
             parallelism = 5,
-            isCancelled = { Thread.currentThread().isInterrupted }
+            isCancelled = { Thread.currentThread().isInterrupted },
+            onProgress = onProgress
         )
 
     /** Задержка узла через Clash API; -1, если узел не ответил. */

@@ -343,7 +343,8 @@ class TunnelVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> startTunnel(
-                fromMonitor = intent.getBooleanExtra(EXTRA_STARTED_BY_MONITOR, false)
+                fromMonitor = intent.getBooleanExtra(EXTRA_STARTED_BY_MONITOR, false),
+                preferredNode = intent.getStringExtra(EXTRA_SERVER_NAME)
             )
             ACTION_STOP -> stopTunnel()
             ACTION_RESTART -> restartTunnel()
@@ -448,7 +449,11 @@ class TunnelVpnService : VpnService() {
         platformAdapter.unregisterNetworkMonitor()
     }
 
-    private fun startTunnel(fromMonitor: Boolean) {
+    /**
+     * @param preferredNode узел из ACTION_START (тап по серверу в оффлайн-списке);
+     *   null — обычный запуск, стартовый узел выбирает [NodeSelection.preferredOnStart].
+     */
+    private fun startTunnel(fromMonitor: Boolean, preferredNode: String? = null) {
         // Повторный ACTION_START (кнопка, плитка, виджет, уведомление) не должен поднимать
         // второй boxService: переход состояния делает только TunnelLifecycle, иначе второй
         // поток затирал ссылку на первый, а поток libbox оставался жить без владельца.
@@ -469,10 +474,21 @@ class TunnelVpnService : VpnService() {
         requestTileAndWidget()
         registerSystemWatchers()
         geminiScanner.installLocalProxyAuth()
-        // last_node и favorite_node приводим к одному узлу до чтения конфига: иначе
-        // шторка и список серверов показывают разные «текущие» серверы (а после
-        // «Обновить базу» избранным остаётся тег из старой подписки).
-        syncNodePrefsOnStart()
+        // Стартовый узел выбираем до чтения конфига:
+        //  - тап по серверу в оффлайн-списке приходит в ACTION_START с EXTRA_SERVER_NAME
+        //    и важнее избранного (preferredOnStart увёл бы старт на «звёздочку»);
+        //  - без extra приводим last_node и favorite_node к одному узлу: иначе шторка
+        //    и список серверов показывают разные «текущие» серверы (а после
+        //    «Обновить базу» избранным остаётся тег из старой подписки).
+        val requestedNode = preferredNode?.trim().orEmpty()
+        if (requestedNode.isNotEmpty()) {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                .putString(NodeSelection.KEY_LAST_NODE, requestedNode)
+                .apply()
+            AppLog.i(TAG, "Стартовый узел из списка серверов: $requestedNode")
+        } else {
+            syncNodePrefsOnStart()
+        }
         notifications.startForeground("Запуск туннеля...")
         startProMonitor()
 
