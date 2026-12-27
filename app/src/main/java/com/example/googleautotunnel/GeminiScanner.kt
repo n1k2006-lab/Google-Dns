@@ -707,6 +707,16 @@ class GeminiScanner(
                 if (measured > 0) candidate to measured else null
             }
             .sortedBy { it.second }
+        // «Выгоревшая» бесплатная подписка: в большом списке почти нет живых узлов.
+        // Проверяем до скана (это дешевле) и обновляем базу в фоне через работающий
+        // туннель. Известные ✅ узлы тоже считаем живыми, чтобы не обновлять зря.
+        if (alive.isNotEmpty()) {
+            val aliveNames = candidates
+                .filter { it.status == GeminiRegions.Status.OK }
+                .mapTo(HashSet()) { it.name }
+            for ((candidate, _) in alive) aliveNames.add(candidate.name)
+            SubscriptionAutoRefresh.maybeRefresh(context, candidates.size, aliveNames.size, toast)
+        }
         val toCheck = if (alive.isNotEmpty()) {
             alive
         } else {

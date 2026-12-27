@@ -24,7 +24,8 @@ class MonitorDecisionTest {
         tunnelRunning: Boolean = false,
         startedByMonitor: Boolean = false,
         ignoredPackages: Set<String> = ignore,
-        splitMode: String = SplitMode.INCLUDE
+        splitMode: String = SplitMode.INCLUDE,
+        autoMonitorEnabled: Boolean = true
     ) = MonitorDecision.decide(
         eventPackage = eventPackage,
         targetPackages = targets,
@@ -32,7 +33,8 @@ class MonitorDecisionTest {
         monitorActive = monitorActive,
         tunnelRunning = tunnelRunning,
         startedByMonitor = startedByMonitor,
-        splitMode = splitMode
+        splitMode = splitMode,
+        autoMonitorEnabled = autoMonitorEnabled
     )
 
     @Test
@@ -277,6 +279,55 @@ class MonitorDecisionTest {
                 tunnelRunning = true,
                 startedByMonitor = true,
                 splitMode = SplitMode.EXCLUDE
+            )
+        )
+    }
+
+    /**
+     * «Автозапуск при открытии приложений» выключен: Спецвозможности пользователю не
+     * нужны, VPN он поднимает вручную / плиткой / ярлыком Gemini. Монитор не должен
+     * ни включать туннель, ни ставить таймер автостопа.
+     */
+    @Test
+    fun disabledAutoMonitorIgnoresTargetApp() {
+        assertEquals(
+            "при выключенном автозапуске вход в Gemini VPN не поднимает",
+            MonitorDecision.Action.IGNORE,
+            decide("com.google.android.apps.bard", autoMonitorEnabled = false)
+        )
+        assertEquals(
+            MonitorDecision.Action.IGNORE,
+            decide(
+                "com.google.android.apps.bard",
+                tunnelRunning = true,
+                startedByMonitor = true,
+                autoMonitorEnabled = false
+            )
+        )
+    }
+
+    @Test
+    fun disabledAutoMonitorReleasesMonitorTunnel() {
+        // Пользователь выключил автозапуск, пока монитор считал туннель своим:
+        // при смене окна он отпускает туннель, а не планирует автостоп.
+        assertEquals(
+            MonitorDecision.Action.RELEASE,
+            decide(
+                "com.android.chrome",
+                monitorActive = true,
+                tunnelRunning = true,
+                startedByMonitor = true,
+                autoMonitorEnabled = false
+            )
+        )
+        assertEquals(
+            MonitorDecision.Action.RELEASE,
+            decide(
+                "com.google.android.apps.bard",
+                monitorActive = true,
+                tunnelRunning = true,
+                startedByMonitor = true,
+                autoMonitorEnabled = false
             )
         )
     }

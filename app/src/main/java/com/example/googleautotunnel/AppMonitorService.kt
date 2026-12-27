@@ -92,7 +92,10 @@ class AppMonitorService : AccessibilityService() {
             startedByMonitor = vpnStartedByMonitorForDecision(),
             // В режиме EXCLUDE список приложений — исключения, а не триггер:
             // монитор не должен включать/выключать туннель при входе в них.
-            splitMode = Prefs.getSplitMode(this)
+            splitMode = Prefs.getSplitMode(this),
+            // «Автозапуск при открытии приложений» можно выключить: тогда Спецвозможности
+            // не нужны, а VPN поднимают вручную / плиткой / ярлыком Gemini.
+            autoMonitorEnabled = Prefs.isAutoMonitorEnabled(this)
         )
 
         when (action) {

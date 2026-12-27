@@ -43,6 +43,9 @@ object MonitorDecision {
      * @param startedByMonitor `TunnelVpnService.startedByMonitor`.
      * @param splitMode режим Split Tunneling ([SplitMode]). В [SplitMode.EXCLUDE]
      *   [targetPackages] описывает исключения, а не приложения с VPN.
+     * @param autoMonitorEnabled «Автозапуск при открытии приложений» ([Prefs]). Если
+     *   пользователь его выключил, Спецвозможности ему не нужны: монитор ведёт себя
+     *   как в exclude — отпускает свой туннель и больше его не трогает.
      */
     fun decide(
         eventPackage: String?,
@@ -51,8 +54,14 @@ object MonitorDecision {
         monitorActive: Boolean,
         tunnelRunning: Boolean,
         startedByMonitor: Boolean,
-        splitMode: String = SplitMode.INCLUDE
+        splitMode: String = SplitMode.INCLUDE,
+        autoMonitorEnabled: Boolean = true
     ): Action {
+        // Автозапуск по приложениям выключен в настройках: окна не анализируем вовсе.
+        // Работающий «свой» туннель отпускаем, чтобы таймер автостопа его не погасил.
+        if (!autoMonitorEnabled) {
+            return if (monitorActive) Action.RELEASE else Action.IGNORE
+        }
         // В режиме exclude targetPackages — это исключения (весь телефон идёт через VPN).
         // Автоматически включать/выключать туннель по списку исключений нельзя.
         if (SplitMode.isExclude(splitMode)) {

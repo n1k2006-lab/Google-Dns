@@ -444,6 +444,24 @@
                     android:textColor="?attr/colorOnSurfaceVariant"
                     android:textSize="12sp" />
 
+                <!-- «Автозапуск при открытии приложений» (AppMonitorService). Выключение
+                     избавляет от Спецвозможностей: VPN поднимают вручную, плиткой или
+                     ярлыком Gemini. В exclude-режиме гасится в updateContextualAvailability. -->
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/autoMonitorSwitch"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:minHeight="48dp"
+                    android:text="Автозапуск при открытии приложений"
+                    android:textColor="?attr/colorOnSurface"
+                    android:textSize="14sp" />
+
+                <TextView
+                    android:id="@+id/autoMonitorHint"
+                    style="@style/CardHint"
+                    android:text="Включает и выключает VPN при входе/выходе из выбранных приложений (нужны Спецвозможности)" />
+
                 <TextView
                     android:id="@+id/monitorDelayHint"
                     style="@style/CardHint"

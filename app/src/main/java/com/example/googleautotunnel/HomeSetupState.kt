@@ -13,6 +13,9 @@ package com.example.googleautotunnel
  *  - Спецвозможности нужны только в режиме [SplitMode.INCLUDE]: в
  *    [SplitMode.EXCLUDE] список приложений — это исключения, и [AppMonitorService]
  *    не используется вовсе (см. [MonitorDecision.decide]);
+ *  - если пользователь выключил «Автозапуск при открытии приложений»
+ *    ([Prefs.isAutoMonitorEnabled]), Спецвозможности тоже не нужны: VPN включают
+ *    вручную, ярлыком Gemini или плиткой шторки;
  *  - оптимизацию батареи предлагаем один раз: после «Батареи» или «Скрыть»
  *    отметка в [Prefs] гасит напоминание навсегда.
  */
@@ -40,15 +43,19 @@ object HomeSetupState {
      * @param excludeSplitMode текущий режим Split Tunneling — [SplitMode.EXCLUDE].
      * @param batteryIgnored оптимизация батареи уже отключена для приложения.
      * @param batteryPromptDismissed про батарею уже напоминали ([Prefs.wasBatteryPromptShown]).
+     * @param autoMonitorEnabled «Автозапуск при открытии приложений» ([Prefs.isAutoMonitorEnabled]):
+     *   выключен — [AppMonitorService] не используется, Спецвозможности не нужны.
      */
     fun compute(
         vpnGranted: Boolean,
         accessibilityEnabled: Boolean,
         excludeSplitMode: Boolean,
         batteryIgnored: Boolean,
-        batteryPromptDismissed: Boolean
+        batteryPromptDismissed: Boolean,
+        autoMonitorEnabled: Boolean = true
     ): State {
-        val showAccessibility = !excludeSplitMode && !accessibilityEnabled
+        val showAccessibility =
+            autoMonitorEnabled && !excludeSplitMode && !accessibilityEnabled
         val showVpn = !vpnGranted
         val showBattery = !batteryIgnored && !batteryPromptDismissed
         // «Скрыть» у батареи имеет смысл, только если карточка после этого исчезнет

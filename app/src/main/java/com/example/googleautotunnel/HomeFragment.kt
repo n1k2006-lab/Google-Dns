@@ -204,7 +204,10 @@ class HomeFragment : Fragment(), TabScrollable {
             // В режиме exclude Спецвозможности не используются (см. MonitorDecision).
             excludeSplitMode = SplitMode.isExclude(Prefs.getSplitMode(requireContext())),
             batteryIgnored = TunnelUi.isBatteryOptimizationIgnored(requireContext()),
-            batteryPromptDismissed = Prefs.wasBatteryPromptShown(requireContext())
+            batteryPromptDismissed = Prefs.wasBatteryPromptShown(requireContext()),
+            // «Автозапуск при открытии приложений» выключен — Спецвозможности не нужны:
+            // карточка требований не должна просить их включать.
+            autoMonitorEnabled = Prefs.isAutoMonitorEnabled(requireContext())
         )
         binding.setupCard.isVisible = state.visible
         binding.setupAccessibilityButton.isVisible = state.showAccessibility

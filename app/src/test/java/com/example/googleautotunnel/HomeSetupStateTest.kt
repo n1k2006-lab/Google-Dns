@@ -129,6 +129,48 @@ class HomeSetupStateTest {
         assertFalse(vpnAndBattery.showBatteryDismiss)
     }
 
+    /**
+     * «Автозапуск при открытии приложений» выключен: Спецвозможности не нужны, и
+     * карточка требований не должна просить их включать (банковские приложения,
+     * батарея — пользователь поднимает VPN вручную).
+     */
+    @Test
+    fun disabledAutoMonitorDoesNotRequireAccessibility() {
+        val state = HomeSetupState.compute(
+            vpnGranted = true,
+            accessibilityEnabled = false,
+            excludeSplitMode = false,
+            batteryIgnored = true,
+            batteryPromptDismissed = false,
+            autoMonitorEnabled = false
+        )
+
+        assertFalse("Спецвозможности не нужны без автозапуска", state.showAccessibility)
+        assertFalse("VPN выдан, батарея в норме — карточка скрыта", state.visible)
+        assertEquals("", state.hint)
+    }
+
+    @Test
+    fun disabledAutoMonitorStillShowsVpnAndBattery() {
+        val state = HomeSetupState.compute(
+            vpnGranted = false,
+            accessibilityEnabled = false,
+            excludeSplitMode = false,
+            batteryIgnored = false,
+            batteryPromptDismissed = false,
+            autoMonitorEnabled = false
+        )
+
+        assertTrue(state.showVpn)
+        assertTrue(state.showBattery)
+        assertFalse(state.showAccessibility)
+        // «Скрыть» у батареи нужно, только когда карточка после этого исчезнет.
+        assertFalse(state.showBatteryDismiss)
+        assertTrue(state.hint.contains("VPN"))
+        assertTrue(state.hint.contains("батареи"))
+        assertFalse(state.hint.contains("Спецвозможности"))
+    }
+
     @Test
     fun hintsListOnlyMissingItems() {
         val vpnAndAccessibility = HomeSetupState.compute(
@@ -180,32 +222,35 @@ class HomeSetupStateTest {
                 for (excludeSplitMode in flags) {
                     for (batteryIgnored in flags) {
                         for (batteryPromptDismissed in flags) {
-                            val state = HomeSetupState.compute(
-                                vpnGranted = vpnGranted,
-                                accessibilityEnabled = accessibilityEnabled,
-                                excludeSplitMode = excludeSplitMode,
-                                batteryIgnored = batteryIgnored,
-                                batteryPromptDismissed = batteryPromptDismissed
-                            )
-                            val pending =
-                                state.showVpn || state.showAccessibility || state.showBattery
-                            // Карточка видна ровно тогда, когда есть что показать,
-                            // и подсказка не бывает пустой у видимой карточки.
-                            assertEquals(pending, state.visible)
-                            assertEquals(pending, state.hint.isNotEmpty())
-                            assertEquals(!vpnGranted, state.showVpn)
-                            assertEquals(
-                                !excludeSplitMode && !accessibilityEnabled,
-                                state.showAccessibility
-                            )
-                            assertEquals(
-                                !batteryIgnored && !batteryPromptDismissed,
-                                state.showBattery
-                            )
-                            assertEquals(
-                                state.showBattery && !state.showVpn && !state.showAccessibility,
-                                state.showBatteryDismiss
-                            )
+                            for (autoMonitorEnabled in flags) {
+                                val state = HomeSetupState.compute(
+                                    vpnGranted = vpnGranted,
+                                    accessibilityEnabled = accessibilityEnabled,
+                                    excludeSplitMode = excludeSplitMode,
+                                    batteryIgnored = batteryIgnored,
+                                    batteryPromptDismissed = batteryPromptDismissed,
+                                    autoMonitorEnabled = autoMonitorEnabled
+                                )
+                                val pending =
+                                    state.showVpn || state.showAccessibility || state.showBattery
+                                // Карточка видна ровно тогда, когда есть что показать,
+                                // и подсказка не бывает пустой у видимой карточки.
+                                assertEquals(pending, state.visible)
+                                assertEquals(pending, state.hint.isNotEmpty())
+                                assertEquals(!vpnGranted, state.showVpn)
+                                assertEquals(
+                                    autoMonitorEnabled && !excludeSplitMode && !accessibilityEnabled,
+                                    state.showAccessibility
+                                )
+                                assertEquals(
+                                    !batteryIgnored && !batteryPromptDismissed,
+                                    state.showBattery
+                                )
+                                assertEquals(
+                                    state.showBattery && !state.showVpn && !state.showAccessibility,
+                                    state.showBatteryDismiss
+                                )
+                            }
                         }
                     }
                 }

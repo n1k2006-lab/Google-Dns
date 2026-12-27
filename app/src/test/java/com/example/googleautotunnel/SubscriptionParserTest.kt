@@ -113,7 +113,12 @@ class SubscriptionParserTest {
 
         val outbounds = root.getJSONArray("outbounds")
         assertEquals("selector", outbounds.getJSONObject(0).getString("type"))
-        assertEquals("urltest", outbounds.getJSONObject(1).getString("type"))
+        val urltest = outbounds.getJSONObject(1)
+        assertEquals("urltest", urltest.getString("type"))
+        // Экономия батареи: пинг раз в 10 минут и сон группы после 5 минут простоя.
+        assertEquals("auto", urltest.getString("tag"))
+        assertEquals("10m", urltest.getString("interval"))
+        assertEquals("5m", urltest.getString("idle_timeout"))
 
         val proxy = node(0, result.configJson)
         assertEquals("vless", proxy.getString("type"))
@@ -959,6 +964,32 @@ class SubscriptionParserTest {
         val privateRule = all.first { it.optBoolean("ip_is_private", false) }
         assertEquals("direct", privateRule.getString("outbound"))
         assertEquals("proxy", root.getJSONObject("route").getString("final"))
+    }
+
+    /**
+     * Экономия батареи: группа `auto` не должна пинговать узлы каждые 3 минуты, когда
+     * селектор `proxy` уже переведён на конкретный сервер (после выбора или скана Gemini).
+     * `idle_timeout` усыпляет фоновые пинги, пока к `auto` снова не обратятся.
+     */
+    @Test
+    fun urltestRefreshesRarelyAndSleepsWhenIdle() {
+        val root = JSONObject(
+            SubscriptionParser.fetchAndBuildConfig(
+                listOf(
+                    uri("type=tcp&security=tls&sni=example.com", remark = "DE-1 Berlin", port = 443),
+                    uri("type=tcp&security=tls&sni=example.com", remark = "NL-1 Amsterdam", port = 8443)
+                ).joinToString("\n")
+            ).configJson
+        )
+
+        val urltest = root.getJSONArray("outbounds").getJSONObject(1)
+        assertEquals("urltest", urltest.getString("type"))
+        assertEquals("auto", urltest.getString("tag"))
+        assertEquals("10m", urltest.getString("interval"))
+        assertEquals("5m", urltest.getString("idle_timeout"))
+        assertEquals("https://www.gstatic.com/generate_204", urltest.getString("url"))
+        // Все узлы по-прежнему в группе: сон не должен сужать выбор серверов.
+        assertEquals(2, urltest.getJSONArray("outbounds").length())
     }
 
     @Test

@@ -310,7 +310,12 @@ object SubscriptionParser {
             put("tag", "auto")
             put("outbounds", nodeTags)
             put("url", "https://www.gstatic.com/generate_204")
-            put("interval", "3m")
+            // Пинг раз в 10 минут вместо 3: при выбранном конкретном узле группа auto
+            // не используется, и частые пробы только жгли батарею и трафик.
+            put("interval", "10m")
+            // Группа auto не использовалась 5 минут — sing-box сам усыпляет фоновые
+            // пинги, пока к ней снова не обратятся (urltest.idle_timeout, 1.8+).
+            put("idle_timeout", "5m")
             put("tolerance", 50)
         }
 

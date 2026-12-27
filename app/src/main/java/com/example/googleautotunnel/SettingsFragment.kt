@@ -137,6 +137,7 @@ class SettingsFragment : Fragment(), TabScrollable {
         setupModeSelector()
         setupSplitModeSelector()
         setupStopModeSelector()
+        setupAutoMonitorSwitch()
         setupMonitorDelaySelector()
         setupNotificationStyleSelector()
         setupThemeSelector()
@@ -323,6 +324,26 @@ class SettingsFragment : Fragment(), TabScrollable {
         }
     }
 
+    /**
+     * «Автозапуск при открытии приложений»: включает [AppMonitorService] (Спецвозможности).
+     *
+     * Некоторым пользователям Спецвозможности включать нельзя или не хочется (банковские
+     * приложения, расход батареи): они поднимают VPN вручную, ярлыком Gemini или плиткой.
+     * Выключение сразу гасит чипы задержки и просит пересчитать карточку требований.
+     */
+    private fun setupAutoMonitorSwitch() {
+        binding.autoMonitorSwitch.isChecked = Prefs.isAutoMonitorEnabled(requireContext())
+        binding.autoMonitorSwitch.setOnCheckedChangeListener { buttonView, checked ->
+            if (suppressListeners) return@setOnCheckedChangeListener
+            TunnelUi.hapticTap(buttonView)
+            Prefs.setAutoMonitorEnabled(requireContext(), checked)
+            // Задержка автоотключения без монитора не работает, а плашка разрешений
+            // меняется на «Не требуется» — пересчитываем оба блока сразу.
+            updateContextualAvailability()
+            updatePermissionsStatus()
+        }
+    }
+
     /** Задержка автоотключения после ухода из целевого приложения: 5/15/30/60 сек. */
     private fun setupMonitorDelaySelector() {
         syncMonitorDelayChips()
@@ -465,12 +486,26 @@ class SettingsFragment : Fragment(), TabScrollable {
         binding.engineOnlyHint.isVisible = v2ray
 
         val exclude = SplitMode.isExclude(Prefs.getSplitMode(requireContext()))
-        binding.monitorDelayGroup.isEnabled = !exclude
-        binding.monitorDelayGroup.alpha = if (exclude) 0.5f else 1f
-        binding.monitorDelayHint.text = if (exclude) {
-            "Не используется в режиме «Весь телефон, кроме выбранных»"
+        // «Автозапуск при открытии приложений» выключен — AppMonitorService
+        // не используется: чипы задержки тоже ничего не настраивают.
+        val autoMonitor = Prefs.isAutoMonitorEnabled(requireContext())
+        binding.autoMonitorSwitch.isChecked = autoMonitor
+        binding.autoMonitorSwitch.isEnabled = !exclude
+        binding.autoMonitorSwitch.alpha = if (exclude) 0.5f else 1f
+        binding.autoMonitorHint.text = if (exclude) {
+            "В режиме «Весь телефон, кроме выбранных» не используется"
         } else {
-            "Выключать VPN после ухода из приложения:"
+            "Включает и выключает VPN при входе/выходе из выбранных приложений " +
+                "(нужны Спецвозможности)"
+        }
+
+        val monitorDelayInactive = exclude || !autoMonitor
+        binding.monitorDelayGroup.isEnabled = !monitorDelayInactive
+        binding.monitorDelayGroup.alpha = if (monitorDelayInactive) 0.5f else 1f
+        binding.monitorDelayHint.text = when {
+            exclude -> "Не используется в режиме «Весь телефон, кроме выбранных»"
+            !autoMonitor -> "Автозапуск по приложениям выключен: задержка не используется"
+            else -> "Выключать VPN после ухода из приложения:"
         }
 
         // Обход локальных доменов имеет смысл только во встроенном движке и только
@@ -871,17 +906,19 @@ class SettingsFragment : Fragment(), TabScrollable {
     /**
      * Разрешения прямо в карточке «Система»: у каждой строки — цветная плашка статуса.
      *
-     * В режиме `exclude` Спецвозможности не используются ([MonitorDecision]), поэтому
-     * плашка нейтральная («Не требуется»), а не красная: пугать тем, что и так не
+     * В режиме `exclude` Спецвозможности не используются ([MonitorDecision]), как и при
+     * выключенном «Автозапуске при открытии приложений» ([Prefs.isAutoMonitorEnabled]):
+     * плашка нейтральная («Не требуется»), а не красная — пугать тем, что и так не
      * нужно, нельзя.
      */
     private fun updatePermissionsStatus() {
         if (_binding == null || !isAdded) return
         val context = requireContext()
         val exclude = SplitMode.isExclude(Prefs.getSplitMode(context))
+        val accessibilityNeeded = !exclude && Prefs.isAutoMonitorEnabled(context)
         val accessibilityOn = TunnelUi.isAccessibilityEnabled(context)
         when {
-            exclude -> setStatusPill(
+            !accessibilityNeeded -> setStatusPill(
                 binding.accessibilityStatus,
                 "Не требуется",
                 R.color.state_stopped_container,
@@ -1030,6 +1067,9 @@ class SettingsFragment : Fragment(), TabScrollable {
             )
             // Задержка автоотключения (5/15/30/60 сек) — новая настройка, тоже в бэкап.
             put("monitor_stop_delay_sec", Prefs.getMonitorStopDelaySec(requireContext()))
+            // «Автозапуск при открытии приложений»: без него после импорта монитор
+            // снова включал бы VPN, хотя пользователь его выключил осознанно.
+            put("auto_monitor_enabled", Prefs.isAutoMonitorEnabled(requireContext()))
             // Стиль уведомления переживает переустановку вместе с остальными настройками.
             put("notification_style", Prefs.getNotificationStyle(requireContext()))
             // Тема и динамические цвета: без них после импорта экран остался бы
@@ -1239,6 +1279,15 @@ class SettingsFragment : Fragment(), TabScrollable {
             // если та же кнопка уже выбрана, и экран остался бы со старым режимом.
             syncStopModeButtons()
             syncMonitorDelayChips()
+            // «Автозапуск при открытии приложений»: старый бэкап этого ключа не содержит —
+            // тогда текущее значение не сбрасываем (по умолчанию монитор включён).
+            if (obj.has("auto_monitor_enabled")) {
+                Prefs.setAutoMonitorEnabled(
+                    requireContext(),
+                    obj.optBoolean("auto_monitor_enabled", true)
+                )
+            }
+            binding.autoMonitorSwitch.isChecked = Prefs.isAutoMonitorEnabled(requireContext())
             // Стиль уведомления: старый бэкап этого поля не содержит — тогда оставляем
             // текущий выбор, а не сбрасываем его на «Минимализм».
             if (obj.has("notification_style")) {

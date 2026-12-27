@@ -27,6 +27,19 @@ object Prefs {
     private const val KEY_PROXY_PASSWORD = "local_proxy_password"
     private const val KEY_BATTERY_PROMPT_DONE = "battery_prompt_done"
     private const val KEY_MONITOR_STOP_DELAY_SEC = "monitor_stop_delay_sec"
+
+    /**
+     * Время последнего автообновления подписок по «выгоранию» (см.
+     * [SubscriptionHealthPolicy]): не чаще раза в 6 часов.
+     */
+    const val KEY_LAST_AUTO_REFRESH = "last_auto_refresh_time"
+
+    /**
+     * «Автозапуск при открытии приложений» ([AppMonitorService]): включает/выключает
+     * туннель при входе/выходе из выбранных приложений через Спецвозможности.
+     * По умолчанию включён — существующие пользователи не теряют поведение.
+     */
+    const val KEY_AUTO_MONITOR_ENABLED = "auto_monitor_enabled"
     /**
      * Стиль постоянного уведомления VPN: `minimal` / `compact` (по умолчанию) / `detailed`
      * (см. [NotificationStyle]).
@@ -131,6 +144,33 @@ object Prefs {
 
     /** Та же задержка в миллисекундах — для Handler.postDelayed в AppMonitorService. */
     fun getMonitorStopDelayMs(context: Context): Long = getMonitorStopDelaySec(context) * 1000L
+
+    /**
+     * «Автозапуск при открытии приложений»: [AppMonitorService] включает VPN при входе
+     * в выбранное приложение и выключает после выхода. По умолчанию включено.
+     *
+     * Выключение избавляет от необходимости выдавать Спецвозможности: VPN тогда
+     * поднимают вручную, ярлыком Gemini или плиткой шторки.
+     */
+    fun isAutoMonitorEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUTO_MONITOR_ENABLED, true)
+
+    fun setAutoMonitorEnabled(context: Context, enabled: Boolean) {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_AUTO_MONITOR_ENABLED, true) == enabled) return
+        prefs.edit().putBoolean(KEY_AUTO_MONITOR_ENABLED, enabled).apply()
+    }
+
+    /** Время последнего автообновления подписок (0 — автообновлений ещё не было). */
+    fun getLastAutoRefreshTime(context: Context): Long =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getLong(KEY_LAST_AUTO_REFRESH, 0L)
+
+    fun setLastAutoRefreshTime(context: Context, timeMs: Long) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit().putLong(KEY_LAST_AUTO_REFRESH, timeMs).apply()
+    }
 
     /** Стиль уведомления в шторке; по умолчанию — «Минимализм» ([NotificationStyle.COMPACT]). */
     fun getNotificationStyle(context: Context): String = NotificationStyle.normalize(

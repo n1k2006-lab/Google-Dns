@@ -509,6 +509,9 @@ class ServersFragment : Fragment(), TabScrollable {
                 refreshRows()
                 val alive = delays.count { it.value > 0 }
                 toast("Ответили $alive из ${names.size}")
+                // Бесплатная подписка «выгорела»: живых узлов почти нет — обновляем
+                // её в фоне через работающий туннель (см. SubscriptionHealthPolicy).
+                SubscriptionAutoRefresh.maybeRefresh(appContext, names.size, alive) { toast(it) }
             } finally {
                 // Слот освобождаем всегда, иначе «Пинги» остались бы заблокированы
                 // (в том числе после отмены корутины при остановке VPN).

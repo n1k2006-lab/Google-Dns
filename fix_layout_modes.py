@@ -7,6 +7,9 @@
 # Скрипт ничего не изменяет, только проверяет согласованность констант и элементов UI.
 # Инварианты проверок Gemini смотрят в GeminiScanner.kt: логика скана вынесена из
 # сервиса, но сами требования (probe-селектор, дедлайн, отчёты, «Стоп скан») сохранены.
+# Часть 5: проверяем экономию батареи в urltest (interval/idle_timeout), чистые классы
+# ConnectivityWatchdog и SubscriptionHealthPolicy (плюс их JVM-тесты), склейку
+# SubscriptionAutoRefresh и опциональность Спецвозможностей (autoMonitorSwitch).
 
 import os
 import re
@@ -467,6 +470,8 @@ for view_id in (
     "rbStopScreenOff",
     "rbStopIdle",
     "rbStopManual",
+    "autoMonitorSwitch",
+    "autoMonitorHint",
     "monitorDelayGroup",
     "notificationStyleGroup",
     "chipNotifMinimal",
@@ -1358,7 +1363,7 @@ assert 'android:layout_marginTop="6dp"' in stop_hint_element, \
 
 # CheckBox заменены на MaterialSwitch, id сохранены.
 for switch_id in ("adBlockCheckBox", "pinNodeCheckBox", "dynamicColorsSwitch",
-                  "bypassLocalDomainsSwitch"):
+                  "bypassLocalDomainsSwitch", "autoMonitorSwitch"):
     assert_element_tag(
         settings_layout, switch_id,
         "com.google.android.material.materialswitch.MaterialSwitch",
@@ -1368,7 +1373,8 @@ assert "com.google.android.material.checkbox.MaterialCheckBox" not in settings_l
     "Галочки в настройках должны быть заменены MaterialSwitch"
 assert settings_layout.count(
     "com.google.android.material.materialswitch.MaterialSwitch"
-) == 4, "Четыре нативных переключателя — закрепление, реклама, Material You и локальные сайты"
+) == 5, ("Пять нативных переключателей — закрепление, реклама, Material You, "
+         "локальные сайты и автозапуск по приложениям")
 assert "com.google.android.material.divider.MaterialDivider" in settings_layout, \
     "Между строками переключателей нужен MaterialDivider"
 for switch_attr in ('android:minHeight="48dp"', 'android:textSize="14sp"'):
@@ -1558,9 +1564,11 @@ for card in ("subscriptionCard", "optionsCard", "notificationCard", "stopModeSec
         f"В режиме v2rayNG блок {card} должен скрываться"
 assert "binding.engineOnlyHint.isVisible = v2ray" in settings_code, \
     "В v2rayNG нужен короткий поясняющий текст вместо скрытых блоков"
-assert "binding.monitorDelayGroup.isEnabled = !exclude" in settings_code and \
-    "binding.monitorDelayGroup.alpha = if (exclude) 0.5f else 1f" in settings_code, \
-    "В exclude чипы задержки автоотключения должны гаснуть"
+assert "binding.monitorDelayGroup.isEnabled = !monitorDelayInactive" in settings_code and \
+    "binding.monitorDelayGroup.alpha = if (monitorDelayInactive) 0.5f else 1f" in settings_code, \
+    "Чипы задержки автоотключения должны гаснуть в exclude и при выключенном автозапуске"
+assert "val monitorDelayInactive = exclude || !autoMonitor" in settings_code, \
+    "Задержка автоотключения не зависит от режима Split и автозапуска по приложениям"
 assert "Не используется в режиме «Весь телефон, кроме выбранных»" in settings_code, \
     "Нет пояснения, почему задержка не работает в exclude"
 
@@ -1655,6 +1663,141 @@ assert 'android:visibility="gone"' in settings_layout, \
     "Многострочное поле подписок по умолчанию скрыто (список источников)"
 assert "Локальные сайты напрямую" in settings_layout, \
     "Нет переключателя «Локальные сайты напрямую (.ru, .by)»"
+
+# --- Часть 5: батарея, watchdog связности, автообновление и опциональные Спецвозможности ---
+# urltest больше не пингует узлы каждые 3 минуты: при выбранном сервере группа `auto`
+# не используется, поэтому интервал 10 минут и сон после 5 минут простоя.
+assert 'put("interval", "10m")' in parser_code, \
+    "urltest должен пинговать узлы раз в 10 минут (экономия батареи)"
+assert 'put("idle_timeout", "5m")' in parser_code, \
+    "urltest должен усыплять фоновые пинги через 5 минут простоя (idle_timeout)"
+assert 'put("interval", "3m")' not in parser_code, \
+    "Прежний интервал 3m у urltest больше не нужен"
+
+parser_test_code = read_text("app/src/test/java/com/example/googleautotunnel/SubscriptionParserTest.kt")
+assert 'assertEquals("10m", urltest.getString("interval"))' in parser_test_code and \
+    'assertEquals("5m", urltest.getString("idle_timeout"))' in parser_test_code, \
+    "Тест парсера должен проверять interval/idle_timeout у urltest"
+
+# Watchdog связности: чистая логика без Android API, чтобы её покрывали JVM-тесты.
+watchdog_path = f"{BASE}/ConnectivityWatchdog.kt"
+assert os.path.exists(watchdog_path), "Нет ConnectivityWatchdog.kt"
+watchdog_code = read_text(watchdog_path)
+for const in ("const val FAILURE_THRESHOLD = 3", "const val SWITCH_COOLDOWN_MS = 45_000L"):
+    assert const in watchdog_code, f"В ConnectivityWatchdog нет {const}"
+assert "enum class Decision" in watchdog_code and "SWITCH_NODE" in watchdog_code, \
+    "Watchdog должен возвращать KEEP / SWITCH_NODE"
+assert "fun onProbeResult(" in watchdog_code, "Нет пробы ConnectivityWatchdog.onProbeResult"
+assert "hasPhysicalInternet: Boolean" in watchdog_code and "scanActive: Boolean" in watchdog_code, \
+    "Watchdog должен знать про физический интернет и скан Gemini"
+assert "fun reset()" in watchdog_code, "Нет ConnectivityWatchdog.reset"
+assert "import android" not in watchdog_code, \
+    "ConnectivityWatchdog должен быть без Android API (иначе не проверить на JVM)"
+
+assert "private val watchdog = ConnectivityWatchdog()" in service, \
+    "TunnelVpnService не держит watchdog связности"
+assert "watchdog.onProbeResult(" in service, "Сервис не сообщает watchdog результат пробы"
+assert "ConnectivityWatchdog.Decision.SWITCH_NODE" in service, \
+    "Watchdog не переключает узел при стабильных сбоях"
+assert "private const val WATCHDOG_INTERVAL_MS" in service, \
+    "Проба связности должна быть редкой (не чаще раза в 20-30 сек)"
+assert service.count("watchdog.reset()") >= 4, \
+    "watchdog.reset() нужен при остановке туннеля, смене сети и ручном выборе узла"
+
+# Политика автообновления выгоревших подписок.
+policy_path = f"{BASE}/SubscriptionHealthPolicy.kt"
+assert os.path.exists(policy_path), "Нет SubscriptionHealthPolicy.kt"
+policy_code = read_text(policy_path)
+for const in ("const val MIN_TOTAL_NODES = 10", "const val MIN_ALIVE_NODES = 4",
+              "const val AUTO_REFRESH_COOLDOWN_MS = 6L * 60L * 60L * 1000L"):
+    assert const in policy_code, f"В SubscriptionHealthPolicy нет {const}"
+assert "fun shouldAutoRefresh(" in policy_code and "hasHttpSubscription: Boolean" in policy_code, \
+    "Политика автообновления должна учитывать HTTP-подписку"
+assert "import android" not in policy_code, \
+    "SubscriptionHealthPolicy должен быть без Android API (иначе не проверить на JVM)"
+
+assert "const val KEY_LAST_AUTO_REFRESH" in prefs_code, "В Prefs нет KEY_LAST_AUTO_REFRESH"
+assert "fun getLastAutoRefreshTime(" in prefs_code and \
+    "fun setLastAutoRefreshTime(" in prefs_code, \
+    "Prefs не читает/не сохраняет время автообновления подписок"
+
+auto_refresh_path = f"{BASE}/SubscriptionAutoRefresh.kt"
+assert os.path.exists(auto_refresh_path), "Нет SubscriptionAutoRefresh.kt"
+auto_refresh_code = read_text(auto_refresh_path)
+assert "SubscriptionHealthPolicy.shouldAutoRefresh(" in auto_refresh_code, \
+    "Склейка автообновления должна спрашивать политику, а не дублировать правила"
+assert "TunnelVpnService.ACTION_REFRESH_SUBSCRIPTION" in auto_refresh_code, \
+    "Автообновление должно идти через безопасный ACTION_REFRESH_SUBSCRIPTION"
+assert "Мало живых серверов — обновляю подписки в фоне" in auto_refresh_code, \
+    "Нет короткого сообщения «Мало живых серверов — обновляю подписки в фоне»"
+assert "SubscriptionAutoRefresh.maybeRefresh(" in servers_code, \
+    "Массовый пинг на экране серверов не проверяет выгорание подписки"
+assert "SubscriptionAutoRefresh.maybeRefresh(" in gemini_scanner_code, \
+    "Скан Gemini не проверяет выгорание подписки"
+
+# «Автозапуск при открытии приложений» можно выключить: Спецвозможности становятся
+# необязательными (VPN поднимают вручную, ярлыком Gemini или плиткой шторки).
+assert 'const val KEY_AUTO_MONITOR_ENABLED = "auto_monitor_enabled"' in prefs_code, \
+    "В Prefs нет KEY_AUTO_MONITOR_ENABLED"
+assert "fun isAutoMonitorEnabled(" in prefs_code and "fun setAutoMonitorEnabled(" in prefs_code, \
+    "Prefs не читает/не сохраняет переключатель автозапуска по приложениям"
+assert ".getBoolean(KEY_AUTO_MONITOR_ENABLED, true)" in prefs_code, \
+    "По умолчанию автозапуск должен быть включён (текущее поведение сохраняется)"
+
+monitor_decision_code = read_text(f"{BASE}/MonitorDecision.kt")
+assert "autoMonitorEnabled: Boolean = true" in monitor_decision_code, \
+    "MonitorDecision.decide должен принимать autoMonitorEnabled"
+assert "if (!autoMonitorEnabled)" in monitor_decision_code, \
+    "Выключенный автозапуск должен вести себя как exclude (RELEASE/IGNORE)"
+
+app_monitor_code = read_text(f"{BASE}/AppMonitorService.kt")
+assert "autoMonitorEnabled = Prefs.isAutoMonitorEnabled(this)" in app_monitor_code, \
+    "AppMonitorService не передаёт настройку автозапуска в решение"
+
+home_setup_code = read_text(f"{BASE}/HomeSetupState.kt")
+assert "autoMonitorEnabled: Boolean = true" in home_setup_code, \
+    "HomeSetupState.compute должен принимать autoMonitorEnabled"
+assert "autoMonitorEnabled && !excludeSplitMode && !accessibilityEnabled" in home_setup_code, \
+    "Без автозапуска карточка требований не должна просить Спецвозможности"
+assert "autoMonitorEnabled = Prefs.isAutoMonitorEnabled(requireContext())" in home_code, \
+    "HomeFragment не передаёт настройку автозапуска в карточку требований"
+
+assert "@+id/autoMonitorSwitch" in settings_layout and "@+id/autoMonitorHint" in settings_layout, \
+    "В настройках нет переключателя «Автозапуск при открытии приложений»"
+assert 'android:text="Автозапуск при открытии приложений"' in settings_layout, \
+    "Переключатель автозапуска должен называться «Автозапуск при открытии приложений»"
+assert "нужны Спецвозможности" in settings_layout, \
+    "Подсказка автозапуска не объясняет, что нужны Спецвозможности"
+assert "private fun setupAutoMonitorSwitch()" in settings_code and \
+    "setupAutoMonitorSwitch()" in settings_code, \
+    "Нет обработчика переключателя автозапуска"
+assert "binding.autoMonitorSwitch.isEnabled = !exclude" in settings_code and \
+    "binding.autoMonitorSwitch.alpha = if (exclude) 0.5f else 1f" in settings_code, \
+    "В exclude переключатель автозапуска должен гаснуть"
+assert "val accessibilityNeeded = !exclude && Prefs.isAutoMonitorEnabled(context)" in settings_code, \
+    "Плашка «Спецвозможности» должна показывать «Не требуется» без автозапуска"
+assert 'put("auto_monitor_enabled"' in settings_code and \
+    'obj.has("auto_monitor_enabled")' in settings_code, \
+    "Автозапуск по приложениям должен попадать в бэкап и восстанавливаться"
+
+# Новые классы и тесты: у каждой части есть JVM-проверка без устройства.
+for test_name in ("ConnectivityWatchdogTest", "SubscriptionHealthPolicyTest"):
+    test_path = f"app/src/test/java/com/example/googleautotunnel/{test_name}.kt"
+    assert os.path.exists(test_path), f"Нет {test_name}.kt"
+for checked_file in ("MonitorDecisionTest", "HomeSetupStateTest", "SubscriptionParserTest"):
+    assert os.path.exists(
+        f"app/src/test/java/com/example/googleautotunnel/{checked_file}.kt"
+    ), f"Нет {checked_file}.kt"
+monitor_test_code = read_text(
+    "app/src/test/java/com/example/googleautotunnel/MonitorDecisionTest.kt"
+)
+assert "autoMonitorEnabled = false" in monitor_test_code, \
+    "MonitorDecisionTest не проверяет выключенный автозапуск"
+home_setup_test_code = read_text(
+    "app/src/test/java/com/example/googleautotunnel/HomeSetupStateTest.kt"
+)
+assert "autoMonitorEnabled = false" in home_setup_test_code, \
+    "HomeSetupStateTest не проверяет выключенный автозапуск"
 
 print("OK: вкладки (главная/серверы/настройки), список серверов, режимы, шторка, "
       "Edge-to-Edge, ночная палитра, M3-диалоги, сегментированные настройки и хаптика "

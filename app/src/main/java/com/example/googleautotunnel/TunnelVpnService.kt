@@ -117,6 +117,15 @@ class TunnelVpnService : VpnService() {
         private const val WARMUP_DELAY_MS = 700L
         private const val DELAY_TIMEOUT_MS = 1_500
         private const val DELAY_CHECK_PARALLELISM = 5
+        /**
+         * Лёгкая проверка связности текущего узла (watchdog): одна проба раз в 25 секунд
+         * с включённым экраном. Чаще не нужно — радиомодуль и так будится трафиком,
+         * а три подряд сбоя ([ConnectivityWatchdog.FAILURE_THRESHOLD]) уже дают
+         * уверенное решение о смене сервера.
+         */
+        private const val WATCHDOG_INTERVAL_MS = 25_000L
+        /** С погашенным экраном пробуем вчетверо реже: батарея важнее скорости реакции. */
+        private const val WATCHDOG_INTERVAL_SCREEN_OFF_MS = 100_000L
 
         @Volatile
         var isRunning: Boolean = false
@@ -217,6 +226,8 @@ class TunnelVpnService : VpnService() {
             isExcludeSplitMode = ::isExcludeSplitMode,
             onActiveNetworkChanged = { previous, next ->
                 AppLog.i(TAG, "Смена сети ($previous -> $next), сбрасываем соединения")
+                // Новая сеть — новый узел может ответить иначе: счётчик сбоев с нуля.
+                watchdog.reset()
                 workers.start(WORKER_NET_RESET) { clashApi.closeAllConnections() }
             }
         )
@@ -274,6 +285,13 @@ class TunnelVpnService : VpnService() {
      * выключения VPN ни одна проба не продолжается.
      */
     private val workers = BackgroundWorkers()
+
+    /**
+     * Watchdog связности текущего узла: 3 провала пробы подряд при живом интернете
+     * дают автопереключение (см. [ConnectivityWatchdog]). Счётчик сбрасывается при
+     * ручном выборе узла, смене физической сети и остановке туннеля.
+     */
+    private val watchdog = ConnectivityWatchdog()
 
     /**
      * Переходы «старт/стоп» атомарны: см. [TunnelLifecycle]. Без него быстрые
@@ -662,7 +680,11 @@ class TunnelVpnService : VpnService() {
         }
         // Пользователь переключил сервер сам — туннель больше не «автоматический»,
         // и монитор приложений не должен его выключать.
-        if (manual) startedByMonitor = false
+        if (manual) {
+            startedByMonitor = false
+            // Ручная смена узла — новый узел: счётчик сбоев и cooldown watchdog с нуля.
+            watchdog.reset()
+        }
         if (!manual && isPinMode()) {
             AppLog.i(TAG, "Автопереключение отключено: сервер закреплён")
             return
@@ -716,6 +738,8 @@ class TunnelVpnService : VpnService() {
         }
         // Ручной выбор сервера из списка: туннель становится «пользовательским».
         startedByMonitor = false
+        // Новый узел не должен «наследовать» сбои прежнего: watchdog начинает с нуля.
+        watchdog.reset()
         notifications.update("Переключение на $nodeName...")
 
         // Слот switchThread: повторный выбор отменяет прежний, а stopTunnel()
@@ -1146,6 +1170,9 @@ class TunnelVpnService : VpnService() {
         // уже выключенного туннеля и погасить прогресс будущего скана. Заодно
         // останавливаем health-watch активного узла.
         geminiScanner.onTunnelStopped()
+        // Остановка туннеля: счётчик сбоев и cooldown не должны переезжать на
+        // следующий запуск (там будет другой узел и, возможно, другая сеть).
+        watchdog.reset()
         // Снимок сбрасываем сразу: плитка, виджет и ярлык Gemini не должны показывать
         // страну и пинг уже выключенного туннеля.
         TunnelState.stopped()
@@ -1357,8 +1384,8 @@ class TunnelVpnService : VpnService() {
             var lastTxRate = -1L
             var prevSampleMs = System.currentTimeMillis()
             var lastPingMs = -1
-            var failCount = 0
-            var tick = 0
+            /** Когда последний раз пробовали связность текущего узла (watchdog). */
+            var lastWatchdogProbeAt = 0L
             /** Последний пинг, уже отправленный в SystemUI (чтобы не дёргать его зря). */
             var publishedPing = -1
 
@@ -1422,38 +1449,38 @@ class TunnelVpnService : VpnService() {
                     idleSinceMs = 0L
                 }
 
-                // В простое пинг реже: не будим радиомодуль каждые 15 секунд.
-                val hasTraffic = lastRxRate > 0L || lastTxRate > 0L
-                val pingEveryTicks = if (hasTraffic) 5 else 20
-                tick++
-                // Во время скана Gemini узел переключается сам: пинг через «proxy»
-                // давал бы ложные провалы и лишние автопереключения.
-                if (geminiScanner.isScanActive) {
-                    failCount = 0
-                } else if (tick % pingEveryTicks == 0 && screenOn) {
+                // Проверка связности текущего узла: watchdog решает, менять ли сервер.
+                // Проба одна и не чаще WATCHDOG_INTERVAL_MS — батарея дороже скорости
+                // реакции, а три подряд сбоя уже дают уверенный вывод.
+                // Во время скана Gemini узел переключается сам: пробы через «proxy»
+                // давали бы ложные провалы и лишние автопереключения.
+                val watchdogInterval =
+                    if (screenOn) WATCHDOG_INTERVAL_MS else WATCHDOG_INTERVAL_SCREEN_OFF_MS
+                if (!geminiScanner.isScanActive && now - lastWatchdogProbeAt >= watchdogInterval) {
+                    lastWatchdogProbeAt = now
                     val delay = clashApi.measureDelay("proxy", timeoutMs = 3_000)
-                    if (delay > 0) {
-                        lastPingMs = delay
-                        failCount = 0
-                    } else {
-                        failCount++
-                    }
-
-                    if (failCount >= 2) {
-                        failCount = 0
+                    // Один таймаут — ещё не повод стирать пинг из шторки: значение
+                    // обновится следующей удачной пробой (или пропадёт при переключении).
+                    if (delay > 0) lastPingMs = delay
+                    val decision = watchdog.onProbeResult(
+                        success = delay > 0,
+                        hasPhysicalInternet = platformAdapter.hasPhysicalInternet(),
+                        pinMode = isPinMode(),
+                        scanActive = geminiScanner.isScanActive,
+                        nowMs = now
+                    )
+                    if (decision == ConnectivityWatchdog.Decision.SWITCH_NODE) {
                         lastPingMs = -1
-                        if (platformAdapter.hasPhysicalInternet()) {
-                            // Переключение — на Main Thread: так оно не гоняется
-                            // с ACTION_SWITCH_SERVER из шторки и виджета.
-                            mainHandler.post { switchToNextServer(manual = false) }
-                        } else {
-                            // Сеть только что переключилась (Wi-Fi ↔ 4G): сервер не виноват,
-                            // после восстановления связи пинги сами пойдут снова.
-                            AppLog.i(
-                                TAG,
-                                "Нет активной физической сети — переключение сервера пропущено"
-                            )
-                        }
+                        AppLog.w(
+                            TAG,
+                            "Узел не ответил ${ConnectivityWatchdog.FAILURE_THRESHOLD} пробы " +
+                                "подряд при живом интернете — переключаем сервер"
+                        )
+                        // Переключение — на Main Thread: так оно не гоняется
+                        // с ACTION_SWITCH_SERVER из шторки и виджета. Узел выбирает
+                        // switchToNextServer: подтверждённые OK в приоритете, чёрный
+                        // список и текущий узел исключены.
+                        mainHandler.post { switchToNextServer(manual = false) }
                     }
                 }
 
