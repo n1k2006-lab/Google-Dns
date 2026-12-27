@@ -36,10 +36,13 @@ class LibboxPlatformAdapter(
     private val isExcludeSplitMode: () -> Boolean,
     private val onActiveNetworkChanged: (previousId: String, newId: String) -> Unit,
     /**
-     * Активен ли режим «Только Smart DNS». Тогда DNS VPN-интерфейса — bootstrap
-     * (`1.1.1.1`), а не AdGuard: пакеты на `1.1.1.1:53` перехватит правило
-     * `protocol: dns -> dns-out` и отдаст в выбранный Smart DNS. AdGuard здесь
-     * не годится — его ответы шли бы мимо Smart DNS и ломали SNI-прокси.
+     * Активен ли режим «Только Smart DNS». Тогда DNS VPN-интерфейса — виртуальный
+     * адрес [SmartDnsConfigBuilder.TUN_DNS_ADDRESS] (`172.19.0.2`), а не `1.1.1.1`:
+     * пакеты на него уходят в TUN, где правило `protocol: dns -> dns-out` отдаёт их
+     * выбранному Smart DNS. Адрес Cloudflare брать нельзя — Android в режиме
+     * «Частный DNS: Авто» видит у него DoT и уводит запросы на `1.1.1.1:853` мимо
+     * Smart DNS; входящий DoT на порт 853 из `tun-in` блокируется в самом конфиге.
+     * AdGuard здесь тоже не годится: его ответы шли бы мимо Smart DNS.
      */
     private val isSmartDnsMode: () -> Boolean = { false }
 ) {
@@ -376,10 +379,11 @@ class LibboxPlatformAdapter(
 
         // DNS VPN-интерфейса должен совпадать с DNS в конфиге sing-box (patchDnsForAdBlock):
         // при включённом AdGuard часть запросов иначе уходила бы в обычный резолвер.
-        // В режиме «Только Smart DNS» — bootstrap (1.1.1.1): запросы перехватит
-        // правило `protocol: dns -> dns-out` и отдаст в выбранный Smart DNS.
+        // В режиме «Только Smart DNS» — виртуальный адрес TUN (172.19.0.2), чтобы
+        // Android не увидел у него поддержку DoT (порт 853) и не ушёл мимо Smart DNS;
+        // сами запросы перехватит правило `protocol: dns -> dns-out`.
         val dnsAddress = when {
-            isSmartDnsMode() -> SmartDnsConfigBuilder.BOOTSTRAP_DNS_ADDRESS
+            isSmartDnsMode() -> SmartDnsConfigBuilder.TUN_DNS_ADDRESS
             isAdBlockDnsEnabled() -> SubscriptionParser.ADGUARD_DNS_ADDRESS
             else -> SubscriptionParser.DEFAULT_DNS_ADDRESS
         }

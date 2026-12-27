@@ -286,8 +286,9 @@ class TunnelVpnService : VpnService() {
                 watchdog.reset()
                 workers.start(WORKER_NET_RESET) { clashApi.closeAllConnections() }
             },
-            // В режиме Smart DNS DNS VPN-интерфейса — bootstrap 1.1.1.1: запросы
-            // перехватывает правило `protocol: dns` и отдаёт в выбранный сервер.
+            // В режиме Smart DNS DNS VPN-интерфейса — виртуальный адрес TUN (172.19.0.2):
+            // запросы перехватывает правило `protocol: dns`, а не 1.1.1.1 — у Cloudflare
+            // есть DoT на 853, и Android уводил бы запросы мимо выбранного сервера.
             isSmartDnsMode = { activeSmartDnsSession || Prefs.isSmartDnsMode(this) }
         )
     }
@@ -664,6 +665,16 @@ class TunnelVpnService : VpnService() {
                             blockQuic = Prefs.isSmartDnsBlockQuic(this)
                         )
                     } catch (e: IllegalArgumentException) {
+                        // Без причины в логе пользователь видит только «VPN не запустился»:
+                        // чаще всего адрес в каталоге битый, и sing-box не сможет ни
+                        // разрешить DoH/DoT-хост через bootstrap, ни поднять Smart DNS.
+                        AppLog.e(
+                            TAG,
+                            "Smart DNS: адрес ${entry.address} не разбирается — резолв через " +
+                                "bootstrap ${SmartDnsConfigBuilder.BOOTSTRAP_DNS_ADDRESS} " +
+                                "невозможен (${e.message})",
+                            e
+                        )
                         throw IllegalStateException("Некорректный адрес Smart DNS: ${entry.address}")
                     }
                     Prefs.setSelectedSmartDns(this, entry.address)
@@ -672,7 +683,12 @@ class TunnelVpnService : VpnService() {
                     activeSmartDnsPingMs = SmartDnsResultCache.totalLatencyMs(
                         Prefs.getSmartDnsCache(this)[entry.address]
                     )
-                    AppLog.i(TAG, "Smart DNS: поднимаем конфиг для ${entry.address}")
+                    AppLog.i(
+                        TAG,
+                        "Smart DNS: поднимаем конфиг для ${entry.address} " +
+                            "(bootstrap ${SmartDnsConfigBuilder.BOOTSTRAP_DNS_ADDRESS}, detour direct, " +
+                            "TUN DNS ${SmartDnsConfigBuilder.TUN_DNS_ADDRESS})"
+                    )
                     configJson = config
                     // Счётчик «узлов» для плитки и шторки: серверы каталога.
                     nodeCount = entries.size

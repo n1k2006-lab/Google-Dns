@@ -18,9 +18,12 @@ import org.json.JSONObject
  *    DNS-сервера разрешает отдельный IP-сервер, поэтому DNS-петли нет.
  *  - `dns.rules = [{"outbound": "any", "server": "bootstrap"}]`: запросы, пришедшие
  *    от sing-box (резолв адресов серверов), идут в bootstrap, клиентские — в `final`.
- *  - `route.rules` заворачивают UDP-DNS в `dns-out`, а QUIC при `blockQuic` — в
- *    `block`: браузеры иначе ходят в Google по HTTP/3 в обход и блокировка
- *    возвращается сама собой.
+ *  - `route.rules` заворачивают DNS (по `protocol: dns` и резервно по порту 53) в
+ *    `dns-out`, блокируют входящий DoT из `tun-in` на порт 853 (иначе «Частный DNS»
+ *    Android ходил бы мимо Smart DNS), а QUIC при `blockQuic` — в `block`: браузеры
+ *    иначе ходят в Google по HTTP/3 в обход и блокировка возвращается сама собой.
+ *  - DNS VPN-интерфейса — [TUN_DNS_ADDRESS] (`172.19.0.2`), а не `1.1.1.1`: адрес
+ *    Cloudflare система распознаёт как DoT-сервер и уводит запросы на `:853`.
  *
  * Класс не зависит от Android API — покрыт JVM-тестами ([SmartDnsConfigBuilderTest]).
  */
@@ -28,6 +31,18 @@ object SmartDnsConfigBuilder {
 
     /** IP-резолвер для доменов самих DoH/DoT-серверов (без DNS-петли). */
     const val BOOTSTRAP_DNS_ADDRESS = "1.1.1.1"
+
+    /**
+     * DNS VPN-интерфейса в режиме «Только Smart DNS»: peer-адрес подсети `172.19.0.1/30`.
+     *
+     * Почему не `1.1.1.1`: это адрес Cloudflare, и Android в режиме «Частный DNS: Авто»
+     * определяет его как DoT-сервер, после чего сам ходит на `1.1.1.1:853` **мимо**
+     * правил `dns` (порт 53). Запросы в такой «дыре» уходили бы в обычный резолвер,
+     * минуя выбранный Smart DNS, и блокировка возвращалась. `172.19.0.2` — наш TUN,
+     * у него нет DoT: любой запрос на порт 53 уходит в `tun-in` и перехватывается
+     * правилом `protocol: dns -> dns-out`, а `:853` — блокируется.
+     */
+    const val TUN_DNS_ADDRESS = "172.19.0.2"
 
     private const val SMART_DNS_TAG = "smart"
     private const val BOOTSTRAP_TAG = "bootstrap"
@@ -118,7 +133,23 @@ object SmartDnsConfigBuilder {
                     put(
                         "rules",
                         JSONArray().apply {
+                            // Основной перехват: sniff помечает UDP/TCP-53 как `dns`,
+                            // и запрос уходит во внутренний DNS sing-box (→ Smart DNS).
                             put(JSONObject().put("protocol", "dns").put("outbound", DNS_OUT_TAG))
+                            // Резерв, если пакет пришёл без sniff-метки (например, после
+                            // пересоздания TUN): порт 53 всё равно уходит в `dns-out`,
+                            // иначе запрос провайдеру ушёл бы напрямую.
+                            put(JSONObject().put("port", 53).put("outbound", DNS_OUT_TAG))
+                            // Входящий DoT из TUN — блокируем: иначе приложение (или Android
+                            // с «Частный DNS») ходит на `:853` мимо правил DNS, и Smart DNS
+                            // обходится. `inbound: tun-in` важен: собственные DoT-запросы
+                            // sing-box к `tls://…` идут не из TUN и должны остаться живыми.
+                            put(
+                                JSONObject()
+                                    .put("inbound", JSONArray().put(TUN_INBOUND_TAG))
+                                    .put("port", 853)
+                                    .put("outbound", BLOCK_TAG)
+                            )
                             if (blockQuic) {
                                 put(JSONObject().put("protocol", "quic").put("outbound", BLOCK_TAG))
                             }

@@ -2442,6 +2442,20 @@ assert "fun isFresh(entry: Entry?, now: Long): Boolean" in result_cache_code, \
 # Сборщик конфига sing-box v1.10.7.
 assert 'const val BOOTSTRAP_DNS_ADDRESS = "1.1.1.1"' in smart_config_code, \
     "Нет bootstrap-резолвера для доменов DoH/DoT"
+# DNS VPN-интерфейса в Smart DNS — виртуальный адрес TUN, а не 1.1.1.1: у Cloudflare
+# есть DoT (порт 853), и Android в режиме «Частный DNS: Авто» уводил запросы мимо.
+assert 'const val TUN_DNS_ADDRESS = "172.19.0.2"' in smart_config_code, \
+    "Нет TUN_DNS_ADDRESS (172.19.0.2): Android видел DoT у 1.1.1.1 и обходил Smart DNS"
+assert 'put("port", 53).put("outbound", DNS_OUT_TAG)' in smart_config_code, \
+    "Нет резервного перехвата порта 53 (sniff может не пометить пакет как dns)"
+dot_rule_block = smart_config_code.split(
+    '.put("inbound", JSONArray().put(TUN_INBOUND_TAG))', 1
+)[-1][:400]
+assert '.put("port", 853)' in dot_rule_block and '.put("outbound", BLOCK_TAG)' in dot_rule_block, \
+    "Входящий DoT из tun-in на порт 853 должен блокироваться (иначе обход Smart DNS)"
+assert 'const val BOOTSTRAP_DNS_ADDRESS' in smart_config_code and \
+    'put("detour", DIRECT_TAG)' in smart_config_code, \
+    "bootstrap-резолвер обязан идти через direct, иначе DNS-петля"
 assert "fun buildConfig(" in smart_config_code and \
     "dnsAddress: String" in smart_config_code and \
     "blockQuic: Boolean = true" in smart_config_code and \
@@ -2526,6 +2540,9 @@ smart_dns_test_names = {
         "fun dotConfigAlsoNeedsBootstrapResolver(",
         "fun ipv4UdpConfigHasNoAddressResolver(",
         "fun quicRuleCanBeDisabled(",
+        "fun dotOnPort853FromTunIsBlocked(",
+        "fun port53IsCapturedEvenWithoutDnsSniffing(",
+        "fun tunDnsAddressIsVirtualAndNotCloudflare(",
         "fun secretIsWrittenIntoClashApi(",
         "fun invalidAddressThrows(",
     ),
@@ -2626,11 +2643,15 @@ assert "snapshot.currentNodeLabel.ifEmpty { snapshot.currentNode }" in state_cod
 assert "snapshot.smartDnsMode -> snapshot.currentNodeLabel" in notifications_code, \
     "Уведомление в Smart DNS должно показывать currentNodeLabel, а не URL"
 
-# TUN: DNS интерфейса — bootstrap 1.1.1.1, иначе запросы уйдут мимо выбранного сервера.
+# TUN: DNS интерфейса — виртуальный адрес TUN, иначе Android уйдёт на DoT мимо Smart DNS.
 assert "isSmartDnsMode: () -> Boolean = { false }" in platform_adapter_code, \
     "LibboxPlatformAdapter должен знать про режим Smart DNS"
-assert "SmartDnsConfigBuilder.BOOTSTRAP_DNS_ADDRESS" in platform_adapter_code, \
-    "В Smart DNS DNS VPN-интерфейса — bootstrap 1.1.1.1 (его перехватит protocol: dns)"
+assert "isSmartDnsMode() -> SmartDnsConfigBuilder.TUN_DNS_ADDRESS" in platform_adapter_code, \
+    "В Smart DNS DNS VPN-интерфейса должен быть TUN_DNS_ADDRESS (172.19.0.2), " \
+    "а не 1.1.1.1: у Cloudflare есть DoT на 853, и запросы уходили мимо"
+assert "isSmartDnsMode() -> SmartDnsConfigBuilder.BOOTSTRAP_DNS_ADDRESS" \
+    not in platform_adapter_code, \
+    "1.1.1.1 в Smart DNS открывает DoT-обход: TUN должен отдавать 172.19.0.2"
 
 # Сервис: минимальный конфиг без подписок, свой скан и health-check без группы `proxy`.
 for const in ("activeSmartDnsSession", "activeSmartDnsAddress"):
@@ -2643,6 +2664,9 @@ assert "SmartDnsSelector.pickNext(" in service, \
     "Переключение Smart DNS должно идти через SmartDnsSelector.pickNext"
 assert "SmartDnsConfigBuilder.buildConfig(" in service, \
     "Сервис не собирает минимальный конфиг Smart DNS"
+assert "Smart DNS: адрес " in service and \
+    "bootstrap ${SmartDnsConfigBuilder.BOOTSTRAP_DNS_ADDRESS}" in service, \
+    "Ошибка разбора/резолва адреса Smart DNS должна попадать в лог с причиной"
 assert "Prefs.isSmartDnsBlockQuic(this)" in service, \
     "Блокировка QUIC должна браться из настроек"
 assert "fun scanSmartDnsAsync(sweepAll: Boolean)" in service, \

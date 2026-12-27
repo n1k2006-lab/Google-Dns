@@ -13,11 +13,18 @@ import org.junit.Test
  */
 class SmartDnsConfigBuilderTest {
 
-    /** Типы правил маршрута в порядке появления. */
-    private fun routeProtocols(root: JSONObject): List<String> {
+    /** Правила маршрута в порядке появления. */
+    private fun routeRuleList(root: JSONObject): List<JSONObject> {
         val rules = root.getJSONObject("route").getJSONArray("rules")
-        return (0 until rules.length()).map { rules.getJSONObject(it).getString("protocol") }
+        return (0 until rules.length()).map { rules.getJSONObject(it) }
     }
+
+    /** Правила, у которых есть `protocol` (остальные матчатся по порту/inbound). */
+    private fun routeProtocols(root: JSONObject): List<String> =
+        routeRuleList(root).mapNotNull { if (it.has("protocol")) it.getString("protocol") else null }
+
+    private fun strings(array: JSONArray): List<String> =
+        (0 until array.length()).map { array.getString(it) }
 
     private fun outboundTags(root: JSONObject): Set<String> {
         val outbounds = root.getJSONArray("outbounds")
@@ -69,9 +76,22 @@ class SmartDnsConfigBuilderTest {
         assertEquals(setOf("direct", "block", "dns-out"), outboundTags(root))
         assertEquals(listOf("dns", "quic"), routeProtocols(root))
         assertEquals("direct", root.getJSONObject("route").getString("final"))
-        val routeRules = root.getJSONObject("route").getJSONArray("rules")
-        assertEquals("dns-out", routeRules.getJSONObject(0).getString("outbound"))
-        assertEquals("block", routeRules.getJSONObject(1).getString("outbound"))
+        val routeRules = routeRuleList(root)
+        // 1. Основной перехват DNS по sniff-метке.
+        assertEquals("dns-out", routeRules[0].getString("outbound"))
+        // 2. Резерв: порт 53 уходит в dns-out, даже если sniff не пометил пакет.
+        assertEquals(53, routeRules[1].getInt("port"))
+        assertEquals("dns-out", routeRules[1].getString("outbound"))
+        assertFalse("резервное правило не должно требовать sniff", routeRules[1].has("protocol"))
+        // 3. Входящий DoT из TUN блокируется: иначе Android/приложение ходит на :853
+        // мимо правил DNS, и Smart DNS обходится.
+        assertEquals(853, routeRules[2].getInt("port"))
+        assertEquals(listOf("tun-in"), strings(routeRules[2].getJSONArray("inbound")))
+        assertEquals("block", routeRules[2].getString("outbound"))
+        // 4. QUIC (HTTP/3) блокируется, чтобы браузеры не обходили Smart DNS.
+        assertEquals("quic", routeRules[3].getString("protocol"))
+        assertEquals("block", routeRules[3].getString("outbound"))
+        assertEquals(4, routeRules.size)
 
         // В этом режиме не должно быть ни узлов, ни селекторов, ни локального прокси.
         for (forbidden in listOf("proxy", "urltest", "http-in", "probe")) {
@@ -111,8 +131,53 @@ class SmartDnsConfigBuilderTest {
     fun quicRuleCanBeDisabled() {
         val root = JSONObject(SmartDnsConfigBuilder.buildConfig("111.88.96.54", blockQuic = false))
         assertEquals(listOf("dns"), routeProtocols(root))
-        val rules: JSONArray = root.getJSONObject("route").getJSONArray("rules")
-        assertEquals(1, rules.length())
+        val rules = routeRuleList(root)
+        // Без QUIC остаются перехват по sniff, резерв по порту 53 и блок DoT из TUN.
+        assertEquals(3, rules.size)
+        assertEquals("dns-out", rules[1].getString("outbound"))
+        assertEquals("block", rules[2].getString("outbound"))
+        assertEquals(853, rules[2].getInt("port"))
+    }
+
+    /**
+     * DoT (порт 853) из TUN обязан блокироваться: иначе «Частный DNS: Авто» или
+     * приложение с собственной поддержкой DoT резолвит имена мимо Smart DNS.
+     */
+    @Test
+    fun dotOnPort853FromTunIsBlocked() {
+        val root = JSONObject(SmartDnsConfigBuilder.buildConfig("111.88.96.54"))
+
+        val dotRule = routeRuleList(root).single { it.optInt("port", -1) == 853 }
+        assertEquals("block", dotRule.getString("outbound"))
+        // Ограничение только tun-in: собственные DoT-запросы sing-box (`tls://…`
+        // через `detour: direct`) приходят не из TUN, их блокировать нельзя.
+        assertEquals(listOf("tun-in"), strings(dotRule.getJSONArray("inbound")))
+        assertFalse(dotRule.has("protocol"))
+        assertFalse("правило не должно матчить внешние запросы по домену", dotRule.has("domain"))
+        assertFalse(dotRule.has("domain_suffix"))
+    }
+
+    /** Резервный перехват порта 53 работает и без sniff-метки `protocol: dns`. */
+    @Test
+    fun port53IsCapturedEvenWithoutDnsSniffing() {
+        val root = JSONObject(SmartDnsConfigBuilder.buildConfig("111.88.96.54"))
+
+        val fallback = routeRuleList(root).single { it.optInt("port", -1) == 53 }
+        assertEquals("dns-out", fallback.getString("outbound"))
+        assertFalse("правило по порту не должно зависеть от sniff", fallback.has("protocol"))
+        assertFalse(fallback.has("inbound"))
+    }
+
+    /** DNS VPN-интерфейса — peer-адрес нашего TUN, а не Cloudflare (у него есть DoT). */
+    @Test
+    fun tunDnsAddressIsVirtualAndNotCloudflare() {
+        assertEquals("172.19.0.2", SmartDnsConfigBuilder.TUN_DNS_ADDRESS)
+        assertTrue(
+            "TUN DNS не должен совпадать с bootstrap-резолвером",
+            SmartDnsConfigBuilder.TUN_DNS_ADDRESS != SmartDnsConfigBuilder.BOOTSTRAP_DNS_ADDRESS
+        )
+        // Адрес обязан быть в подсети tun-in 172.19.0.1/30, иначе пакеты уйдут мимо TUN.
+        assertTrue(SmartDnsConfigBuilder.TUN_DNS_ADDRESS.startsWith("172.19.0."))
     }
 
     @Test
