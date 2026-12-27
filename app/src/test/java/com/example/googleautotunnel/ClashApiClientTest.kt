@@ -124,6 +124,14 @@ class ClashApiClientTest {
     }
 
     @Test
+    fun defaultDelayTimeoutAndParallelismMatchFastMobileHandshake() {
+        // Часть 8: на холодном Reality/TLS-хендшейке 1500 мс помечали живые узлы
+        // мёртвыми — таймаут поднят до 3000 мс, параллельность — до 8.
+        assertEquals(3_000, ClashApiClient.DEFAULT_DELAY_TIMEOUT_MS)
+        assertEquals(8, ClashApiClient.DEFAULT_DELAY_PARALLELISM)
+    }
+
+    @Test
     fun measureDelaysDoesNotReportProgressForEmptyList() {
         val callbacks = AtomicInteger(0)
         val client = ClashApiClient(secretProvider = { "" })

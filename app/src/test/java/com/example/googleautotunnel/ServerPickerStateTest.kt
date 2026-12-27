@@ -117,6 +117,25 @@ class ServerPickerStateTest {
     }
 
     @Test
+    fun deadNotBlacklistedListsOnlyUnhiddenDeadNodes() {
+        val state = ServerPickerState()
+        state.setServers(listOf(server("DE-0", 0), server("US-1", 0), server("NL-2", 0)))
+        // DE-0 жив, US-1 и NL-2 не ответили; NL-2 уже скрыт вручную.
+        state.applyDelays(mapOf("DE-0" to 120, "US-1" to -1, "NL-2" to -1))
+        state.setBlacklisted(setOf("NL-2"))
+
+        assertEquals(
+            "«Скрыть мёртвые» не должна повторно скрывать уже скрытые узлы",
+            setOf("US-1"),
+            state.deadNotBlacklisted()
+        )
+
+        // Повторный пинг вернул узел к жизни — прятать больше нечего.
+        state.applyDelays(mapOf("US-1" to 90))
+        assertTrue(state.deadNotBlacklisted().isEmpty())
+    }
+
+    @Test
     fun clearDropsServersButKeepsFavorites() {
         val state = ServerPickerState()
         state.setServers(listOf(server("DE-0", 10)))

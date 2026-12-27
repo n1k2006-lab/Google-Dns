@@ -31,7 +31,16 @@ class ClashApiClient(
     companion object {
         const val DEFAULT_BASE_URL = "http://${SubscriptionParser.CLASH_API_ADDRESS}"
         const val DEFAULT_HTTP_TIMEOUT_MS = 2_000
-        const val DEFAULT_DELAY_TIMEOUT_MS = 1_500
+
+        /**
+         * Таймаут одного замера задержки. На холодном Reality/TLS-рукопожатии и
+         * мобильном интернете прежние 1.5 секунды помечали живые узлы мёртвыми.
+         */
+        const val DEFAULT_DELAY_TIMEOUT_MS = 3_000
+
+        /** Параллельных замеров задержки: 8 потоков — 120 узлов пингуются заметно быстрее. */
+        const val DEFAULT_DELAY_PARALLELISM = 8
+
         const val DEFAULT_DELAY_URL = "http://www.gstatic.com/generate_204"
 
         private val threadCounter = AtomicInteger(1)
@@ -272,13 +281,13 @@ class ClashApiClient(
      * Параллельный замер задержек с быстрой реакцией на отмену ([isCancelled] / прерывание потока).
      *
      * [onProgress] вызывается после каждого замера (счётчик [AtomicInteger] общий для пула):
-     * список пингов «оживает» постепенно, а не после замера всех 80 узлов.
+     * список пингов «оживает» постепенно, а не после замера всех 120 узлов.
      */
     fun measureDelays(
         nodes: List<String>,
         timeoutMs: Int = DEFAULT_DELAY_TIMEOUT_MS,
         maxWaitMs: Long = 90_000L,
-        parallelism: Int = 5,
+        parallelism: Int = DEFAULT_DELAY_PARALLELISM,
         isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
         onProgress: ((node: String, delayMs: Int, completed: Int, total: Int) -> Unit)? = null
     ): Map<String, Int> {

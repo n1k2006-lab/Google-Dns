@@ -38,11 +38,16 @@ object SubscriptionParser {
      * [remark] — «человеческое» имя узла уже в разобранном виде: у `vmess://` страна
      * и флаг лежат в поле `ps` внутри base64-JSON, а не после `#`, поэтому комментарий
      * нельзя достать общей регуляркой по строке.
+     *
+     * [port] и [usesTcp] нужны быстрому TCP-отсеву ([TcpReachabilityFilter]): у
+     * hysteria2/tuic транспорт QUIC, и сокет-проба сказала бы о них неправду.
      */
     private class ParsedNode(
         val host: String,
         val serverKey: String,
         val remark: String,
+        val port: Int,
+        val usesTcp: Boolean,
         private val builder: (String) -> JSONObject?
     ) {
         fun toOutbound(tag: String): JSONObject? = try {
@@ -154,7 +159,7 @@ object SubscriptionParser {
     )
 
     /** Максимум узлов в конфиге (несколько подписок дают больше выбора). */
-    private const val MAX_NODES = 80
+    private const val MAX_NODES = 120
 
     /** Больше 4 МБ подписка быть не может: защита от «бесконечного» ответа сервера. */
     private const val MAX_SUBSCRIPTION_BYTES = 4 * 1024 * 1024
@@ -179,6 +184,11 @@ object SubscriptionParser {
     /** Режимы gRPC из ссылок Xray: `gun` (обычный) и `multi` (несколько потоков). */
     private const val GRPC_MODE_MULTI = "multi"
 
+    /**
+     * @param tcpProber быстрый TCP-отсев узлов подписки (см. [TcpReachabilityFilter]).
+     *   `null` (по умолчанию) — пробы не выполняются: юнит-тесты и разбор без сети
+     *   не должны ходить в интернет. Сервис передаёт [TcpReachabilityFilter.probeTcp].
+     */
     fun fetchAndBuildConfig(
         primarySource: String,
         fallbacks: List<String> = emptyList(),
@@ -190,7 +200,8 @@ object SubscriptionParser {
          * провайдер режет прямой запрос. Включается только при работающем VPN:
          * прокси поднимает сам туннель, поэтому без него повтор бессмысленен.
          */
-        useLocalProxyFallback: Boolean = false
+        useLocalProxyFallback: Boolean = false,
+        tcpProber: ((host: String, port: Int, timeoutMs: Int) -> Int)? = null
     ): ParseResult {
         val plan = resolveSources(primarySource, fallbacks)
         val sources = plan.primary + plan.backups
@@ -290,22 +301,27 @@ object SubscriptionParser {
         // 1. Прямые ключи пользователя — без квоты и всегда первыми.
         for (source in directNodes) appendNode(source, source.code)
 
-        // 2. Узлы HTTP(S)-подписок: мягкая квота на страну + добор overflow по кругу.
+        // 2. Быстрый TCP-отсев подписок: мёртвые серверы выкидываются ДО квот и лимита
+        // узлов, а живые идут от быстрых к медленным. Прямые ключи не фильтруются —
+        // пользователь добавил их осознанно.
+        val rankedRegional = rankByTcpReachability(regionalNodes, tcpProber)
+
+        // 3. Узлы HTTP(S)-подписок: мягкая квота на страну + добор overflow по кругу.
         val selected = NodeQuotaSelector.select(
             directCount = index,
-            regionalCodes = regionalNodes.map { it.code ?: "" },
+            regionalCodes = rankedRegional.map { it.code ?: "" },
             maxNodes = MAX_NODES,
             perCountryQuota = NodeQuotaSelector.PER_COUNTRY_QUOTA
         )
         for (position in selected) {
-            val source = regionalNodes[position]
+            val source = rankedRegional[position]
             appendNode(source, source.code)
         }
 
         // Узлы без понятной страны — только если региональных совсем мало:
         // их выход может оказаться где угодно, поэтому держим их резервом.
         if (nodeTags.length() < MIN_REGION_NODES) {
-            for (source in unknownNodes) {
+            for (source in rankByTcpReachability(unknownNodes, tcpProber)) {
                 appendNode(source, null)
             }
         }
@@ -454,6 +470,36 @@ object SubscriptionParser {
         }
 
         return ParseResult(root.toString(), nodeTags.length(), tags)
+    }
+
+    /**
+     * Быстрый TCP-отсев узлов подписки: мёртвые серверы отбрасываются, живые идут
+     * от быстрых к медленным (см. [TcpReachabilityFilter]).
+     *
+     * Перед пробами список чередуется по странам ([NodeQuotaSelector.interleaveByCountry]):
+     * проверяется ограниченное число кандидатов, и без чередования в них попали бы
+     * только первые строки одной «толстой» страны, а другие регионы остались бы
+     * непроверенными.
+     *
+     * Без [tcpProber] (юнит-тесты, разбор без сети) список возвращается как есть.
+     */
+    private fun rankByTcpReachability(
+        nodes: List<NodeSource>,
+        tcpProber: ((host: String, port: Int, timeoutMs: Int) -> Int)?
+    ): List<NodeSource> {
+        if (tcpProber == null || nodes.size <= 1) return nodes
+        val balanced = NodeQuotaSelector.interleaveByCountry(nodes) { it.code ?: "" }
+        return TcpReachabilityFilter.filterAndRank(
+            items = balanced,
+            endpointOf = { source ->
+                TcpReachabilityFilter.Endpoint(
+                    host = source.node.host,
+                    port = source.node.port,
+                    usesTcp = source.node.usesTcp
+                )
+            },
+            probe = tcpProber
+        )
     }
 
     /**
@@ -1025,34 +1071,72 @@ object SubscriptionParser {
      */
     private fun parseNodeLine(line: String): ParsedNode? = when {
         line.startsWith(VLESS_SCHEME, ignoreCase = true) -> parseVlessUri(line)?.let { uri ->
-            ParsedNode(uri.host, serverKeyOf(uri), extractRemark(line)) { tag ->
+            ParsedNode(
+                uri.host,
+                serverKeyOf(uri),
+                extractRemark(line),
+                port = uri.port,
+                usesTcp = true
+            ) { tag ->
                 buildVlessOutbound(uri, tag)
             }
         }
         line.startsWith(TROJAN_SCHEME, ignoreCase = true) -> parseTrojanUri(line)?.let { uri ->
-            ParsedNode(uri.host, serverKeyOf(uri), extractRemark(line)) { tag ->
+            ParsedNode(
+                uri.host,
+                serverKeyOf(uri),
+                extractRemark(line),
+                port = uri.port,
+                usesTcp = true
+            ) { tag ->
                 buildTrojanOutbound(uri, tag)
             }
         }
         line.startsWith(SS_SCHEME, ignoreCase = true) -> parseShadowsocksUri(line)?.let { uri ->
-            ParsedNode(uri.host, serverKeyOf(uri), extractRemark(line)) { tag ->
+            ParsedNode(
+                uri.host,
+                serverKeyOf(uri),
+                extractRemark(line),
+                port = uri.port,
+                usesTcp = true
+            ) { tag ->
                 buildShadowsocksOutbound(uri, tag)
             }
         }
         line.startsWith(HYSTERIA2_SCHEME, ignoreCase = true) ||
             line.startsWith(HY2_SCHEME, ignoreCase = true) -> parseHysteria2Uri(line)?.let { uri ->
-            ParsedNode(uri.host, serverKeyOf(uri), extractRemark(line)) { tag ->
+            // hysteria2 ходит по QUIC: TCP-проба к порту ничего не скажет о живости.
+            ParsedNode(
+                uri.host,
+                serverKeyOf(uri),
+                extractRemark(line),
+                port = uri.port,
+                usesTcp = false
+            ) { tag ->
                 buildHysteria2Outbound(uri, tag)
             }
         }
         line.startsWith(VMESS_SCHEME, ignoreCase = true) -> parseVmessUri(line)?.let { uri ->
             // У vmess имя узла и флаг страны живут только в `ps` внутри base64-JSON.
-            ParsedNode(uri.host, serverKeyOf(uri), uri.remark) { tag ->
+            ParsedNode(
+                uri.host,
+                serverKeyOf(uri),
+                uri.remark,
+                port = uri.port,
+                usesTcp = true
+            ) { tag ->
                 buildVmessOutbound(uri, tag)
             }
         }
         line.startsWith(TUIC_SCHEME, ignoreCase = true) -> parseTuicUri(line)?.let { uri ->
-            ParsedNode(uri.host, serverKeyOf(uri), extractRemark(line)) { tag ->
+            // TUIC тоже QUIC: узлы этого типа проходят TCP-отсев без проверки.
+            ParsedNode(
+                uri.host,
+                serverKeyOf(uri),
+                extractRemark(line),
+                port = uri.port,
+                usesTcp = false
+            ) { tag ->
                 buildTuicOutbound(uri, tag)
             }
         }

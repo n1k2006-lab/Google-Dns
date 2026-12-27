@@ -1246,6 +1246,106 @@ class SubscriptionParserTest {
     }
 
     @Test
+    fun tcpProberDropsDeadSubscriptionNodesAndKeepsDirectKeysAndUdp() {
+        // Подписка: два живых DE (медленный и быстрый), мёртвый DE, мёртвый NL и tuic.
+        // Прямой ключ пользователя (PL) — свой, его пробовать и выкидывать нельзя.
+        val slow = uri(
+            "type=tcp&security=tls&sni=example.com",
+            remark = "DE-1 Slow Home",
+            port = 31_001
+        )
+        val dead = uri(
+            "type=tcp&security=tls&sni=example.com",
+            remark = "DE-2 Dead Home",
+            port = 31_002
+        )
+        val fast = uri(
+            "type=tcp&security=tls&sni=example.com",
+            remark = "DE-3 Fast Home",
+            port = 31_003
+        )
+        val deadNl = uri(
+            "type=tcp&security=tls&sni=example.com",
+            remark = "NL-1 Dead Home",
+            port = 31_004
+        )
+        val tuic = "tuic://$uuid:secret@tuic.example.com:9443" +
+            "?congestion_control=bbr&alpn=h3#NL-2 Tuic Home"
+        val direct = uri(
+            "type=tcp&security=tls&sni=example.com",
+            remark = "PL-1 Warsaw",
+            port = 31_009
+        )
+        val (server, url) = serveSubscription(
+            listOf(slow, dead, fast, deadNl, tuic).joinToString("\n")
+        )
+        val probedPorts = java.util.Collections.synchronizedList(ArrayList<Int>())
+        try {
+            val result = SubscriptionParser.fetchAndBuildConfig(
+                listOf(direct, url).joinToString("\n"),
+                tcpProber = { _, port, _ ->
+                    probedPorts.add(port)
+                    when (port) {
+                        31_001 -> 300
+                        31_003 -> 20
+                        else -> -1
+                    }
+                }
+            )
+
+            // 1 прямой ключ + 2 живых DE + 1 tuic (QUIC не пробуется) = 4.
+            assertEquals(4L, result.nodeCount.toLong())
+            assertEquals("прямой ключ всегда первый", tagForPort(result, 31_009), result.nodeTags[0])
+            assertEquals(2, tagsWithCode(result, "DE").size)
+            assertEquals(1, tagsWithCode(result, "NL").size)
+            // Живые узлы идут от быстрых к медленным.
+            val tags = result.nodeTags.toList()
+            assertTrue(
+                "быстрый DE должен стоять выше медленного",
+                tags.indexOf(tagForPort(result, 31_003)) < tags.indexOf(tagForPort(result, 31_001))
+            )
+            // Мёртвые узлы отсеяны, а свои ключи и QUIC-узлы не пробовались вовсе.
+            val outbounds = JSONObject(result.configJson).getJSONArray("outbounds")
+            val portsInConfig = (0 until outbounds.length())
+                .map { outbounds.getJSONObject(it).optInt("server_port", -1) }
+            assertFalse("мёртвый DE не должен попасть в конфиг", 31_002 in portsInConfig)
+            assertFalse("мёртвый NL не должен попасть в конфиг", 31_004 in portsInConfig)
+            assertTrue("прямой ключ не пробуется", 31_009 !in probedPorts)
+            assertTrue("tuic ходит по QUIC и не пробуется", 9443 !in probedPorts)
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun withoutTcpProberNodesAreNotProbedAndStayInSubscriptionOrder() {
+        // Дефолт `tcpProber = null`: юнит-тесты и оффлайн-разбор не ходят в сеть.
+        val slow = uri(
+            "type=tcp&security=tls&sni=example.com",
+            remark = "DE-1 Slow Home",
+            port = 32_001
+        )
+        val fast = uri(
+            "type=tcp&security=tls&sni=example.com",
+            remark = "DE-2 Fast Home",
+            port = 32_002
+        )
+        val (server, url) = serveSubscription(listOf(slow, fast).joinToString("\n"))
+        try {
+            val result = SubscriptionParser.fetchAndBuildConfig(url)
+
+            assertEquals(2L, result.nodeCount.toLong())
+            assertTrue(
+                "без пробы порядок подписки сохраняется",
+                result.nodeTags.indexOf(tagForPort(result, 32_001)) <
+                    result.nodeTags.indexOf(tagForPort(result, 32_002))
+            )
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
     fun directKeysGoFirstAndAreNotCutByCountryQuota() {
         val directDe = uri(
             "type=tcp&security=tls&sni=example.com",

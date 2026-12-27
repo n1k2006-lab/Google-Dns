@@ -116,6 +116,16 @@ class ServerPickerState {
     }
 
     /**
+     * Узлы, которые не ответили на пинг и ещё не скрыты чёрным списком.
+     * Именно их прячет кнопка «Скрыть мёртвые»: уже скрытые повторно не трогаем.
+     */
+    fun deadNotBlacklisted(): Set<String> = synchronized(lock) {
+        val result = LinkedHashSet<String>(dead)
+        result.removeAll(blacklisted)
+        result
+    }
+
+    /**
      * Строки для отрисовки: снимок под блокировкой, отрисовка — уже снаружи.
      *
      * [sortMode] стоит перед [badge], чтобы вызов с лямбдой в хвосте

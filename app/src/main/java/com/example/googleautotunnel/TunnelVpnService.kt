@@ -123,8 +123,12 @@ class TunnelVpnService : VpnService() {
         private const val UI_SPEED_REFRESH_MS = 5_000L
         /** Пауза после переключения узла, чтобы sing-box успел поднять соединение. */
         private const val WARMUP_DELAY_MS = 700L
-        private const val DELAY_TIMEOUT_MS = 1_500
-        private const val DELAY_CHECK_PARALLELISM = 5
+        /**
+         * Таймаут и параллельность замеров задержки берутся из [ClashApiClient]:
+         * единая точка правды, чтобы скан Gemini и список серверов не расходились.
+         */
+        private const val DELAY_TIMEOUT_MS = ClashApiClient.DEFAULT_DELAY_TIMEOUT_MS
+        private const val DELAY_CHECK_PARALLELISM = ClashApiClient.DEFAULT_DELAY_PARALLELISM
         /**
          * Лёгкая проверка связности текущего узла (watchdog): одна проба раз в 25 секунд
          * с включённым экраном. Чаще не нужно — радиомодуль и так будится трафиком,
@@ -575,7 +579,10 @@ class TunnelVpnService : VpnService() {
                         clashSecret = Prefs.getClashSecret(this),
                         // Пароль локального прокси — отдельный, не секрет Clash API.
                         httpProxyPassword = Prefs.getLocalProxyPassword(this),
-                        adBlockDns = isAdBlockDnsEnabled()
+                        adBlockDns = isAdBlockDnsEnabled(),
+                        // Мёртвые TCP-серверы отсеиваются до лимита узлов, живые
+                        // сортируются по задержке: в конфиг попадают рабочие серверы.
+                        tcpProber = TcpReachabilityFilter::probeTcp
                     )
                     writeCacheAtomically(cacheFile, result.configJson)
                     Prefs.setLastFetchTime(this, now)
@@ -960,7 +967,10 @@ class TunnelVpnService : VpnService() {
                     clashSecret = Prefs.getClashSecret(this),
                     // Пароль локального прокси — отдельный, не секрет Clash API.
                     httpProxyPassword = Prefs.getLocalProxyPassword(this),
-                    adBlockDns = isAdBlockDnsEnabled()
+                    adBlockDns = isAdBlockDnsEnabled(),
+                    // Докачка базы тоже проходит TCP-отсев: мёртвые серверы не
+                    // попадают в конфиг даже при фоновом обновлении.
+                    tcpProber = TcpReachabilityFilter::probeTcp
                 )
                 // VPN выключили или подписки поменяли, пока шла докачка — файл не трогаем.
                 if (isCancelled() || Prefs.getActiveSubscriptionUrls(this) != urlsSnapshot) {
@@ -1013,7 +1023,9 @@ class TunnelVpnService : VpnService() {
                     adBlockDns = isAdBlockDnsEnabled(),
                     // Провайдер может резать прямой запрос даже при живом VPN:
                     // локальный прокси туннеля — резервный путь загрузки.
-                    useLocalProxyFallback = true
+                    useLocalProxyFallback = true,
+                    // «Обновить базу» тоже отсеивает мёртвые TCP-серверы до лимита.
+                    tcpProber = TcpReachabilityFilter::probeTcp
                 )
                 if (isCancelled()) return@start
                 if (Prefs.getActiveSubscriptionUrls(this) != urlsSnapshot) {

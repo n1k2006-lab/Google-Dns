@@ -15,6 +15,9 @@
 # только активных источников из Prefs/TunnelVpnService/SubscriptionAutoRefresh,
 # отсутствие подмешивания FALLBACK_SUB_URLS при рабочей своей ссылке и UI списка
 # источников в SettingsFragment (тумблер + ⋮ меню).
+# Часть 8: проверяем быстрый TCP-отсев подписок (TcpReachabilityFilter + interleave
+# по странам), лимит 120 узлов и квоту 12, пинги 3000 мс / 8 потоков из констант
+# ClashApiClient и кнопку «Скрыть мёртвые» с откатом на экране серверов.
 
 import os
 import re
@@ -838,6 +841,7 @@ for path in (
     "ConfigRoutePatcher.kt",
     "SubscriptionSourceFormatter.kt",
     "SubscriptionSourcesState.kt",
+    "TcpReachabilityFilter.kt",
 ):
     assert os.path.exists(f"{BASE}/{path}"), f"Нет {path}"
 for path in (
@@ -862,6 +866,7 @@ for path in (
     "ConfigRoutePatcherTest.kt",
     "SubscriptionSourceFormatterTest.kt",
     "SubscriptionSourcesStateTest.kt",
+    "TcpReachabilityFilterTest.kt",
 ):
     assert os.path.exists(f"app/src/test/java/com/example/googleautotunnel/{path}"), \
         f"Нет тестов {path}"
@@ -1602,7 +1607,10 @@ assert "Только ошибки и предупреждения" in settings_c
 
 # --- Часть 4: квоты по странам, докачка через прокси, локальные домены и список источников ---
 quota_code = read_text(f"{BASE}/NodeQuotaSelector.kt")
-assert "PER_COUNTRY_QUOTA = 8" in quota_code, "Мягкая квота на страну — 8 узлов"
+assert "PER_COUNTRY_QUOTA = 12" in quota_code, "Мягкая квота на страну — 12 узлов"
+assert "DEFAULT_MAX_NODES = 120" in quota_code, "Лимит узлов конфига — 120"
+assert "fun <T> interleaveByCountry(" in quota_code, \
+    "Нет чередования стран перед TCP-отсевом (interleaveByCountry)"
 assert "fun select(" in quota_code, "Нет чистого отбора узлов по квотам"
 assert "overflow" in quota_code, "Добор overflow по кругу потерян"
 assert "NodeQuotaSelector.select(" in parser_code, "Парсер не применяет квоты по странам"
@@ -1839,7 +1847,7 @@ assert 'put("congestion_control", uri.congestionControl)' in parser_code, \
 assert 'put("udp_relay_mode", uri.udpRelayMode)' in parser_code, \
     "У tuic нет udp_relay_mode"
 # Страна vmess живёт в поле ps внутри base64-JSON: комментарий обязан браться из узла.
-assert "ParsedNode(uri.host, serverKeyOf(uri), uri.remark)" in parser_code, \
+assert "uri.remark" in parser_code and "buildVmessOutbound(uri, tag)" in parser_code, \
     "vmess-узел не передаёт ps как комментарий: страна потеряется"
 assert "GeminiRegions.detect(node.remark)" in parser_code, \
     "Фильтр регионов должен получать комментарий из разобранного узла"
@@ -2011,6 +2019,137 @@ for expected in (
 ):
     assert expected in sources_state_test_code, \
         f"SubscriptionSourcesStateTest: нет {expected}"
+
+
+# --- Часть 8: быстрый TCP-отсев, лимит 120 узлов, пинги 3000 мс / 8 потоков и «Скрыть мёртвые» ---
+# Чистый фильтр без Android API: реальный сокет-зонд + инъектируемая проба для JVM-тестов.
+tcp_filter_path = f"{BASE}/TcpReachabilityFilter.kt"
+assert os.path.exists(tcp_filter_path), "Нет TcpReachabilityFilter.kt"
+tcp_filter_code = read_text(tcp_filter_path)
+assert "import android" not in tcp_filter_code, \
+    "TcpReachabilityFilter должен быть без Android API (иначе не проверить на JVM)"
+for const in (
+    "const val DEFAULT_TIMEOUT_MS = 1_200",
+    "const val DEFAULT_PARALLELISM = 24",
+    "const val DEFAULT_BUDGET_MS = 8_000L",
+    "const val MAX_PROBE_CANDIDATES = 400",
+):
+    assert const in tcp_filter_code, f"В TcpReachabilityFilter нет {const}"
+assert "data class Endpoint(val host: String, val port: Int, val usesTcp: Boolean)" in \
+    tcp_filter_code, "Нет модели Endpoint(host, port, usesTcp)"
+assert "fun probeTcp(" in tcp_filter_code and "Socket(Proxy.NO_PROXY)" in tcp_filter_code, \
+    "TCP-зонд должен открывать сокет напрямую (Proxy.NO_PROXY)"
+assert "InetSocketAddress(host, port)" in tcp_filter_code and "timeoutMs.coerceAtLeast(1)" in \
+    tcp_filter_code, "TCP-зонд должен подключаться с таймаутом"
+assert "System.nanoTime()" in tcp_filter_code, "Задержка должна замеряться через System.nanoTime"
+assert "fun <T> filterAndRank(" in tcp_filter_code and \
+    "probe: (host: String, port: Int, timeoutMs: Int) -> Int = ::probeTcp" in tcp_filter_code, \
+    "filterAndRank должен принимать инъектируемую пробу (тесты без сети)"
+assert "pool.shutdownNow()" in tcp_filter_code, \
+    "По истечении бюджета пул проб должен останавливаться"
+# Защитный fallback: живых TCP-узлов не нашлось — исходный список не выбрасываем.
+assert "if (reachable.isEmpty()) return items" in tcp_filter_code, \
+    "При нуле живых TCP-узлов база не должна схлопываться в пустой список"
+
+# Парсер: пробы включаются только сервисом, юнит-тесты ходят без сети.
+assert "val port: Int" in parser_code and "val usesTcp: Boolean" in parser_code, \
+    "ParsedNode должен знать порт и транспорт узла для TCP-отсева"
+assert "tcpProber: ((host: String, port: Int, timeoutMs: Int) -> Int)? = null" in parser_code, \
+    "fetchAndBuildConfig должен принимать tcpProber с дефолтом null"
+assert "TcpReachabilityFilter.filterAndRank(" in parser_code, \
+    "Парсер не прогоняет узлы подписок через TCP-отсев"
+assert "NodeQuotaSelector.interleaveByCountry(nodes)" in parser_code, \
+    "Перед пробами страны должны чередоваться, иначе проверятся только первые строки"
+assert "private const val MAX_NODES = 120" in parser_code, \
+    "Лимит узлов конфига должен быть поднят до 120"
+assert "usesTcp = false" in parser_code and "usesTcp = true" in parser_code, \
+    "QUIC-узлы (hy2/tuic) не должны проверяться TCP-пробой"
+
+# Сервис передаёт пробу при старте, в фоновой докачке и в «Обновить базу».
+assert service.count("tcpProber = TcpReachabilityFilter::probeTcp") >= 3, \
+    "Все сборки конфига в TunnelVpnService должны отсеивать мёртвые TCP-узлы"
+
+
+# Пинги: 3000 мс и 8 потоков из единой константы ClashApiClient.
+clash_code = read_text(f"{BASE}/ClashApiClient.kt")
+assert "const val DEFAULT_DELAY_TIMEOUT_MS = 3_000" in clash_code, \
+    "Таймаут замера задержки должен быть 3000 мс"
+assert "const val DEFAULT_DELAY_PARALLELISM = 8" in clash_code, \
+    "Параллельность замеров задержки должна быть 8"
+assert "parallelism: Int = DEFAULT_DELAY_PARALLELISM" in clash_code, \
+    "measureDelays должен брать параллельность из константы"
+assert "timeoutMs = 2_000" not in helper_code and "parallelism = 5" not in helper_code, \
+    "TunnelUi.pingAllNodes не должен держать свои 2000 мс и 5 потоков"
+assert "ClashApiClient.DEFAULT_DELAY_TIMEOUT_MS" in helper_code and \
+    "ClashApiClient.DEFAULT_DELAY_PARALLELISM" in helper_code, \
+    "Пинги UI должны брать таймаут и параллельность из ClashApiClient"
+assert "ClashApiClient.DEFAULT_DELAY_TIMEOUT_MS" in service and \
+    "ClashApiClient.DEFAULT_DELAY_PARALLELISM" in service, \
+    "Сервис должен брать параметры пингов из ClashApiClient"
+
+# «Скрыть мёртвые»: чистое состояние + компактная кнопка с откатом.
+assert "fun deadNotBlacklisted(): Set<String>" in read_text(f"{BASE}/ServerPickerState.kt"), \
+    "ServerPickerState не отдаёт неотвечающие и не скрытые узлы"
+assert "@+id/hideDeadButton" in servers_layout, "Нет кнопки «Скрыть мёртвые» в fragment_servers.xml"
+assert 'android:text="Скрыть мёртвые"' in servers_layout, \
+    "Кнопка должна называться «Скрыть мёртвые»"
+assert 'android:visibility="gone"' in servers_layout, \
+    "«Скрыть мёртвые» по умолчанию скрыта: показывать нечего"
+assert "binding.hideDeadButton.isVisible = deadCount > 0" in servers_code, \
+    "Кнопка «Скрыть мёртвые» должна появляться, только когда есть что скрывать"
+assert '"Скрыть мёртвые · $deadCount"' in servers_code, \
+    "Подпись кнопки должна показывать количество мёртвых узлов"
+assert servers_code.count("state.deadNotBlacklisted()") >= 3, \
+    "Мёртвые узлы считаются при отрисовке строк, пустом состоянии и по клику"
+assert "private fun hideDeadServers()" in servers_code, "Нет действия «Скрыть мёртвые»"
+assert 'TunnelUi.hapticTap(it)' in servers_code, "Кнопка должна давать тактильный отклик"
+assert "TunnelUi.saveBlacklistedNodes(requireContext(), nextBlacklisted)" in servers_code and \
+    "TunnelUi.saveFavoriteNodes(requireContext(), nextFavorites)" in servers_code, \
+    "«Скрыть мёртвые» должна сохранять чёрный список и снимать избранное"
+assert '"Скрыто мёртвых серверов: ${deadToHide.size}"' in servers_code, \
+    "Нет сообщения «Скрыто мёртвых серверов»"
+assert '.setAction("Отменить") { restoreSelection(previousFavorites, previousBlacklisted) }' in \
+    servers_code, "«Скрыть мёртвые» должна откатываться кнопкой «Отменить»"
+assert "TunnelVpnService.ACTION_SWITCH_SERVER" in servers_code and \
+    "TunnelVpnService.EXTRA_MANUAL to true" in servers_code, \
+    "При скрытии текущего узла сервис должен переключиться на живой"
+
+# Тесты части 8.
+tcp_filter_test_code = read_text(
+    "app/src/test/java/com/example/googleautotunnel/TcpReachabilityFilterTest.kt"
+)
+for expected in (
+    "fun dropsUnreachableAndSortsByTcpLatency(",
+    "fun udpNodesAreNotProbedAndNotDropped(",
+    "fun probesSharedHostPortOnlyOnce(",
+    "fun keepsOriginalListWhenEveryProbeFails(",
+    "fun respectsMaxProbeCandidates(",
+    "fun slowProbesDoNotHangTheBuildBudget(",
+):
+    assert expected in tcp_filter_test_code, f"TcpReachabilityFilterTest: нет {expected}"
+quota_test_code = read_text(
+    "app/src/test/java/com/example/googleautotunnel/NodeQuotaSelectorTest.kt"
+)
+for expected in (
+    "fun defaultsAllowMoreLiveNodesAndCountryBalance(",
+    "fun interleavingBalancesCountriesOfBigLists(",
+):
+    assert expected in quota_test_code, f"NodeQuotaSelectorTest: нет {expected}"
+for expected in (
+    "fun tcpProberDropsDeadSubscriptionNodesAndKeepsDirectKeysAndUdp(",
+    "fun withoutTcpProberNodesAreNotProbedAndStayInSubscriptionOrder(",
+):
+    assert expected in parser_test_code, f"SubscriptionParserTest: нет {expected}"
+picker_state_test_code = read_text(
+    "app/src/test/java/com/example/googleautotunnel/ServerPickerStateTest.kt"
+)
+assert "fun deadNotBlacklistedListsOnlyUnhiddenDeadNodes(" in picker_state_test_code, \
+    "ServerPickerStateTest: нет теста deadNotBlacklisted"
+clash_test_code = read_text(
+    "app/src/test/java/com/example/googleautotunnel/ClashApiClientTest.kt"
+)
+assert "fun defaultDelayTimeoutAndParallelismMatchFastMobileHandshake(" in clash_test_code, \
+    "ClashApiClientTest: нет проверки 3000 мс и 8 потоков"
 
 
 print("OK: вкладки (главная/серверы/настройки), список серверов, режимы, шторка, "

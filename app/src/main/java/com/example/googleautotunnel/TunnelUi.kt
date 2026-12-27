@@ -227,8 +227,11 @@ object TunnelUi {
     }
 
     /**
-     * Параллельно (по 5) спрашивает `/proxies/{name}/delay` у Clash API:
+     * Параллельно (по 8) спрашивает `/proxies/{name}/delay` у Clash API:
      * значения из истории urltest могут быть давними (пробы идут раз в 10 минут).
+     *
+     * Таймаут и параллельность берутся из [ClashApiClient]: на холодном TLS/Reality
+     * рукопожатии короткий таймаут помечал живые узлы мёртвыми.
      *
      * [onProgress] отдаёт результат каждого узла сразу (с главного потока его
      * перекидывает вызывающий): список пингов оживает постепенно, батчами.
@@ -240,16 +243,18 @@ object TunnelUi {
     ): Map<String, Int> =
         ClashApiClient.forContext(context).measureDelays(
             nodes = names,
-            timeoutMs = 2_000,
-            maxWaitMs = 45_000L,
-            parallelism = 5,
+            timeoutMs = ClashApiClient.DEFAULT_DELAY_TIMEOUT_MS,
+            // 120 узлов по 8 параллельных замеров по 3 секунды — с запасом.
+            maxWaitMs = 90_000L,
+            parallelism = ClashApiClient.DEFAULT_DELAY_PARALLELISM,
             isCancelled = { Thread.currentThread().isInterrupted },
             onProgress = onProgress
         )
 
     /** Задержка узла через Clash API; -1, если узел не ответил. */
     fun pingNode(context: Context, name: String): Int =
-        ClashApiClient.forContext(context).measureDelay(name, timeoutMs = 2_000)
+        ClashApiClient.forContext(context)
+            .measureDelay(name, timeoutMs = ClashApiClient.DEFAULT_DELAY_TIMEOUT_MS)
 
     /**
      * «Обновить базу».

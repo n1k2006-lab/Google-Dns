@@ -8,8 +8,8 @@ import org.junit.Test
  * Мягкие квоты по странам.
  *
  * Жёсткий лимит «первые N узлов» вытеснял все регионы, кроме перегруженной страны;
- * здесь проверяется двухэтапный отбор: квота 8 на страну, затем добор overflow
- * по кругу, и приоритет прямых ключей пользователя.
+ * здесь проверяется двухэтапный отбор: квота [NodeQuotaSelector.PER_COUNTRY_QUOTA]
+ * на страну, затем добор overflow по кругу, и приоритет прямых ключей пользователя.
  */
 class NodeQuotaSelectorTest {
 
@@ -17,8 +17,37 @@ class NodeQuotaSelectorTest {
     private fun codes(code: String, count: Int): List<String> = List(count) { code }
 
     @Test
+    fun defaultsAllowMoreLiveNodesAndCountryBalance() {
+        // Часть 8: живые узлы отсеиваются TCP-пробой, поэтому лимит поднят до 120,
+        // а квота на страну — до 12.
+        assertEquals(12, NodeQuotaSelector.PER_COUNTRY_QUOTA)
+        assertEquals(120, NodeQuotaSelector.DEFAULT_MAX_NODES)
+    }
+
+    @Test
+    fun interleavingBalancesCountriesOfBigLists() {
+        // «Толстая» страна в начале подписки не должна занимать все слоты проб.
+        val regional = codes("DE", 3) + codes("NL", 2) + codes("US", 1)
+
+        val interleaved = NodeQuotaSelector.interleaveByCountry(regional) { it }
+
+        assertEquals(listOf("DE", "NL", "US", "DE", "NL", "DE"), interleaved)
+    }
+
+    @Test
+    fun interleavingKeepsSingleCountryOrder() {
+        val regional = codes("DE", 4)
+
+        assertEquals(regional, NodeQuotaSelector.interleaveByCountry(regional) { it })
+        assertEquals(
+            emptyList<String>(),
+            NodeQuotaSelector.interleaveByCountry(emptyList<String>()) { code: String -> code }
+        )
+    }
+
+    @Test
     fun smallSingleCountrySubscriptionIsNotCutToQuota() {
-        // 15 серверов одной Германии: после квоты 8 остальные 7 добираются из overflow.
+        // 15 серверов одной Германии: после квоты 12 остальные 3 добираются из overflow.
         val selected = NodeQuotaSelector.select(
             directCount = 0,
             regionalCodes = codes("DE", 15)
@@ -94,16 +123,29 @@ class NodeQuotaSelectorTest {
             maxNodes = 30
         )
 
+        // Ёмкость 30 меньше трёх квот по 12, поэтому первый проход упирается в лимит:
+        // 12 DE, 12 NL и 6 FI — все страны представлены.
         assertEquals(30, selected.size)
-        // Первый проход — по 8 с каждой страны в порядке появления.
-        assertTrue(selected.take(8).all { it < 20 })
-        assertTrue(selected.subList(8, 16).all { it in 20 until 40 })
-        assertTrue(selected.subList(16, 24).all { it >= 40 })
-        // Добор overflow идёт по кругу: по одному узлу с каждой страны.
-        assertEquals(2, selected.subList(24, 30).count { it < 20 })
-        assertEquals(2, selected.subList(24, 30).count { it in 20 until 40 })
-        assertEquals(2, selected.subList(24, 30).count { it >= 40 })
+        assertTrue(selected.take(12).all { it < 20 })
+        assertTrue(selected.subList(12, 24).all { it in 20 until 40 })
+        assertTrue(selected.subList(24, 30).all { it >= 40 })
         assertTrue("индексы не повторяются", selected.toSet().size == selected.size)
+    }
+
+    @Test
+    fun defaultQuotaTakesTwelveNodesPerCountry() {
+        // Квота по умолчанию 12: ёмкость 24 заполняют 12 DE и 12 NL.
+        val regional = codes("DE", 20) + codes("NL", 20)
+
+        val selected = NodeQuotaSelector.select(
+            directCount = 0,
+            regionalCodes = regional,
+            maxNodes = 24
+        )
+
+        assertEquals(24, selected.size)
+        assertTrue(selected.take(12).all { it < 20 })
+        assertTrue(selected.subList(12, 24).all { it in 20 until 40 })
     }
 
     @Test

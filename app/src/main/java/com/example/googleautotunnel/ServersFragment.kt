@@ -150,6 +150,12 @@ class ServersFragment : Fragment(), TabScrollable {
             cycleSortMode()
         }
         updateSortButton()
+        // «Скрыть мёртвые»: все не ответившие узлы уходят в чёрный список одним тапом,
+        // откат — кнопкой «Отменить» в Snackbar.
+        binding.hideDeadButton.setOnClickListener {
+            TunnelUi.hapticTap(it)
+            hideDeadServers()
+        }
         binding.refreshBaseButton.setOnClickListener {
             // При работающем VPN подписки скачиваются в фоне через активный туннель:
             // список не стираем — он сам перезагрузится, когда сервис перезапустит
@@ -359,6 +365,11 @@ class ServersFragment : Fragment(), TabScrollable {
         val running = TunnelVpnService.isRunning
         val loaded = state.isLoaded()
         val hasRows = !empty
+        // «Скрыть мёртвые» показываем, только когда есть что скрывать: не ответившие
+        // узлы, которых ещё нет в чёрном списке.
+        val deadCount = state.deadNotBlacklisted().size
+        binding.hideDeadButton.isVisible = deadCount > 0
+        binding.hideDeadButton.text = "Скрыть мёртвые · $deadCount"
         // Список живёт и в оффлайне: избранное, фильтры и шторка работают без VPN.
         binding.serversList.isVisible = loaded && hasRows
         binding.serversSwipeRefresh.isVisible = loaded && hasRows
@@ -629,6 +640,10 @@ class ServersFragment : Fragment(), TabScrollable {
         // Счётчики считаются по строкам до применения чипа, поэтому видны сразу все категории.
         updateFilterChips(ServerPickerModel.filterCounts(rows))
         binding.serversSummary.text = summaryText(visible.size)
+        // Кнопка «Скрыть мёртвые» живёт по тем же данным, что и список.
+        val deadCount = state.deadNotBlacklisted().size
+        binding.hideDeadButton.isVisible = deadCount > 0
+        binding.hideDeadButton.text = "Скрыть мёртвые · $deadCount"
         updateEmptyState(visible.isEmpty())
     }
 
@@ -803,6 +818,46 @@ class ServersFragment : Fragment(), TabScrollable {
         state.setFavorites(favorites)
         state.setBlacklisted(blacklisted)
         refreshRows()
+    }
+
+    /**
+     * «Скрыть мёртвые»: все не ответившие узлы ([ServerPickerState.deadNotBlacklisted])
+     * уходят в постоянный чёрный список и снимаются из избранного — одним действием,
+     * без шторки по каждому серверу.
+     *
+     * Если среди них оказался текущий узел, сервис сразу уходит на другой
+     * (`ACTION_SWITCH_SERVER` + `EXTRA_MANUAL`, как в [toggleBlacklist]).
+     * Откат — кнопкой «Отменить»: возвращаются оба набора целиком.
+     */
+    private fun hideDeadServers() {
+        if (_binding == null) return
+        val deadToHide = state.deadNotBlacklisted()
+        if (deadToHide.isEmpty()) return
+        val previousFavorites = state.favorites()
+        val previousBlacklisted = state.blacklisted()
+        val nextBlacklisted = previousBlacklisted + deadToHide
+        val nextFavorites = previousFavorites - deadToHide
+        TunnelUi.saveBlacklistedNodes(requireContext(), nextBlacklisted)
+        TunnelUi.saveFavoriteNodes(requireContext(), nextFavorites)
+        state.setBlacklisted(nextBlacklisted)
+        state.setFavorites(nextFavorites)
+        refreshRows()
+        // Скрыли именно текущий узел — соединение должно уйти на живой сервер.
+        val current = TunnelState.snapshot().currentNode
+        if (current.isNotEmpty() && current in deadToHide && TunnelVpnService.isRunning) {
+            TunnelUi.sendServiceAction(
+                requireContext(),
+                TunnelVpnService.ACTION_SWITCH_SERVER,
+                TunnelVpnService.EXTRA_MANUAL to true
+            )
+        }
+        Snackbar.make(
+            binding.root,
+            "Скрыто мёртвых серверов: ${deadToHide.size}",
+            Snackbar.LENGTH_LONG
+        )
+            .setAction("Отменить") { restoreSelection(previousFavorites, previousBlacklisted) }
+            .show()
     }
 
     /**

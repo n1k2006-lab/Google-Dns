@@ -12,21 +12,48 @@ package com.example.googleautotunnel
  *     (round-robin: по одному узлу с каждой страны по очереди), пока не достигнут
  *     [maxNodes] или не кончится `overflow`.
  *
- * Поэтому подписка из 15 серверов одной страны не обрезается зря до 8, а большая
- * публичная подписка даёт ровный микс стран (DE, NL, FI, PL, US, GB, …).
+ * Поэтому подписка из 15 серверов одной страны не обрезается зря до [PER_COUNTRY_QUOTA],
+ * а большая публичная подписка даёт ровный микс стран (DE, NL, FI, PL, US, GB, …).
  *
  * Прямые ключи пользователя (`vless://` и т.п.) в квоту не входят: парсер отдаёт
  * их первыми, а [directCount] лишь уменьшает оставшуюся ёмкость.
+ *
+ * [interleaveByCountry] нужен ещё до отбора: TCP-отсев проверяет ограниченное число
+ * кандидатов, и чередование стран гарантирует, что в пробы попадут все регионы
+ * из 3–10 ссылок, а не только первые строки одной «толстой» страны.
  *
  * Без Android API — покрыто JVM-тестами ([NodeQuotaSelectorTest]).
  */
 object NodeQuotaSelector {
 
     /** Максимум узлов одной страны на первом проходе. */
-    const val PER_COUNTRY_QUOTA = 8
+    const val PER_COUNTRY_QUOTA = 12
 
     /** Максимум узлов в собранном конфиге (совпадает с лимитом парсера). */
-    const val DEFAULT_MAX_NODES = 80
+    const val DEFAULT_MAX_NODES = 120
+
+    /**
+     * Равномерно чередует элементы по стране: DE,DE,DE,NL,NL,US → DE,NL,US,DE,NL,DE.
+     *
+     * Порядок первых вхождений стран сохраняется (DE, NL, US), внутри страны — порядок
+     * исходного списка. Если страна одна, список возвращается как есть.
+     */
+    fun <T> interleaveByCountry(items: List<T>, codeOf: (T) -> String): List<T> {
+        if (items.size <= 1) return items
+        val queues = LinkedHashMap<String, ArrayDeque<T>>()
+        for (item in items) {
+            queues.getOrPut(codeOf(item)) { ArrayDeque() }.addLast(item)
+        }
+        if (queues.size <= 1) return items
+        val interleaved = ArrayList<T>(items.size)
+        while (queues.values.any { it.isNotEmpty() }) {
+            for (queue in queues.values) {
+                val next = queue.removeFirstOrNull() ?: continue
+                interleaved.add(next)
+            }
+        }
+        return interleaved
+    }
 
     /**
      * Возвращает индексы [regionalCodes] в порядке отбора.
