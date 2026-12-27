@@ -41,8 +41,14 @@ import kotlinx.coroutines.launch
  *
  * Карточка соединения подписана на [TunnelState.state] и перерисовывается событием:
  * флаг и тег узла, плашка-бейдж Gemini, пинг, живая скорость и прогресс скана.
+ * Пока туннель выключен, карточка показывает узел, который поднимется при запуске
+ * ([NodeSelection.preferredOnStart]), и прячет пустую телеметрию; тап по карточке
+ * открывает вкладку «Серверы».
+ *
+ * Ошибка запуска приходит в [TunnelState.Snapshot.lastError] и показывается отдельным
+ * баннером под карточкой соединения с действиями «К серверам» и «Скрыть».
  */
-class HomeFragment : Fragment() {
+class HomeFragment : Fragment(), TabScrollable {
 
     private var _binding: FragmentHomeBinding? = null
     private val binding get() = _binding!!
@@ -105,6 +111,38 @@ class HomeFragment : Fragment() {
         binding.quickOpenGemini.setOnClickListener {
             startActivity(Intent(requireContext(), GeminiLauncherActivity::class.java))
         }
+        // Тап по карточке соединения — самый короткий путь к списку серверов.
+        binding.connectionCard.setOnClickListener {
+            TunnelUi.hapticTap(it)
+            (activity as? MainActivity)?.openTab(R.id.nav_servers)
+        }
+        binding.errorOpenServers.setOnClickListener {
+            TunnelUi.hapticTap(it)
+            (activity as? MainActivity)?.openTab(R.id.nav_servers)
+        }
+        binding.errorDismiss.setOnClickListener {
+            TunnelUi.hapticTap(it)
+            // «Скрыть» гасит баннер до следующей ошибки: снимок живёт в TunnelState.
+            TunnelState.failure(null)
+        }
+        // Скан можно прервать прямо с главной: туннель при этом остаётся поднятым.
+        binding.scanCancelButton.setOnClickListener {
+            TunnelUi.hapticTap(it)
+            TunnelUi.sendServiceAction(requireContext(), TunnelVpnService.ACTION_CANCEL_SCAN)
+        }
+        binding.setupBatteryButton.setOnClickListener {
+            TunnelUi.hapticTap(it)
+            // Системное окно про батарею больше не вылезает при старте приложения:
+            // напоминание живёт в карточке, и отметка не даёт показать его повторно.
+            Prefs.markBatteryPromptShown(requireContext())
+            TunnelUi.openBatteryOptimizationSettings(requireContext())
+            refreshSetupCard()
+        }
+        binding.setupBatteryDismissButton.setOnClickListener {
+            TunnelUi.hapticTap(it)
+            Prefs.markBatteryPromptShown(requireContext())
+            refreshSetupCard()
+        }
 
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -145,22 +183,35 @@ class HomeFragment : Fragment() {
         _binding = null
     }
 
-    /** Карточка требований: целиком скрыта, когда выдано всё; иначе — только нужные кнопки. */
+    /**
+     * Повторный тап по «Главной» в нижнем меню: содержимое плавно возвращается к началу.
+     * ViewBinding обнуляется в [onDestroyView], поэтому проверяем его явно.
+     */
+    override fun scrollToTop() {
+        if (_binding == null) return
+        binding.root.smoothScrollTo(0, 0)
+    }
+
+    /**
+     * Карточка требований: состояние считает [HomeSetupState] (чистая логика, покрыта
+     * тестами), здесь только чтение флагов Android и раскладка кнопок.
+     */
     private fun refreshSetupCard() {
         if (_binding == null || !isAdded) return
-        val accessibilityOk = TunnelUi.isAccessibilityEnabled(requireContext())
-        val vpnOk = TunnelUi.isVpnPermissionGranted(requireContext())
-        binding.setupCard.isVisible = !(accessibilityOk && vpnOk)
-        binding.setupAccessibilityButton.isVisible = !accessibilityOk
-        binding.setupVpnPermissionButton.isVisible = !vpnOk
-        binding.setupHint.text = when {
-            !accessibilityOk && !vpnOk ->
-                "Включите Спецвозможности и выдайте разрешение VPN."
-            !accessibilityOk ->
-                "Осталось включить Спецвозможности: без них VPN не выключится " +
-                    "при выходе из Gemini."
-            else -> "Осталось выдать разрешение VPN."
-        }
+        val state = HomeSetupState.compute(
+            vpnGranted = TunnelUi.isVpnPermissionGranted(requireContext()),
+            accessibilityEnabled = TunnelUi.isAccessibilityEnabled(requireContext()),
+            // В режиме exclude Спецвозможности не используются (см. MonitorDecision).
+            excludeSplitMode = SplitMode.isExclude(Prefs.getSplitMode(requireContext())),
+            batteryIgnored = TunnelUi.isBatteryOptimizationIgnored(requireContext()),
+            batteryPromptDismissed = Prefs.wasBatteryPromptShown(requireContext())
+        )
+        binding.setupCard.isVisible = state.visible
+        binding.setupAccessibilityButton.isVisible = state.showAccessibility
+        binding.setupVpnPermissionButton.isVisible = state.showVpn
+        binding.setupBatteryRow.isVisible = state.showBattery
+        binding.setupBatteryDismissButton.isVisible = state.showBatteryDismiss
+        binding.setupHint.text = state.hint
     }
 
     private fun requestVpnPermission() {
@@ -210,9 +261,36 @@ class HomeFragment : Fragment() {
         )
 
         renderHero(phase)
+        renderError(snapshot)
         renderConnection(snapshot, phase)
         renderScan(snapshot)
-        binding.quickActions.isVisible = phase == TunnelState.Phase.RUNNING
+        renderQuickActions(phase)
+    }
+
+    /**
+     * Баннер последней ошибки: виден, только когда [TunnelState.failure] записал текст.
+     * «Скрыть» очищает снимок, поэтому баннер гаснет сам, без локального флага.
+     */
+    private fun renderError(snapshot: TunnelState.Snapshot) {
+        val message = snapshot.lastError?.trim().orEmpty()
+        binding.errorCard.isVisible = message.isNotEmpty()
+        binding.errorText.text = message
+    }
+
+    /**
+     * Быстрые действия. Контейнер больше не прячется целиком: «Открыть Gemini» умеет
+     * сама поднять туннель, поэтому нужна и при выключенном VPN. Смена сервера и
+     * «Доверять» имеют смысл только на живом туннеле, а в фазе STARTING повторный
+     * запуск Gemini только мешал бы — кнопка видна, но неактивна.
+     */
+    private fun renderQuickActions(phase: TunnelState.Phase) {
+        val running = phase == TunnelState.Phase.RUNNING
+        // Контейнер остаётся на экране всегда: «Gemini» нужна в любой фазе, а при
+        // скрытых соседях она растягивается на всю ширину и не выглядит «обрубком».
+        binding.quickActions.isVisible = true
+        binding.quickSwitchServer.isVisible = running
+        binding.quickTrust.isVisible = running
+        binding.quickOpenGemini.isEnabled = phase != TunnelState.Phase.STARTING
     }
 
     /**
@@ -333,28 +411,74 @@ class HomeFragment : Fragment() {
         repeatMode = ValueAnimator.REVERSE
     }
 
-    /** Карточка соединения: флаг + тег узла, плашка Gemini, пинг и живой трафик. */
+    /**
+     * Карточка соединения: флаг + тег узла, плашка Gemini, пинг и живой трафик.
+     *
+     * Пока туннель выключен, живой телеметрии нет: вместо плиток «—» и «↓ 0 Б/с»
+     * показываем узел, который поднимется при запуске ([NodeSelection.preferredOnStart]).
+     */
     private fun renderConnection(snapshot: TunnelState.Snapshot, phase: TunnelState.Phase) {
-        binding.connFlag.text = TunnelState.flag(snapshot)
-        val country = TunnelUi.countryNameOfTag(snapshot.currentNode)
-        binding.connNode.text = when {
-            snapshot.currentNode.isEmpty() -> "Узел не выбран"
-            country.isEmpty() -> snapshot.currentNode
-            else -> "$country · ${snapshot.currentNode}"
+        val stopped = phase == TunnelState.Phase.STOPPED
+        binding.connMetrics.isVisible = !stopped
+        if (stopped) {
+            renderStartNode(snapshot.currentNode)
+        } else {
+            binding.connFlag.text = TunnelState.flag(snapshot)
+            val country = TunnelUi.countryNameOfTag(snapshot.currentNode)
+            binding.connNode.text = when {
+                snapshot.currentNode.isEmpty() -> "Узел не выбран"
+                country.isEmpty() -> snapshot.currentNode
+                else -> "$country · ${snapshot.currentNode}"
+            }
+            // Подпись «Пинг» уже вынесена в заголовок плитки: здесь только значение.
+            binding.connPing.text = if (snapshot.pingMs > 0) "${snapshot.pingMs} мс" else "—"
+            binding.connPing.setTextColor(
+                ContextCompat.getColor(requireContext(), TunnelUi.pingColor(snapshot.pingMs))
+            )
+            binding.connSpeed.text = "↓ ${TunnelState.formatSpeed(snapshot.rxBytesPerSec)}\n" +
+                "↑ ${TunnelState.formatSpeed(snapshot.txBytesPerSec)}"
         }
         renderGeminiPill(snapshot, phase)
-        // Подпись «Пинг» уже вынесена в заголовок плитки: здесь только значение.
-        binding.connPing.text = if (snapshot.pingMs > 0) "${snapshot.pingMs} мс" else "—"
-        binding.connPing.setTextColor(
-            ContextCompat.getColor(requireContext(), TunnelUi.pingColor(snapshot.pingMs))
-        )
-        binding.connSpeed.text = "↓ ${TunnelState.formatSpeed(snapshot.rxBytesPerSec)}\n" +
-            "↑ ${TunnelState.formatSpeed(snapshot.txBytesPerSec)}"
+    }
+
+    /**
+     * Выключенный туннель: вместо пустых метрик — узел следующего запуска.
+     * Пусто — сервис выберет сам (Clash API: selector → urltest), так и подписываем.
+     */
+    private fun renderStartNode(currentNode: String) {
+        val node = preferredStartNode(currentNode)
+        if (node.isEmpty()) {
+            binding.connFlag.text = "🌍"
+            binding.connNode.text = "Автовыбор при подключении"
+            return
+        }
+        binding.connFlag.text = TunnelUi.flagOfTag(node)
+        val country = TunnelUi.countryNameOfTag(node)
+        binding.connNode.text = if (country.isEmpty()) {
+            "Следующий запуск: $node"
+        } else {
+            "Следующий запуск: $country · $node"
+        }
+    }
+
+    /**
+     * Стартовый узел по тем же правилам, что и у сервиса ([NodeSelection.preferredOnStart]):
+     * избранное важнее последнего использованного узла.
+     */
+    private fun preferredStartNode(currentNode: String): String {
+        if (currentNode.isNotEmpty()) return currentNode
+        val lastNode = TunnelUi.tunnelPrefs(requireContext())
+            .getString(NodeSelection.KEY_LAST_NODE, null)
+        val favorites = TunnelUi.loadFavoriteNodes(requireContext())
+        return NodeSelection.preferredOnStart(lastNode, favorites)
     }
 
     /**
      * Pill-бейдж Gemini: текст без эмодзи (их заменяет иконка [binding.connGeminiIcon]),
      * заливка и цвет текста — из палитры состояний.
+     *
+     * Пока туннель выключен, проверять нечего — плашка нейтрально сообщает, что узел
+     * готов к запуску (рядом уже подписан следующий узел из prefs).
      */
     private fun renderGeminiPill(snapshot: TunnelState.Snapshot, phase: TunnelState.Phase) {
         val text: String
@@ -363,8 +487,8 @@ class HomeFragment : Fragment() {
         val contentRes: Int
         when {
             phase == TunnelState.Phase.STOPPED -> {
-                text = "Не проверено"
-                iconRes = R.drawable.ic_help_outline
+                text = "Готов к запуску"
+                iconRes = R.drawable.ic_power
                 containerRes = R.color.state_stopped_container
                 contentRes = R.color.state_stopped
             }
@@ -381,7 +505,7 @@ class HomeFragment : Fragment() {
                 contentRes = R.color.state_blocked
             }
             else -> {
-                text = "Ещё не проверено"
+                text = "Не проверено"
                 iconRes = R.drawable.ic_help_outline
                 containerRes = R.color.state_stopped_container
                 contentRes = R.color.state_stopped
@@ -400,9 +524,10 @@ class HomeFragment : Fragment() {
     private fun renderScan(snapshot: TunnelState.Snapshot) {
         binding.scanBox.isVisible = snapshot.scanActive
         if (!snapshot.scanActive) return
+        // Без эмодзи: цифры выровнены tnum, а «найдено» читается как обычный текст.
         binding.scanText.text =
             "Проверяю Gemini: ${snapshot.scanChecked}/${snapshot.scanTotal}" +
-                " · ✅ ${snapshot.scanOk}"
+                " · найдено ${snapshot.scanOk}"
         // Индикатор всегда determinate: переключение indeterminate у видимого
         // прогресс-бара не поддерживается и могло бы уронить экран.
         binding.scanBar.progress = if (snapshot.scanTotal > 0) {

@@ -38,7 +38,7 @@ import kotlinx.coroutines.withContext
  * [ServerAdapter] на `ListAdapter`/`DiffUtil`, а не `removeAllViews` каждые 2 секунды.
  * Поиск и быстрые фильтры (✅ Gemini, ⭐, пинг, 🙈) применяются к уже готовым строкам.
  */
-class ServersFragment : Fragment() {
+class ServersFragment : Fragment(), TabScrollable {
 
     /** Быстрые фильтры ChipGroup. */
     private enum class Filter { ALL, GEMINI, FAVORITES, FAST, HIDDEN }
@@ -187,6 +187,15 @@ class ServersFragment : Fragment() {
         actionsSheet = null
         super.onDestroyView()
         _binding = null
+    }
+
+    /**
+     * Повторный тап по «Серверам» в нижнем меню: список плавно возвращается к первому
+     * узлу. Поиск и фильтр не сбрасываются — фрагмент не пересоздаётся.
+     */
+    override fun scrollToTop() {
+        if (_binding == null) return
+        binding.serversList.smoothScrollToPosition(0)
     }
 
     /**

@@ -3,17 +3,15 @@ package com.example.googleautotunnel
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.PowerManager
-import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
+import androidx.fragment.app.FragmentTransaction
 import androidx.fragment.app.commit
 import com.example.googleautotunnel.databinding.ActivityMainBinding
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -40,16 +38,24 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
         applySystemBarInsets()
 
+        // Уведомления спрашиваем при старте, а про оптимизацию батареи — только
+        // карточкой на главной (HomeFragment): два системных окна подряд на первом
+        // запуске выглядели как навязчивый онбординг.
         requestNotificationPermissionIfNeeded()
-        requestIgnoreBatteryOptimizationIfNeeded()
 
         binding.bottomNav.setOnItemSelectedListener { item ->
             showTab(item.itemId)
             true
         }
         // Повторное нажатие на активную вкладку не пересоздаёт фрагмент:
-        // иначе сбрасывались бы поиск и прокрутка списка серверов.
-        binding.bottomNav.setOnItemReselectedListener { }
+        // иначе сбрасывались бы поиск и прокрутка списка серверов. Вместо этого
+        // содержимое плавно возвращается к началу (TabScrollable).
+        binding.bottomNav.setOnItemReselectedListener {
+            val active = supportFragmentManager.fragments.firstOrNull { fragment ->
+                fragment.id == R.id.fragmentContainer && !fragment.isHidden
+            }
+            (active as? TabScrollable)?.scrollToTop()
+        }
 
         if (savedInstanceState == null) {
             showTab(R.id.nav_home)
@@ -203,6 +209,9 @@ class MainActivity : AppCompatActivity() {
         }
         fm.commit {
             setReorderingAllowed(true)
+            // Мягкий fade вместо резкой подмены экрана: переключение вкладок
+            // читается как переход, а не как «мигание» контента.
+            setTransition(FragmentTransaction.TRANSIT_FRAGMENT_FADE)
             for (fragment in fm.fragments) {
                 if (fragment.id == R.id.fragmentContainer && fragment != target && !fragment.isHidden) {
                     hide(fragment)
@@ -222,28 +231,6 @@ class MainActivity : AppCompatActivity() {
                 != PackageManager.PERMISSION_GRANTED
             ) {
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1002)
-            }
-        }
-    }
-
-    private fun requestIgnoreBatteryOptimizationIfNeeded() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val pm = getSystemService(POWER_SERVICE) as? PowerManager ?: return
-            if (pm.isIgnoringBatteryOptimizations(packageName)) return
-            // Спрашиваем один раз: иначе диалог вылезает при каждом запуске приложения.
-            if (Prefs.wasBatteryPromptShown(this)) return
-            try {
-                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                    data = Uri.parse("package:$packageName")
-                }
-                startActivity(intent)
-                Prefs.markBatteryPromptShown(this)
-            } catch (_: Exception) {
-                try {
-                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                    Prefs.markBatteryPromptShown(this)
-                } catch (_: Exception) {
-                }
             }
         }
     }

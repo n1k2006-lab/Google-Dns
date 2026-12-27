@@ -40,7 +40,7 @@ import com.google.android.material.textfield.TextInputLayout
  * (разрешения, бэкап, логи). Кнопка «Разрешения» открывает Спецвозможности, запрос VPN
  * и настройки батареи в любой момент, а не только при первом запуске.
  */
-class SettingsFragment : Fragment() {
+class SettingsFragment : Fragment(), TabScrollable {
 
     companion object {
         /** Пауза в наборе подписки: prefs не пишутся на каждый символ. */
@@ -173,6 +173,15 @@ class SettingsFragment : Fragment() {
         saveHandler.removeCallbacks(saveSubscriptionRunnable)
         super.onDestroyView()
         _binding = null
+    }
+
+    /**
+     * Повторный тап по «Настройкам» в нижнем меню: лента плавно возвращается к началу,
+     * введённый текст и выбранные режимы при этом сохраняются.
+     */
+    override fun scrollToTop() {
+        if (_binding == null) return
+        binding.root.smoothScrollTo(0, 0)
     }
 
     private fun tunnelPrefs() = TunnelUi.tunnelPrefs(requireContext())

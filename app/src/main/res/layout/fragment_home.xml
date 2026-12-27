@@ -65,6 +65,43 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
                     android:text="Выдать разрешение VPN" />
+
+                <!-- Батарея: системное окно больше не вылезает при первом запуске,
+                     напоминание живёт здесь. «Скрыть» появляется, только когда
+                     больше ничего не осталось, — тогда карточка исчезает целиком. -->
+                <LinearLayout
+                    android:id="@+id/setupBatteryRow"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:baselineAligned="false"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:visibility="gone">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/setupBatteryButton"
+                        style="@style/Widget.Material3.Button.TonalButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:minWidth="0dp"
+                        android:text="Батарея" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/setupBatteryDismissButton"
+                        style="@style/Widget.Material3.Button.TextButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="6dp"
+                        android:insetBottom="0dp"
+                        android:insetTop="0dp"
+                        android:minWidth="0dp"
+                        android:text="Скрыть"
+                        android:textSize="13sp" />
+                </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
@@ -146,12 +183,17 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Живая карточка соединения: узел, бейдж Gemini, пинг и трафик. -->
+        <!-- Живая карточка соединения: узел, бейдж Gemini, пинг и трафик.
+             Карточка кликабельна целиком (ripple ?attr/selectableItemBackground):
+             тап ведёт на вкладку «Серверы» — это самый короткий путь к смене узла. -->
         <com.google.android.material.card.MaterialCardView
             android:id="@+id/connectionCard"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
+            android:clickable="true"
+            android:focusable="true"
+            android:foreground="?attr/selectableItemBackground"
             app:cardBackgroundColor="?attr/colorSurfaceContainer"
             app:cardCornerRadius="20dp"
             app:cardElevation="0dp"
@@ -222,8 +264,11 @@
                         android:textStyle="bold" />
                 </LinearLayout>
 
-                <!-- Две симметричные плитки-метрики: пинг узла и живой трафик. -->
+                <!-- Две симметричные плитки-метрики: пинг узла и живой трафик.
+                     В состоянии STOPPED блок скрывается целиком: плитки «—» и
+                     «↓ 0 Б/с» выглядели бы как сломанные данные. -->
                 <LinearLayout
+                    android:id="@+id/connMetrics"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="14dp"
@@ -301,7 +346,8 @@
                     </com.google.android.material.card.MaterialCardView>
                 </LinearLayout>
 
-                <!-- Компактный прогресс скана Gemini: visible только при scanActive. -->
+                <!-- Компактный прогресс скана Gemini: visible только при scanActive.
+                     «Стоп» рядом с текстом отменяет скан, не выключая туннель. -->
                 <LinearLayout
                     android:id="@+id/scanBox"
                     android:layout_width="match_parent"
@@ -310,13 +356,38 @@
                     android:orientation="vertical"
                     android:visibility="gone">
 
-                    <TextView
-                        android:id="@+id/scanText"
+                    <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:fontFeatureSettings="tnum"
-                        android:text="Проверяю Gemini: 0/0"
-                        android:textSize="12sp" />
+                        android:baselineAligned="false"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/scanText"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:fontFeatureSettings="tnum"
+                            android:maxLines="2"
+                            android:text="Проверяю Gemini: 0/0"
+                            android:textSize="12sp" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/scanCancelButton"
+                            style="@style/Widget.Material3.Button.TextButton"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="6dp"
+                            android:insetBottom="0dp"
+                            android:insetTop="0dp"
+                            android:minHeight="0dp"
+                            android:minWidth="0dp"
+                            android:paddingHorizontal="10dp"
+                            android:paddingVertical="6dp"
+                            android:text="Стоп"
+                            android:textSize="12sp" />
+                    </LinearLayout>
 
                     <com.google.android.material.progressindicator.LinearProgressIndicator
                         android:id="@+id/scanBar"
@@ -331,8 +402,94 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Быстрые действия: три равные колонки, иконка над подписью.
-             Видимы только при активном VPN. -->
+        <!-- Баннер последней ошибки (TunnelState.failure): компактная карточка с
+             иконкой ic_block, текстом и двумя действиями. Скрывается сам, когда
+             текст ошибки пустой, и по кнопке «Скрыть». -->
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/errorCard"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:visibility="gone"
+            app:cardBackgroundColor="@color/state_blocked_container"
+            app:cardCornerRadius="20dp"
+            app:cardElevation="0dp"
+            app:strokeColor="@color/state_blocked"
+            app:strokeWidth="1dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:paddingHorizontal="14dp"
+                android:paddingVertical="12dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:baselineAligned="false"
+                    android:orientation="horizontal">
+
+                    <ImageView
+                        android:id="@+id/errorIcon"
+                        android:layout_width="20dp"
+                        android:layout_height="20dp"
+                        android:layout_marginTop="1dp"
+                        android:importantForAccessibility="no"
+                        android:src="@drawable/ic_block"
+                        app:tint="@color/state_blocked" />
+
+                    <TextView
+                        android:id="@+id/errorText"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:layout_weight="1"
+                        android:text="Ошибка запуска"
+                        android:textColor="@color/state_blocked"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:baselineAligned="false"
+                    android:gravity="end"
+                    android:orientation="horizontal">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/errorDismiss"
+                        style="@style/Widget.Material3.Button.TextButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:insetBottom="0dp"
+                        android:insetTop="0dp"
+                        android:minWidth="0dp"
+                        android:text="Скрыть"
+                        android:textColor="@color/state_blocked"
+                        android:textSize="13sp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/errorOpenServers"
+                        style="@style/Widget.Material3.Button.TextButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="4dp"
+                        android:insetBottom="0dp"
+                        android:insetTop="0dp"
+                        android:minWidth="0dp"
+                        android:text="К серверам"
+                        android:textColor="@color/state_blocked"
+                        android:textSize="13sp" />
+                </LinearLayout>
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- Быстрые действия: иконка над подписью. Контейнер виден всегда —
+             «Gemini» сама поднимает туннель, поэтому нужна и при выключенном VPN,
+             а «Серверы» и «Доверять» скрываются по отдельности (renderQuickActions).
+             В XML скрыто, чтобы до первой перерисовки не мигали лишние кнопки. -->
         <LinearLayout
             android:id="@+id/quickActions"
             android:layout_width="match_parent"
