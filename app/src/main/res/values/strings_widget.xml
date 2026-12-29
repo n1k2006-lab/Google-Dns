@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_name">Google Auto-Tunnel (Стекло)</string>
+    <string name="widget_description">Адаптивный прозрачный виджет 1×1, 2×1 и 2×2 для быстрого включения VPN, просмотра пинга, скорости и смены узла</string>
+    <string name="widget_status_running">Активен</string>
+    <string name="widget_status_starting">Подключение…</string>
+    <string name="widget_status_stopped">Выключен</string>
+    <string name="widget_compact_vpn">VPN</string>
+    <string name="widget_compact_dns">DNS</string>
+    <string name="widget_compact_off">Выкл</string>
+    <string name="widget_subtitle_stopped">Нажмите для запуска</string>
+    <string name="widget_subtitle_starting">Запуск туннеля…</string>
+    <string name="widget_subtitle_v2rayng">Режим v2rayNG</string>
+    <string name="widget_server_smart_dns">Smart DNS</string>
+    <string name="widget_server_fallback">Автовыбор узла</string>
+    <string name="widget_gemini_ok">✓ Gemini OK</string>
+    <string name="widget_metric_ping">Пинг</string>
+    <string name="widget_metric_speed">Скорость</string>
+    <string name="widget_action_switch">Сменить узел</string>
+    <string name="widget_action_open">Открыть</string>
+    <string name="widget_cd_toggle">Включить или выключить VPN</string>
+    <string name="widget_cd_switch">Сменить сервер</string>
+    <string name="widget_cd_status">Статус туннеля</string>
+</resources>

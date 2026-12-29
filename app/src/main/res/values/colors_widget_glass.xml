@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="widget_glass_transparent">#00000000</color>
+
+    <!-- Frosted glass base fill (alpha modulated dynamically by widgetBackgroundAlpha) -->
+    <color name="widget_glass_fill">#F2F6FB</color>
+    <color name="widget_glass_border">#5C1E2D3D</color>
+    <color name="widget_glass_sheen_top">#66FFFFFF</color>
+    <color name="widget_glass_sheen_mid">#1AFFFFFF</color>
+
+    <!-- Inner frosted tiles & action pills -->
+    <color name="widget_glass_tile_fill">#59FFFFFF</color>
+    <color name="widget_glass_tile_border">#331E2D3D</color>
+    <color name="widget_glass_btn_fill">#6BFFFFFF</color>
+    <color name="widget_glass_btn_border">#471E2D3D</color>
+
+    <!-- Text & icon colors -->
+    <color name="widget_glass_text_primary">#0F172A</color>
+    <color name="widget_glass_text_secondary">#475569</color>
+    <color name="widget_glass_on_power">#FFFFFF</color>
+
+    <!-- Status accents -->
+    <color name="widget_glass_emerald_fill">#22B573</color>
+    <color name="widget_glass_emerald_halo">#4D22B573</color>
+    <color name="widget_glass_emerald_border">#8016A34A</color>
+    <color name="widget_glass_emerald_badge_fill">#2E16A34A</color>
+    <color name="widget_glass_emerald_text">#15803D</color>
+
+    <color name="widget_glass_amber_fill">#D97706</color>
+    <color name="widget_glass_amber_halo">#4DF59E0B</color>
+    <color name="widget_glass_amber_border">#80D97706</color>
+
+    <color name="widget_glass_stopped_fill">#8064748B</color>
+    <color name="widget_glass_stopped_halo">#2664748B</color>
+    <color name="widget_glass_stopped_border">#66475569</color>
+</resources>

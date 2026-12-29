@@ -62,6 +62,13 @@
 # через MainActivity.updateWallpaperFrostLive без recreate(), поле glass_wallpaper_frost в
 # бэкапе) и фикс зависшего статуса «Активен»: stopTunnel() гасит isRunning/isReady ДО
 # публикации TunnelState.stopped(), а главная перерисовывается сразу после «Стоп».
+# Часть 20: проверяем адаптивный стеклянный виджет 1×1/2×1/2×2 — чистую модель
+# (TunnelWidgetModel: выбор раскладки по dp, альфа по матовости, флаг страны, строки
+# состояний) и рендерер (TunnelWidgetRenderer: RemoteViews без raw hex и Material-вьюх,
+# адаптивная карта размеров на Android 12+), регистрацию TunnelWidgetProvider в манифесте
+# с экшенами .action.WIDGET_TOGGLE / .WIDGET_SWITCH, троттлинг requestUpdate(force) и
+# триггеры из TunnelVpnService/SettingsFragment, а также симметрию палитры values-night.
+
 
 import os
 import re
@@ -3799,10 +3806,206 @@ tunnel_state_test = read_text(
 assert "fun stoppedSnapshotNeedsClearedServiceFlagsToWinOverRunningState(" in tunnel_state_test, \
     "Нет теста на порядок обновления при остановке туннеля"
 
+# --- Часть 20: адаптивный стеклянный виджет 1×1 / 2×1 / 2×2 ---
+# Провайдер виджета «тонкий»: раскладку, строки и прозрачность считают чистые
+# TunnelWidgetModel / TunnelWidgetRenderer (их проверяет JVM-тест), а сам
+# TunnelWidgetProvider только собирает снимок TunnelState + Prefs и обрабатывает тапы.
+widget_model_code = read_text(f"{BASE}/TunnelWidgetModel.kt")
+widget_renderer_code = read_text(f"{BASE}/TunnelWidgetRenderer.kt")
+widget_provider_code = read_text(f"{BASE}/TunnelWidgetProvider.kt")
+widget_model_test = read_text(
+    "app/src/test/java/com/example/googleautotunnel/TunnelWidgetModelTest.kt"
+)
+widget_layouts = {
+    "widget_tunnel_1x1": read_text("app/src/main/res/layout/widget_tunnel_1x1.xml"),
+    "widget_tunnel_2x1": read_text("app/src/main/res/layout/widget_tunnel_2x1.xml"),
+    "widget_tunnel_2x2": read_text("app/src/main/res/layout/widget_tunnel_2x2.xml"),
+}
+widget_info = read_text("app/src/main/res/xml/tunnel_widget_info.xml")
+widget_strings = read_text("app/src/main/res/values/strings_widget.xml")
+widget_colors_day = read_text("app/src/main/res/values/colors_widget_glass.xml")
+widget_colors_night = read_text("app/src/main/res/values-night/colors_widget_glass.xml")
+manifest_code = read_text("app/src/main/AndroidManifest.xml")
+
+# Чистая модель: выбор раскладки по dp, прозрачность из ползунка матовости, флаг страны.
+for widget_marker in ("enum class LayoutTier",
+                      "COMPACT_1X1",
+                      "WIDE_2X1",
+                      "EXPANDED_2X2",
+                      "enum class WidgetPhase",
+                      "data class WidgetInput",
+                      "data class WidgetUiState",
+                      "fun selectLayoutTier(minWidthDp: Int, minHeightDp: Int): LayoutTier",
+                      "fun widgetBackgroundAlpha(frostPercent: Int): Int",
+                      "fun countryFlagEmoji(countryCode: String?): String",
+                      "fun formatPing(pingMs: Long?): String",
+                      "fun buildState(input: WidgetInput): WidgetUiState"):
+    assert widget_marker in widget_model_code, f"TunnelWidgetModel: нет {widget_marker}"
+for alpha_const in ("const val MIN_WIDGET_BG_ALPHA = 38",
+                    "const val MAX_WIDGET_BG_ALPHA = 228"):
+    assert alpha_const in widget_model_code, f"TunnelWidgetModel: нет {alpha_const}"
+assert "coerceIn(0, 100)" in widget_model_code and "coerceIn(0, 255)" in widget_model_code, \
+    "Матовость и альфа обязаны ограничиваться диапазонами 0..100 и 0..255"
+assert 'code == "EU"' in widget_model_code, \
+    "Для EU регионального индикатора нет — нужен глобус"
+assert "showSwitchButton = input.phase == WidgetPhase.RUNNING && !input.isV2rayNg && " \
+    "!input.isSmartDns" in widget_model_code, \
+    "Кнопка «Сменить узел» бессмысленна у v2rayNG и Smart DNS"
+
+# Рендерер: адаптивные RemoteViews, прозрачность через setImageAlpha, три макета.
+for renderer_marker in ("fun buildAdaptive(",
+                        "fun buildForTier(",
+                        "Build.VERSION_CODES.S",
+                        "RemoteViews(sizeMap)",
+                        '"setImageAlpha"',
+                        "R.layout.widget_tunnel_1x1",
+                        "R.layout.widget_tunnel_2x1",
+                        "R.layout.widget_tunnel_2x2",
+                        "data class Actions("):
+    assert renderer_marker in widget_renderer_code, \
+        f"TunnelWidgetRenderer: нет {renderer_marker}"
+assert "OPTION_APPWIDGET_MIN_WIDTH" in widget_renderer_code and \
+    "OPTION_APPWIDGET_MIN_HEIGHT" in widget_renderer_code, \
+    "На Android 11 и ниже раскладка выбирается по minWidth/minHeight из options"
+assert "TunnelWidgetModel.selectLayoutTier(minW, minH)" in widget_renderer_code, \
+    "Ниже API 31 раскладку обязан выбирать selectLayoutTier"
+assert "TunnelWidgetModel.widgetBackgroundAlpha(frostPercent)" in widget_renderer_code, \
+    "Прозрачность виджета обязана считаться из матовости обоев"
+
+# Макеты: только view, поддерживаемые RemoteViews, и никаких raw hex-цветов.
+# Цвета живут в colors_widget_glass.xml (values + values-night).
+for layout_name, layout_code in widget_layouts.items():
+    assert not re.search(r"#[0-9a-fA-F]{3,8}\b", layout_code), \
+        f"{layout_name}: raw hex-цвет в layout запрещён — цвет берётся из ресурсов"
+    for banned_view in ("MaterialCardView", "ConstraintLayout", "RecyclerView",
+                        "MaterialButton", "TextInputLayout", "CardView", "ViewPager2"):
+        assert banned_view not in layout_code, \
+            f"{layout_name}: {banned_view} не поддерживается RemoteViews"
+    for required_id in ("widgetGlassFill", "widgetGlassBorder"):
+        assert f"@+id/{required_id}" in layout_code, f"{layout_name}: нет {required_id}"
+assert "@+id/widgetPingValue" in widget_layouts["widget_tunnel_2x2"] and \
+    "@+id/widgetSpeedValue" in widget_layouts["widget_tunnel_2x2"] and \
+    "@+id/widgetGeminiBadge" in widget_layouts["widget_tunnel_2x2"], \
+    "Раскладка 2×2 обязана показывать пинг, скорость и бейдж Gemini"
+assert "@+id/widgetCompactLabel" in widget_layouts["widget_tunnel_1x1"], \
+    "Раскладка 1×1 показывает компактную подпись VPN/DNS/Выкл"
+assert "@+id/widgetSubtitle" in widget_layouts["widget_tunnel_2x1"], \
+    "Раскладка 2×1 показывает подзаголовок со страной и пингом"
+
+# Провайдер конфигурации: размеры, resize, период обновления 0 (перерисовываем сами).
+for info_marker in ('android:minWidth="110dp"',
+                    'android:minHeight="56dp"',
+                    'android:minResizeWidth="40dp"',
+                    'android:minResizeHeight="40dp"',
+                    'android:resizeMode="horizontal|vertical"',
+                    'android:updatePeriodMillis="0"',
+                    'android:widgetCategory="home_screen"',
+                    'android:initialLayout="@layout/widget_tunnel_2x1"',
+                    'android:previewLayout="@layout/widget_tunnel_2x2"',
+                    'android:targetCellWidth="2"',
+                    'android:targetCellHeight="1"',
+                    'android:description="@string/widget_description"'):
+    assert info_marker in widget_info, f"tunnel_widget_info.xml: нет {info_marker}"
+for widget_string in ("widget_name", "widget_description", "widget_status_running",
+                      "widget_status_starting", "widget_status_stopped",
+                      "widget_compact_vpn", "widget_compact_dns", "widget_compact_off",
+                      "widget_subtitle_stopped", "widget_gemini_ok",
+                      "widget_metric_ping", "widget_metric_speed",
+                      "widget_action_switch", "widget_cd_toggle", "widget_cd_switch",
+                      "widget_cd_status"):
+    assert f'name="{widget_string}"' in widget_strings, \
+        f"strings_widget.xml: нет {widget_string}"
+
+
+# Регистрация провайдера: exported (тапы идут из лаунчера), оба экшена и meta-data.
+assert 'android:name=".TunnelWidgetProvider"' in manifest_code, \
+    "В манифесте нет receiver .TunnelWidgetProvider"
+widget_receiver = manifest_code.split('android:name=".TunnelWidgetProvider"')[1].split("</receiver>")[0]
+assert 'android:exported="true"' in widget_receiver, \
+    "Виджет обязан быть exported: тапы приходят из процесса лаунчера"
+assert 'android:label="@string/widget_name"' in widget_receiver, \
+    "У виджета нет подписи в списке виджетов"
+for widget_action in ("android.appwidget.action.APPWIDGET_UPDATE",
+                      "com.example.googleautotunnel.action.WIDGET_TOGGLE",
+                      "com.example.googleautotunnel.action.WIDGET_SWITCH"):
+    assert f'android:name="{widget_action}"' in widget_receiver, \
+        f"В intent-filter виджета нет {widget_action}"
+assert 'android:resource="@xml/tunnel_widget_info"' in widget_receiver, \
+    "У виджета нет meta-data с tunnel_widget_info"
+assert "com.example.googleautotunnel.WIDGET_TOGGLE" not in manifest_code, \
+    "Старый экшен без .action. больше не регистрируется"
+
+# Провайдер: константы экшенов, троттлинг и дешёвый выход без виджетов на столе.
+assert 'const val ACTION_WIDGET_TOGGLE = ' \
+    '"com.example.googleautotunnel.action.WIDGET_TOGGLE"' in widget_provider_code, \
+    "TunnelWidgetProvider: неверный ACTION_WIDGET_TOGGLE"
+assert 'const val ACTION_WIDGET_SWITCH = ' \
+    '"com.example.googleautotunnel.action.WIDGET_SWITCH"' in widget_provider_code, \
+    "TunnelWidgetProvider: неверный ACTION_WIDGET_SWITCH"
+assert "fun requestUpdate(context: Context, force: Boolean = false)" in widget_provider_code, \
+    "Нет requestUpdate(context, force) с троттлингом"
+assert "private const val UPDATE_THROTTLE_MS = 3_000L" in widget_provider_code, \
+    "Троттлинг перерисовок должен быть 3 секунды"
+assert "if (ids.isEmpty()) return" in widget_provider_code, \
+    "Без виджетов на столе requestUpdate обязан выходить мгновенно (0 нагрузки)"
+assert "SystemClock.elapsedRealtime()" in widget_provider_code, \
+    "Троттлинг считается по elapsedRealtime, а не по стенным часам"
+assert "override fun onAppWidgetOptionsChanged(" in widget_provider_code, \
+    "Смена размера ячейки должна перерисовывать виджет"
+assert "TunnelWidgetRenderer.buildAdaptive(" in widget_provider_code, \
+    "Провайдер обязан собирать RemoteViews через TunnelWidgetRenderer"
+assert "TunnelState.effectivePhase(" in widget_provider_code, \
+    "Фаза виджета берётся из TunnelState.effectivePhase"
+assert "Prefs.getWallpaperFrost(context)" in widget_provider_code, \
+    "Прозрачность виджета привязана к ползунку матовости"
+assert "PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE" \
+    in widget_provider_code, "PendingIntent без FLAG_IMMUTABLE на Android 12+ даст краш"
+assert "TunnelVpnService.ACTION_SWITCH_SERVER" in widget_provider_code and \
+    "TunnelVpnService.EXTRA_MANUAL" in widget_provider_code, \
+    "Кнопка «Сменить узел» должна слать ACTION_SWITCH_SERVER + EXTRA_MANUAL"
+assert "VpnService.prepare(context)" in widget_provider_code, \
+    "Старт из виджета обязан проверять VPN-разрешение"
+assert "Prefs.MODE_V2RAYNG" in widget_provider_code and \
+    "Prefs.MODE_SMART_DNS" in widget_provider_code, \
+    "Виджет различает движки: v2rayNG и Smart DNS не имеют узлов"
+
+# Триггеры обновления: сервис (фаза/узел/стоп) и настройки (матовость/движок).
+assert "runCatching { TunnelWidgetProvider.requestUpdate(applicationContext) }" in service, \
+    "Тик скорости обязан обновлять виджет дешёво и без влияния на сервис"
+assert "runCatching { TunnelWidgetProvider.requestUpdate(applicationContext, force = true) }" \
+    in service, "Смена фазы/узла/стопа обязана перерисовывать виджет с force = true"
+assert service.count("requestWidgetForce()") >= 6, \
+    "Сервис обязан звать requestWidgetForce() в точках старта, готовности, узла и стопа"
+assert "private fun requestWidgetForce()" in service, "В сервисе нет requestWidgetForce()"
+assert settings_code.count("TunnelWidgetProvider.requestUpdate(requireContext(), force = true)") \
+    >= 3, "Настройки обязаны обновлять виджет из ползунка матовости и при смене движка"
+
+# Симметрия палитры: ночной вариант обязан красить те же имена цветов.
+widget_color_names = set(re.findall(r'<color name="([^"]+)"', widget_colors_day))
+widget_night_color_names = set(re.findall(r'<color name="([^"]+)"', widget_colors_night))
+assert widget_color_names, "colors_widget_glass.xml не описывает ни одного цвета"
+assert widget_color_names == widget_night_color_names, \
+    "values и values-night разошлись по именам цветов виджета: " \
+    f"{sorted(widget_color_names ^ widget_night_color_names)}"
+assert "widget_glass_text_primary" in widget_color_names and \
+    "widget_glass_emerald_fill" in widget_color_names, \
+    "Палитра виджета обязана содержать текст и акценты статусов"
+
+# JVM-тесты модели: раскладки, прозрачность, флаги, строки состояний.
+for widget_test in ("fun selectLayoutTier_maps1x1_2x1_2x2Boundaries(",
+                    "fun widgetBackgroundAlpha_clampsAndScalesMonotonically(",
+                    "fun countryFlagEmoji_convertsIsoCodesAndSkipsInvalidOrEu(",
+                    "fun buildState_runningVpnWithGeminiAndMetrics(",
+                    "fun buildState_smartDnsHidesSwitchButtonAndShowsDnsLabel(",
+                    "fun buildState_stoppedHidesMetricsAndSwitchButton("):
+    assert widget_test in widget_model_test, f"TunnelWidgetModelTest: нет {widget_test}"
+
+
 print("OK: вкладки (главная/серверы/радар/настройки), список серверов, режимы, шторка, "
       "Edge-to-Edge, ночная палитра, M3-диалоги, сегментированные настройки, хаптика, "
-      "режим «Только Smart DNS», радар соединений, стиль прозрачности «Стекло» "
-      "и стеклянные эффекты (блики/пробег света/живой scrim) согласованы")
+      "режим «Только Smart DNS», радар соединений, стиль прозрачности «Стекло», "
+      "стеклянные эффекты (блики/пробег света/живой scrim) и адаптивный виджет "
+      "1×1/2×1/2×2 согласованы")
 
 
 

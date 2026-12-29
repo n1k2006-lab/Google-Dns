@@ -623,6 +623,8 @@ class TunnelVpnService : VpnService() {
             }
         )
         requestTileAndWidget()
+        // Смена фазы STARTING должна попасть в виджет сразу, без троттлинга.
+        requestWidgetForce()
         registerSystemWatchers()
         if (!smartDnsMode) {
             geminiScanner.installLocalProxyAuth()
@@ -859,6 +861,7 @@ class TunnelVpnService : VpnService() {
                 TunnelState.nodeCount(nodeCount)
                 TunnelState.ready()
                 requestTileAndWidget()
+                requestWidgetForce()
                 if (smartEntry != null) {
                     // Smart DNS: «текущий сервер» — сам DNS-адрес, имени узла и страны
                     // выхода у него нет. Подписок и сканера узлов в этом режиме нет.
@@ -900,6 +903,7 @@ class TunnelVpnService : VpnService() {
                     // иначе пользователь видел бы только «Ожидаю запуск туннеля...».
                     TunnelState.failure(errorMsg)
                     requestTileAndWidget()
+                    requestWidgetForce()
                 }
             }
         }
@@ -917,6 +921,7 @@ class TunnelVpnService : VpnService() {
             // Причину оставляем в снимке: ярлык Gemini показывает её в карточке.
             TunnelState.failure(message)
             requestTileAndWidget()
+            requestWidgetForce()
         }
     }
 
@@ -957,6 +962,8 @@ class TunnelVpnService : VpnService() {
             nodeLabel = entry.name.ifEmpty { entry.address }
         )
         requestTileAndWidget()
+        // Сменился «сервер» Smart DNS: виджет показывает новое имя сразу.
+        requestWidgetForce()
     }
 
     /** Кладёт результат пробы в кэш: список серверов обновляется событием, а не опросом. */
@@ -1506,7 +1513,18 @@ class TunnelVpnService : VpnService() {
      */
     private fun requestTileAndWidget() {
         TunnelTileService.requestUpdate(this)
-        TunnelWidgetProvider.requestUpdate(this)
+        // Виджет: тик скорости идёт раз в 3 секунды, а RemoteViews для лаунчера — дорогая
+        // операция, поэтому перерисовка троттлится внутри провайдера (force = false).
+        // Сбой RemoteViews не должен влиять на работу сервиса.
+        runCatching { TunnelWidgetProvider.requestUpdate(applicationContext) }
+    }
+
+    /**
+     * Смена фазы, узла или матовости: виджет перерисовывается немедленно (`force = true`),
+     * без троттлинга — иначе лаунчер до трёх секунд показывал бы прошлый статус.
+     */
+    private fun requestWidgetForce() {
+        runCatching { TunnelWidgetProvider.requestUpdate(applicationContext, force = true) }
     }
 
     /**
@@ -1547,6 +1565,8 @@ class TunnelVpnService : VpnService() {
             country = GeminiRegions.codeOfTag(node).ifEmpty { null }
         )
         requestTileAndWidget()
+        // Новый узел в виджете: без force лаунчер до трёх секунд показывал бы прошлый.
+        requestWidgetForce()
         // Даём sing-box пересоздать соединения, иначе проба уйдёт через прежний узел.
         try {
             Thread.sleep(WARMUP_DELAY_MS)
@@ -1886,6 +1906,7 @@ class TunnelVpnService : VpnService() {
         if (!wasActive) {
             startedByMonitor = false
             requestTileAndWidget()
+            requestWidgetForce()
             if (restart) {
                 mainHandler.post {
                     restartPending = false
@@ -1904,6 +1925,8 @@ class TunnelVpnService : VpnService() {
             stopForeground(STOP_FOREGROUND_REMOVE)
         }
         requestTileAndWidget()
+        // Остановка: виджет обязан погасить «Активен» и метрики немедленно.
+        requestWidgetForce()
 
         // Забираем ресурсы под тем же замком, под которым их публикует запуск:
         // либо здесь уже лежит готовый boxService, либо запуск увидит, что устарел.

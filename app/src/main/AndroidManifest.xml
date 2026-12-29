@@ -105,12 +105,21 @@
             </intent-filter>
         </service>
     
-        <receiver android:name=".TunnelWidgetProvider" android:exported="false">
+        <!-- Адаптивный стеклянный виджет 1×1 / 2×1 / 2×2.
+             exported=true: лаунчер и SystemUI шлют APPWIDGET_UPDATE и тапы по кнопкам
+             (WIDGET_TOGGLE / WIDGET_SWITCH) широковещательно из другого процесса. -->
+        <receiver
+            android:name=".TunnelWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_name">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-                <action android:name="com.example.googleautotunnel.WIDGET_TOGGLE" />
+                <action android:name="com.example.googleautotunnel.action.WIDGET_TOGGLE" />
+                <action android:name="com.example.googleautotunnel.action.WIDGET_SWITCH" />
             </intent-filter>
-            <meta-data android:name="android.appwidget.provider" android:resource="@xml/tunnel_widget_info" />
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/tunnel_widget_info" />
         </receiver>
     </application>
 </manifest>

@@ -257,6 +257,9 @@ class SettingsFragment : Fragment(), TabScrollable {
                 else -> Prefs.MODE_BUILTIN
             }
             Prefs.setMode(requireContext(), mode)
+            // Движок меняет подписи виджета («VPN» / «DNS» / «Режим v2rayNG») и набор
+            // его кнопок — перерисовываем сразу, не дожидаясь следующего события сервиса.
+            TunnelWidgetProvider.requestUpdate(requireContext(), force = true)
             // Блоки, которые в выбранном движке не используются, сразу скрываются.
             updateContextualAvailability()
             // v2rayNG подхватит сам себя при следующем запуске, а встроенный режим и
@@ -582,6 +585,8 @@ class SettingsFragment : Fragment(), TabScrollable {
                 // Программная установка (accessibility, импорт): сохраняем сразу.
                 Prefs.setWallpaperFrost(requireContext(), frost)
                 (activity as? MainActivity)?.updateWallpaperFrostLive(frost)
+                // Матовость виджета — тот же ползунок: перерисовываем без троттлинга.
+                TunnelWidgetProvider.requestUpdate(requireContext(), force = true)
             }
         }
         binding.wallpaperFrostSlider.addOnSliderTouchListener(
@@ -593,6 +598,8 @@ class SettingsFragment : Fragment(), TabScrollable {
                         requireContext(),
                         GlassFxMath.clampWallpaperFrost(slider.value.toInt())
                     )
+                    // Палец отпущен — итоговое значение матовости уходит и в виджет.
+                    TunnelWidgetProvider.requestUpdate(requireContext(), force = true)
                 }
             }
         )
@@ -1734,6 +1741,9 @@ class SettingsFragment : Fragment(), TabScrollable {
                 (activity as? MainActivity)?.updateWallpaperFrostLive(
                     Prefs.getWallpaperFrost(requireContext())
                 )
+                // Импорт бэкапа меняет матовость и движок — виджет перерисовываем сразу,
+                // иначе он жил бы со старым стеклом до следующего события сервиса.
+                TunnelWidgetProvider.requestUpdate(requireContext(), force = true)
             }
             // Режим «Только Smart DNS»: каждое поле восстанавливается, только если оно
             // есть в бэкапе — старый бэкап не должен обнулять каталог DNS и QUIC.
