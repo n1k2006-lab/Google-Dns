@@ -11,6 +11,7 @@ import java.io.IOException
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -23,6 +24,11 @@ import java.util.concurrent.CopyOnWriteArrayList
  */
 class LocalProxyHttpClientTest {
 
+    private companion object {
+        /** Сколько сервер держит keep-alive сокет открытым после ответа. */
+        const val KEEP_ALIVE_HOLD_MS = 6_000L
+    }
+
     private data class ProxyRequest(
         val method: String,
         val target: String,
@@ -31,9 +37,16 @@ class LocalProxyHttpClientTest {
 
     private val servers = ArrayList<ServerSocket>()
     private val requests = CopyOnWriteArrayList<ProxyRequest>()
+    private val clients = CopyOnWriteArrayList<Socket>()
 
     @After
     fun stopServers() {
+        for (client in clients) {
+            try {
+                client.close()
+            } catch (_: Exception) {
+            }
+        }
         for (server in servers) {
             try {
                 server.close()
@@ -42,19 +55,26 @@ class LocalProxyHttpClientTest {
         }
     }
 
-    /** Поднимает «прокси» на 127.0.0.1 и отдаёт порт; ответ задаёт [responder]. */
-    private fun startProxy(responder: (ProxyRequest) -> String): Int {
+    /**
+     * Поднимает «прокси» на 127.0.0.1 и отдаёт порт; ответ задаёт [responder].
+     *
+     * @param keepAlive `true` — сервер НЕ закрывает сокет после ответа (игнорирует
+     *   `Connection: close`): так проверяется, что клиент заканчивает чтение по
+     *   `Content-Length`/терминальному чанку, а не по EOF
+     */
+    private fun startProxy(keepAlive: Boolean = false, responder: (ProxyRequest) -> String): Int {
         val socket = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
         servers.add(socket)
         Thread {
             try {
                 while (!socket.isClosed) {
                     val client = socket.accept()
-                    client.use { connection ->
+                    clients.add(client)
+                    try {
                         val reader = BufferedReader(
-                            InputStreamReader(connection.getInputStream(), Charsets.ISO_8859_1)
+                            InputStreamReader(client.getInputStream(), Charsets.ISO_8859_1)
                         )
-                        val requestLine = reader.readLine() ?: return@use
+                        val requestLine = reader.readLine() ?: continue
                         val parts = requestLine.split(' ')
                         val headers = LinkedHashMap<String, String>()
                         while (true) {
@@ -73,9 +93,21 @@ class LocalProxyHttpClientTest {
                         )
                         requests.add(request)
                         val response = responder(request)
-                        connection.getOutputStream().apply {
+                        client.getOutputStream().apply {
                             write(response.toByteArray(Charsets.UTF_8))
                             flush()
+                        }
+                        if (keepAlive) {
+                            // Сокет держим открытым: клиент не должен ждать EOF.
+                            Thread.sleep(KEEP_ALIVE_HOLD_MS)
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        if (!keepAlive) {
+                            try {
+                                client.close()
+                            } catch (_: Exception) {
+                            }
                         }
                     }
                 }
@@ -278,5 +310,69 @@ class LocalProxyHttpClientTest {
         )
 
         assertEquals("0123", result.body)
+    }
+
+    /**
+     * Сервер проигнорировал `Connection: close` (keep-alive): чтение обязано
+     * закончиться по `Content-Length`, а не ждать EOF до `soTimeout`.
+     */
+    @Test
+    fun contentLengthResponseDoesNotWaitForServerClose() {
+        val port = startProxy(keepAlive = true) { response(200, "keep-alive body") }
+
+        val started = System.currentTimeMillis()
+        val result = LocalProxyHttpClient.get(
+            url = "http://example.com/keep",
+            proxyPort = port,
+            proxyPassword = "p",
+            timeoutMs = 4_000
+        )
+        val elapsed = System.currentTimeMillis() - started
+
+        assertEquals("keep-alive body", result.body)
+        assertTrue(
+            "ответ с Content-Length не должен ждать закрытия сокета: $elapsed мс",
+            elapsed < 2_000
+        )
+    }
+
+    /** Chunked-ответ заканчивается терминальным чанком `0\r\n`, закрытия сокета нет. */
+    @Test
+    fun chunkedResponseEndsAtTerminalChunkWithoutServerClose() {
+        val port = startProxy(keepAlive = true) {
+            "HTTP/1.1 200 OK\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "Connection: keep-alive\r\n\r\n" +
+                "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+        }
+
+        val started = System.currentTimeMillis()
+        val result = LocalProxyHttpClient.get(
+            url = "http://example.com/chunked",
+            proxyPort = port,
+            proxyPassword = "p",
+            timeoutMs = 4_000
+        )
+        val elapsed = System.currentTimeMillis() - started
+
+        assertEquals("hello world", result.body)
+        assertTrue("chunked-ответ заканчивается на 0\\r\\n: $elapsed мс", elapsed < 2_000)
+    }
+
+    /** Ответ без длины и без chunked по-прежнему читается до EOF. */
+    @Test
+    fun bodyWithoutLengthIsReadUntilServerClose() {
+        val port = startProxy {
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nuntil-eof"
+        }
+
+        val result = LocalProxyHttpClient.get(
+            url = "http://example.com/eof",
+            proxyPort = port,
+            proxyPassword = "p",
+            timeoutMs = 3_000
+        )
+
+        assertEquals("until-eof", result.body)
     }
 }

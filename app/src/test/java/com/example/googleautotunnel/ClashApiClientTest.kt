@@ -6,6 +6,12 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -162,4 +168,106 @@ class ClashApiClientTest {
         assertEquals(0, callbacks.get())
     }
 
+    /** URL пробы уходит закодированным: иначе sing-box получал обрезанный адрес. */
+    @Test
+    fun measureDelayEncodesProbeUrlAndReturnsParsedDelay() {
+        val server = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val requestLines = CopyOnWriteArrayList<String>()
+        Thread {
+            try {
+                server.accept().use { client ->
+                    val reader = BufferedReader(
+                        InputStreamReader(client.getInputStream(), Charsets.ISO_8859_1)
+                    )
+                    requestLines.add(reader.readLine().orEmpty())
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val body = "{\"delay\":42}"
+                    client.getOutputStream().apply {
+                        write(
+                            (
+                                "HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\n" +
+                                    "Connection: close\r\n\r\n$body"
+                                ).toByteArray(Charsets.UTF_8)
+                        )
+                        flush()
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }.apply { isDaemon = true }.start()
+        try {
+            val api = ClashApiClient(
+                baseUrl = "http://127.0.0.1:${server.localPort}",
+                secretProvider = { "" }
+            )
+
+            assertEquals(42, api.measureDelay("DE-1", timeoutMs = 1_000))
+
+            val line = requestLines.first()
+            assertTrue(
+                "имя узла кодируется как сегмент пути: $line",
+                line.contains("/proxies/DE-1/delay")
+            )
+            assertTrue(
+                "URL пробы обязан быть закодирован: $line",
+                line.contains("url=http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204")
+            )
+        } finally {
+            try {
+                server.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * Отмена рвёт соединения: `shutdownNow()` не прерывает блокирующий `read`,
+     * и без `disconnect()` список серверов висел бы до таймаута.
+     */
+    @Test
+    fun cancelledMeasureDelaysDisconnectsBlockingRequests() {
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val accepted = CopyOnWriteArrayList<Socket>()
+        Thread {
+            try {
+                while (!server.isClosed) accepted.add(server.accept())
+            } catch (_: Exception) {
+            }
+        }.apply { isDaemon = true }.start()
+        try {
+            val api = ClashApiClient(
+                baseUrl = "http://127.0.0.1:${server.localPort}",
+                secretProvider = { "" }
+            )
+            val started = System.currentTimeMillis()
+
+            val result = api.measureDelays(
+                nodes = listOf("DE-1", "NL-2"),
+                timeoutMs = 5_000,
+                parallelism = 2,
+                isCancelled = { System.currentTimeMillis() - started > 400L }
+            )
+            val elapsed = System.currentTimeMillis() - started
+
+            assertTrue(
+                "отмена обязана обрывать запросы, а не ждать таймаут: $elapsed мс",
+                elapsed < 3_000
+            )
+            assertTrue("живых замеров быть не должно", result.values.all { it == -1 })
+        } finally {
+            try {
+                server.close()
+            } catch (_: Exception) {
+            }
+            accepted.forEach {
+                try {
+                    it.close()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
 }

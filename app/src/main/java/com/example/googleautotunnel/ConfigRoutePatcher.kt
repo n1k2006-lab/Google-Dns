@@ -10,6 +10,10 @@ import org.json.JSONObject
  * сайты (`.ru`, `.by`, `.su`, `.xn--p1ai`) заворачивались в туннель: банки и
  * госсервисы тормозили или рвались через зарубежный выход.
  *
+ * Патч синхронно правит две секции: `route.rules` (трафик идёт напрямую) и
+ * `dns.rules` (домены резолвит локальный сервер `tag: "local"`, а не `remote`
+ * с `detour: proxy`) — иначе адрес сайта всё равно приходил бы из-за рубежа.
+ *
  * Правило правится прямо в готовом конфиге sing-box, поэтому переключение галочки
  * не требует перекачивать подписки из сети — достаточно перезапустить туннель.
  *
@@ -27,10 +31,16 @@ object ConfigRoutePatcher {
 
     private const val DIRECT_OUTBOUND = "direct"
     private const val KEY_DOMAIN_SUFFIX = "domain_suffix"
+    private const val KEY_SERVER = "server"
+
+    /** Тег локального резолвера в `dns.servers` (`{"tag":"local","address":"local"}`). */
+    private const val LOCAL_DNS_TAG = "local"
 
     /**
-     * Добавляет или убирает правило `{"domain_suffix": […], "outbound": "direct"}`
-     * в `route.rules`.
+     * Добавляет или убирает правило обхода локальных доменов: `route.rules` —
+     * `{"domain_suffix": […], "outbound": "direct"}`, `dns.rules` —
+     * `{"domain_suffix": […], "server": "local"}` (если локальный сервер есть
+     * в `dns.servers`).
      *
      * @param configJson готовый JSON конфига sing-box
      * @param bypassLocalDomains true — локальные домены идут напрямую
@@ -42,33 +52,87 @@ object ConfigRoutePatcher {
             val route = root.optJSONObject("route") ?: return configJson
             val existing = route.optJSONArray("rules")
             // Убирать нечего: конфиг без rules не переписываем ради пустого массива.
-            if (existing == null && !bypassLocalDomains) return configJson
-            val source = existing ?: JSONArray()
+            if (existing != null || bypassLocalDomains) {
+                val source = existing ?: JSONArray()
 
-            val cleaned = JSONArray()
-            for (index in 0 until source.length()) {
-                val rule = source.optJSONObject(index)
-                if (rule != null && isLocalDomainRule(rule)) continue
-                cleaned.put(source.opt(index))
-            }
+                val cleaned = JSONArray()
+                for (index in 0 until source.length()) {
+                    val rule = source.optJSONObject(index)
+                    if (rule != null && isLocalDomainRule(rule)) continue
+                    cleaned.put(source.opt(index))
+                }
 
-            val rules = if (bypassLocalDomains) {
-                insertBeforePrivateRule(cleaned, localDomainRule())
-            } else {
-                cleaned
+                val rules = if (bypassLocalDomains) {
+                    insertBeforePrivateRule(cleaned, localDomainRule())
+                } else {
+                    cleaned
+                }
+                route.put("rules", rules)
             }
-            route.put("rules", rules)
+            // Трафика мало: имя сайта должно резолвиться локально, а не через `remote`.
+            patchDnsLocalRule(root, bypassLocalDomains)
             root.toString()
         } catch (e: Exception) {
             configJson
         }
     }
 
+    /**
+     * Правило для `dns.rules`: локальные домены резолвит сервер `tag: "local"`.
+     *
+     * Без него трафик уже идёт напрямую, но адрес сайта всё равно спрашивается
+     * у `remote` (с `detour: proxy`), и `.ru`-сервисы получают зарубежный ответ
+     * или не отвечают вовсе. Правило ставится первым: DNS-правила проверяются
+     * по порядку, и общее правило не должно его перекрыть.
+     */
+    private fun patchDnsLocalRule(root: JSONObject, bypassLocalDomains: Boolean) {
+        val dns = root.optJSONObject("dns") ?: return
+        val servers = dns.optJSONArray("servers") ?: return
+        if (!hasLocalDnsServer(servers)) return
+        val existing = dns.optJSONArray("rules")
+        // Убирать нечего: пустой массив ради отсутствующего правила не создаём.
+        if (existing == null && !bypassLocalDomains) return
+        val cleaned = JSONArray()
+        if (existing != null) {
+            for (index in 0 until existing.length()) {
+                val rule = existing.optJSONObject(index)
+                if (rule != null && isLocalDnsRule(rule)) continue
+                cleaned.put(existing.opt(index))
+            }
+        }
+        val rules = if (bypassLocalDomains) {
+            JSONArray().apply {
+                put(dnsLocalRule())
+                for (index in 0 until cleaned.length()) put(cleaned.opt(index))
+            }
+        } else {
+            cleaned
+        }
+        dns.put("rules", rules)
+    }
+
     /** Новое правило обхода локальных доменов. */
     private fun localDomainRule(): JSONObject = JSONObject().apply {
-        put(KEY_DOMAIN_SUFFIX, JSONArray().apply { LOCAL_DOMAIN_SUFFIXES.forEach { put(it) } })
+        put(KEY_DOMAIN_SUFFIX, localSuffixesArray())
         put("outbound", DIRECT_OUTBOUND)
     }
+
+    /** То же правило для DNS: сервер `local` вместо зарубежного `remote`. */
+    private fun dnsLocalRule(): JSONObject = JSONObject().apply {
+        put(KEY_DOMAIN_SUFFIX, localSuffixesArray())
+        put(KEY_SERVER, LOCAL_DNS_TAG)
+    }
+
+    private fun localSuffixesArray(): JSONArray = JSONArray().apply {
+        LOCAL_DOMAIN_SUFFIXES.forEach { put(it) }
+    }
+
+    /** Есть ли в `dns.servers` локальный резолвер (`tag == "local"`). */
+    private fun hasLocalDnsServer(servers: JSONArray): Boolean =
+        (0 until servers.length()).any { index ->
+            val server = servers.optJSONObject(index) ?: return@any false
+            server.optString("tag", "").equals(LOCAL_DNS_TAG, ignoreCase = true)
+        }
 
     /**
      * Наше правило? Проверяем и массив, и строковый вариант `domain_suffix`
@@ -77,16 +141,29 @@ object ConfigRoutePatcher {
      */
     private fun isLocalDomainRule(rule: JSONObject): Boolean {
         if (!rule.optString("outbound", "").equals(DIRECT_OUTBOUND, ignoreCase = true)) return false
-        val suffixes = when (val value = rule.opt(KEY_DOMAIN_SUFFIX)) {
+        val suffixes = suffixesOf(rule) ?: return false
+        if (suffixes.isEmpty()) return false
+        return suffixes.all { isLocalSuffix(it) }
+    }
+
+    /** Наше DNS-правило: те же локальные суффиксы и сервер `local`. */
+    private fun isLocalDnsRule(rule: JSONObject): Boolean {
+        if (!rule.optString(KEY_SERVER, "").equals(LOCAL_DNS_TAG, ignoreCase = true)) return false
+        val suffixes = suffixesOf(rule) ?: return false
+        if (suffixes.isEmpty()) return false
+        return suffixes.all { isLocalSuffix(it) }
+    }
+
+    /** Суффиксы правила (`domain_suffix` массивом или строкой); `null` — поля нет. */
+    private fun suffixesOf(rule: JSONObject): List<String>? =
+        when (val value = rule.opt(KEY_DOMAIN_SUFFIX)) {
             is JSONArray -> (0 until value.length()).map { value.optString(it, "") }
             is String -> listOf(value)
-            else -> return false
-        }.filter { it.isNotEmpty() }
-        if (suffixes.isEmpty()) return false
-        return suffixes.all { suffix ->
-            LOCAL_DOMAIN_SUFFIXES.any { local -> suffix.equals(local, ignoreCase = true) }
-        }
-    }
+            else -> null
+        }?.filter { it.isNotEmpty() }
+
+    private fun isLocalSuffix(suffix: String): Boolean =
+        LOCAL_DOMAIN_SUFFIXES.any { local -> suffix.equals(local, ignoreCase = true) }
 
     /**
      * Вставляет правило после `dns`/`http-in`, но перед `ip_is_private`: так

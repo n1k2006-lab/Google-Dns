@@ -84,7 +84,9 @@ object SmartDnsConfigBuilder {
     // должны совпадать, иначе при переключении режимов менялся бы TUN.
     private const val TUN_INET4_ADDRESS = "172.19.0.1/30"
     private const val TUN_INET6_ADDRESS = "fdfe:dcba:9876::1/126"
-    private const val TUN_MTU = 1280
+
+    /** MTU как у Ethernet/Wi-Fi: совпадает с TUN, который поднимает libbox. */
+    private const val TUN_MTU = 1500
 
     /**
      * @param dnsAddress адрес в любом виде, который понимает [SmartDnsCatalog]

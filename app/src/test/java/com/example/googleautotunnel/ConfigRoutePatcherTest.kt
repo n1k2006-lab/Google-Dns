@@ -20,6 +20,31 @@ class ConfigRoutePatcherTest {
     private fun config(): String = JSONObject().apply {
         put("log", JSONObject().put("level", "warn"))
         put(
+            "dns",
+            JSONObject().apply {
+                put(
+                    "servers",
+                    JSONArray().apply {
+                        put(
+                            JSONObject().put("tag", "remote")
+                                .put("address", "tcp://1.1.1.1")
+                                .put("detour", "proxy")
+                        )
+                        put(
+                            JSONObject().put("tag", "local")
+                                .put("address", "local")
+                                .put("detour", "direct")
+                        )
+                    }
+                )
+                put(
+                    "rules",
+                    JSONArray().put(JSONObject().put("outbound", "any").put("server", "local"))
+                )
+                put("final", "remote")
+            }
+        )
+        put(
             "route",
             JSONObject().apply {
                 put(
@@ -46,6 +71,22 @@ class ConfigRoutePatcherTest {
         (0 until rules(json).length())
             .map { rules(json).getJSONObject(it) }
             .filter { it.optJSONArray("domain_suffix") != null }
+
+    private fun dnsRules(json: String): JSONArray =
+        JSONObject(json).getJSONObject("dns").getJSONArray("rules")
+
+    /** Наши DNS-правила: локальные суффиксы и сервер `local`. */
+    private fun localDnsRules(json: String): List<JSONObject> {
+        val list = dnsRules(json)
+        return (0 until list.length())
+            .map { list.getJSONObject(it) }
+            .filter { it.optString("server", "") == "local" && it.optJSONArray("domain_suffix") != null }
+    }
+
+    private fun suffixesOf(rule: JSONObject): List<String> {
+        val suffixes = rule.getJSONArray("domain_suffix")
+        return (0 until suffixes.length()).map { suffixes.getString(it) }
+    }
 
     @Test
     fun addsLocalDomainRuleBeforePrivateIps() {
@@ -117,5 +158,71 @@ class ConfigRoutePatcherTest {
 
         assertEquals(JSONObject(json).toString(), JSONObject(patched).toString())
         assertFalse(patched.contains("domain_suffix"))
+    }
+
+    /**
+     * Локальные домены обязан резолвить сервер `tag: "local"`: иначе трафик идёт
+     * напрямую, а адрес сайта всё равно спрашивается у `remote` через прокси.
+     */
+    @Test
+    fun addsLocalDnsRuleForLocalResolver() {
+        val patched = ConfigRoutePatcher.patchLocalDomains(config(), bypassLocalDomains = true)
+
+        val dnsRule = localDnsRules(patched).single()
+        assertEquals(
+            listOf(".ru", ".by", ".su", ".xn--p1ai"),
+            suffixesOf(dnsRule)
+        )
+        // Правило стоит первым: DNS-правила проверяются по порядку.
+        val first = dnsRules(patched).getJSONObject(0)
+        assertEquals("local", first.getString("server"))
+        assertTrue("первым должно идти именно наше правило", first.has("domain_suffix"))
+        // Общее правило резолва остаётся на месте.
+        assertEquals(2, dnsRules(patched).length())
+    }
+
+    @Test
+    fun disablingRemovesOnlyLocalDnsRule() {
+        val enabled = ConfigRoutePatcher.patchLocalDomains(config(), bypassLocalDomains = true)
+
+        val disabled = ConfigRoutePatcher.patchLocalDomains(enabled, bypassLocalDomains = false)
+
+        assertTrue(localDnsRules(disabled).isEmpty())
+        // Чужое правило `{"outbound":"any","server":"local"}` не трогаем.
+        assertEquals(1, dnsRules(disabled).length())
+        assertFalse(dnsRules(disabled).getJSONObject(0).has("domain_suffix"))
+    }
+
+    @Test
+    fun dnsRuleIsIdempotent() {
+        val once = ConfigRoutePatcher.patchLocalDomains(config(), bypassLocalDomains = true)
+        val twice = ConfigRoutePatcher.patchLocalDomains(once, bypassLocalDomains = true)
+
+        assertEquals(1, localDnsRules(twice).size)
+        assertEquals(2, dnsRules(twice).length())
+        assertEquals(JSONObject(once).toString(), JSONObject(twice).toString())
+    }
+
+    @Test
+    fun dnsRuleIsNotAddedWithoutLocalServer() {
+        val json = JSONObject().apply {
+            put("route", JSONObject().put("rules", JSONArray()))
+            put(
+                "dns",
+                JSONObject().apply {
+                    put(
+                        "servers",
+                        JSONArray().put(
+                            JSONObject().put("tag", "remote").put("address", "tcp://1.1.1.1")
+                        )
+                    )
+                    put("rules", JSONArray())
+                }
+            )
+        }.toString()
+
+        val patched = ConfigRoutePatcher.patchLocalDomains(json, bypassLocalDomains = true)
+
+        assertEquals("без сервера local правило не нужно", 0, dnsRules(patched).length())
     }
 }

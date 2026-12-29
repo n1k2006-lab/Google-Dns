@@ -45,6 +45,9 @@ object LocalProxyHttpClient {
     /** Сколько раз читаем ответ прокси на `CONNECT`, прежде чем сдаться. */
     private const val CONNECT_READ_LIMIT = 8 * 1024
 
+    /** Строка размера чанка (`1a;ext=1`) короче этого: защита от «бесконечной» строки. */
+    private const val CHUNK_LINE_LIMIT = 1024
+
     private fun badRequest(message: String): IOException = IOException(message)
 
     /**
@@ -208,20 +211,23 @@ object LocalProxyHttpClient {
         val timeout = timeoutMs.coerceAtLeast(1)
         val authHeader = LocalProxyAuth.headerValue(proxyUser, proxyPassword)
         val socket = Socket(Proxy.NO_PROXY)
+        // TLS-слой закрываем первым: peer должен получить `close_notify`, а не только FIN.
+        var ssl: SSLSocket? = null
         try {
             socket.soTimeout = timeout
             socket.connect(InetSocketAddress(proxyHost, proxyPort), timeout)
             if (https) {
                 writeConnect(socket.getOutputStream(), host, port, authHeader)
                 requireTunnelOpened(socket.getInputStream())
-                val ssl = wrapTls(socket, host, port, timeout)
+                val tls = wrapTls(socket, host, port, timeout)
+                ssl = tls
                 writeGet(
-                    output = ssl.outputStream,
+                    output = tls.outputStream,
                     requestTarget = path,
                     hostHeader = hostHeader(host, port, https),
                     headers = headers
                 )
-                return parseResponse(readResponseBytes(ssl.inputStream, maxBodyBytes), maxBodyBytes)
+                return parseResponse(readResponseBytes(tls.inputStream, maxBodyBytes), maxBodyBytes)
             }
             writeGet(
                 output = socket.getOutputStream(),
@@ -237,6 +243,7 @@ object LocalProxyHttpClient {
             if (response.statusCode == 407) throw proxyAuthFailed()
             return response
         } finally {
+            closeQuietly(ssl)
             closeQuietly(socket)
         }
     }
@@ -273,17 +280,142 @@ object LocalProxyHttpClient {
     }
 
     /**
-     * Читает ответ до закрытия соединения (`Connection: close`) с лимитом тела.
-     * Заголовки тоже ограничены [MAX_HEADER_BYTES]: ответ прокси не должен «съесть» память.
+     * Читает ответ: сначала заголовки (до пустой строки), затем тело по правилам HTTP/1.1.
+     *
+     * Раньше тело читалось до EOF: сервер, проигнорировавший `Connection: close`
+     * (keep-alive), держал сокет открытым до `soTimeout`, и проба падала
+     * `SocketTimeoutException` вместо разбора ответа. Теперь тело читается ровно столько,
+     * сколько обещал `Content-Length`, либо до терминального чанка `0\r\n`.
      */
     private fun readResponseBytes(input: InputStream, maxBodyBytes: Int): ByteArray {
-        val limit = maxBodyBytes.coerceAtLeast(1) + MAX_HEADER_BYTES
+        val head = readHeaderBlock(input)
+        val out = ByteArrayOutputStream()
+        out.write(head)
+        val meta = parseBodyMeta(head)
+        val limit = maxBodyBytes.coerceAtLeast(0)
+        when {
+            // У 204/304 тела нет: без явной проверки keep-alive ответ ждал бы таймаут.
+            meta.statusCode == 204 || meta.statusCode == 304 -> Unit
+            meta.chunked -> out.write(readChunkedBody(input, limit))
+            meta.contentLength >= 0 ->
+                out.write(readFixedBody(input, minOf(meta.contentLength, limit.toLong()).toInt()))
+            else -> out.write(readUntilEof(input, limit))
+        }
+        return out.toByteArray()
+    }
+
+    /**
+     * Заголовки ответа вместе с пустой строкой: байт за байтом, чтобы не «съесть»
+     * начало тела (пушбэка у сокета нет). Лимит — [MAX_HEADER_BYTES].
+     */
+    private fun readHeaderBlock(input: InputStream): ByteArray {
+        val out = ByteArrayOutputStream()
+        // Последние четыре байта: 0 не совпадает ни с CR, ни с LF, ложных срабатываний нет.
+        val last = IntArray(4)
+        while (out.size() < MAX_HEADER_BYTES) {
+            val b = input.read()
+            if (b < 0) break
+            out.write(b)
+            last[0] = last[1]
+            last[1] = last[2]
+            last[2] = last[3]
+            last[3] = b
+            // Пустая строка: `\n\n` или `\r\n\r\n` (оба варианта шлют прокси/серверы).
+            if (last[2] == LF_INT && last[3] == LF_INT) break
+            if (last[0] == CR_INT && last[1] == LF_INT &&
+                last[2] == CR_INT && last[3] == LF_INT
+            ) {
+                break
+            }
+        }
+        return out.toByteArray()
+    }
+
+    /** Что нужно знать о теле до его чтения. */
+    private data class BodyMeta(val statusCode: Int, val contentLength: Long, val chunked: Boolean)
+
+    private fun parseBodyMeta(head: ByteArray): BodyMeta {
+        val lines = String(head, Charsets.ISO_8859_1).split('\n')
+        val status = lines.firstOrNull()?.trim()?.split(' ')?.getOrNull(1)?.toIntOrNull() ?: -1
+        var contentLength = -1L
+        var chunked = false
+        for (line in lines.drop(1)) {
+            val trimmed = line.trimEnd('\r')
+            val colon = trimmed.indexOf(':')
+            if (colon <= 0) continue
+            val name = trimmed.substring(0, colon).trim().lowercase()
+            val value = trimmed.substring(colon + 1).trim()
+            when (name) {
+                "content-length" -> contentLength = value.toLongOrNull() ?: -1L
+                "transfer-encoding" ->
+                    if (value.contains("chunked", ignoreCase = true)) chunked = true
+            }
+        }
+        return BodyMeta(status, contentLength, chunked)
+    }
+
+    /** Ровно [length] байт тела: дальше сокет можно не читать (keep-alive не мешает). */
+    private fun readFixedBody(input: InputStream, length: Int): ByteArray {
+        if (length <= 0) return ByteArray(0)
+        val out = ByteArrayOutputStream(minOf(length, 8 * 1024))
+        val buffer = ByteArray(8 * 1024)
+        var remaining = length
+        while (remaining > 0) {
+            val read = input.read(buffer, 0, minOf(buffer.size, remaining))
+            if (read <= 0) break
+            out.write(buffer, 0, read)
+            remaining -= read
+        }
+        return out.toByteArray()
+    }
+
+    /**
+     * `Transfer-Encoding: chunked` в исходном виде (размеры чанков и CRLF сохраняются —
+     * [parseResponse] раскодирует их сам). Останавливаемся на терминальном чанке `0\r\n`
+     * или на лимите: закрытия соединения при keep-alive не будет.
+     */
+    private fun readChunkedBody(input: InputStream, limit: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        while (out.size() < limit) {
+            val sizeLine = readLineInclusive(input) ?: break
+            out.write(sizeLine)
+            val size = String(sizeLine, Charsets.US_ASCII).trim()
+                .substringBefore(';').trim().toIntOrNull(16) ?: break
+            // Терминальный чанк: тело закончилось, закрытия сокета не ждём.
+            if (size <= 0) break
+            val room = limit - out.size()
+            if (room <= 0) break
+            val data = readFixedBody(input, minOf(size, room))
+            out.write(data)
+            // Обрезали по лимиту или соединение оборвалось посреди чанка.
+            if (data.size < size) break
+            val trailer = readLineInclusive(input) ?: break
+            out.write(trailer)
+        }
+        return out.toByteArray()
+    }
+
+    /** Строка целиком, включая `\n`; `null` — соединение закрылось до её начала. */
+    private fun readLineInclusive(input: InputStream): ByteArray? {
+        val out = ByteArrayOutputStream()
+        while (out.size() < CHUNK_LINE_LIMIT) {
+            val b = input.read()
+            if (b < 0) return if (out.size() == 0) null else out.toByteArray()
+            out.write(b)
+            if (b == LF_INT) return out.toByteArray()
+        }
+        return out.toByteArray()
+    }
+
+    /** Последний резерв: тело без `Content-Length` и без chunked читаем до EOF. */
+    private fun readUntilEof(input: InputStream, limit: Int): ByteArray {
+        if (limit <= 0) return ByteArray(0)
         val out = ByteArrayOutputStream()
         val buffer = ByteArray(8 * 1024)
         while (out.size() < limit) {
-            val read = input.read(buffer)
+            val read = input.read(buffer, 0, minOf(buffer.size, limit - out.size()))
             if (read <= 0) break
-            out.write(buffer, 0, minOf(read, limit - out.size()))
+            out.write(buffer, 0, read)
         }
         return out.toByteArray()
     }
@@ -405,13 +537,15 @@ object LocalProxyHttpClient {
         }
     }
 
-    private fun closeQuietly(socket: Socket) {
+    private fun closeQuietly(socket: Socket?) {
         try {
-            socket.close()
+            socket?.close()
         } catch (_: Exception) {
         }
     }
 
     private val CR: Byte = 13.toByte()
     private val LF: Byte = 10.toByte()
+    private const val CR_INT = 13
+    private const val LF_INT = 10
 }

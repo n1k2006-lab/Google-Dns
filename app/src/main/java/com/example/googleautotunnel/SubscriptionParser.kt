@@ -494,7 +494,9 @@ object SubscriptionParser {
                     put("inet4_address", "172.19.0.1/30")
                     // Без IPv6-адреса целевые приложения уходили бы в обход туннеля по IPv6
                     put("inet6_address", "fdfe:dcba:9876::1/126")
-                    put("mtu", 1280)
+                    // MTU = 1500, как у Ethernet/Wi-Fi: при 1280 крупные пакеты дробились
+                    // и скорость проседала. Значение совпадает с TUN в LibboxPlatformAdapter.
+                    put("mtu", 1500)
                     put("auto_route", true)
                     put("stack", "gvisor")
                     put("sniff", true)

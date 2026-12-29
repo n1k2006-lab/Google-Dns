@@ -68,7 +68,7 @@ class SmartDnsConfigBuilderTest {
         assertEquals("tun-in", tun.getString("tag"))
         assertEquals("172.19.0.1/30", tun.getString("inet4_address"))
         assertEquals("fdfe:dcba:9876::1/126", tun.getString("inet6_address"))
-        assertEquals(1280, tun.getInt("mtu"))
+        assertEquals(1500, tun.getInt("mtu"))
         assertTrue(tun.getBoolean("auto_route"))
         assertEquals("gvisor", tun.getString("stack"))
         assertTrue(tun.getBoolean("sniff"))

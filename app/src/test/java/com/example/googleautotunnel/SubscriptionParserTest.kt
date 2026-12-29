@@ -94,6 +94,8 @@ class SubscriptionParserTest {
         val tun = inbounds.getJSONObject(0)
         assertEquals("tun", tun.getString("type"))
         assertEquals("fdfe:dcba:9876::1/126", tun.getString("inet6_address"))
+        // MTU совпадает с TUN, который поднимает libbox (LibboxPlatformAdapter.TUN_MTU).
+        assertEquals(1500, tun.getInt("mtu"))
 
         val http = inbounds.getJSONObject(1)
         assertEquals("http", http.getString("type"))

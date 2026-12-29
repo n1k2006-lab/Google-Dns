@@ -51,6 +51,14 @@ class LibboxPlatformAdapter(
         private const val TAG = "LibboxPlatformAdapter"
 
         /**
+         * MTU TUN-интерфейса. 1500 совпадает с MTU обычного Ethernet/Wi-Fi: при 1280
+         * крупные пакеты фрагментировались, и скорость заметно проседала. Значение
+         * обязано совпадать с `mtu` у `tun-in` в конфигах sing-box
+         * ([SubscriptionParser] и [SmartDnsConfigBuilder]).
+         */
+        const val TUN_MTU = 1500
+
+        /**
          * Приоритет физической сети для `updateDefaultInterface` (чем больше — тем лучше):
          * проверенный выход в интернет важнее непроверенного, провод/Wi-Fi важнее мобильной
          * сети. Без этого при одновременном Wi-Fi и 4G libbox мог получить мобильный
@@ -145,9 +153,30 @@ class LibboxPlatformAdapter(
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 .build()
             cm?.registerNetworkCallback(req, physicalNetworkCallback)
+            // `onAvailable` приходит асинхронно, а `startDefaultInterfaceMonitor()` уже
+            // при старте libbox спрашивает сеть: без записи sing-box поднялся бы без
+            // default interface и первые секунды не видел интернет.
+            primePhysicalNetwork(cm)
             networkCallbackRegistered = true
         } catch (e: Exception) {
             AppLog.w(TAG, "Не удалось подписаться на физические сети", e)
+        }
+    }
+
+    /**
+     * Кладёт активную сеть в [physicalNetworks] сразу после подписки на колбэк.
+     * Проверяем те же возможности, что и в [NetworkRequest]: интернет и «не VPN».
+     */
+    private fun primePhysicalNetwork(cm: ConnectivityManager?) {
+        if (cm == null) return
+        try {
+            val active = cm.activeNetwork ?: return
+            val capabilities = cm.getNetworkCapabilities(active) ?: return
+            if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return
+            if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return
+            physicalNetworks[active] = capabilities
+        } catch (e: Exception) {
+            AppLog.w(TAG, "Не удалось прочитать активную физическую сеть", e)
         }
     }
 
@@ -390,12 +419,16 @@ class LibboxPlatformAdapter(
 
         val builder = createTunBuilder()
             .setSession("GoogleAutoTunnel")
-            .setMtu(1280)
+            .setMtu(TUN_MTU)
             .addAddress("172.19.0.1", 30)
             .addAddress("fdfe:dcba:9876::1", 126)
             .addRoute("0.0.0.0", 0)
             .addRoute("::", 0)
             .addDnsServer(dnsAddress)
+
+        // Wi-Fi не лимитный: без этого Android помечал VPN-соединение «экономным»,
+        // резал фоновый трафик и показывал предупреждение о лимитном подключении.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false)
 
         val targetPackages = resolveAllowedPackages()
         if (isExcludeSplitMode()) {

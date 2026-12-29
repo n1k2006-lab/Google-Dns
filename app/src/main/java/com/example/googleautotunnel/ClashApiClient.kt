@@ -5,6 +5,7 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.Proxy
 import java.net.URL
+import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -91,6 +92,21 @@ class ClashApiClient(
             } catch (_: Exception) {
                 null
             }
+        }
+
+        /**
+         * Рвёт HTTP-соединения «в полёте». `pool.shutdownNow()` прерывает потоки, но
+         * блокирующее чтение в `HttpURLConnection` на interrupt не реагирует: без
+         * `disconnect()` пинги висели до собственного таймаута и после «Стоп скан».
+         */
+        private fun disconnectAll(connections: MutableSet<HttpURLConnection>) {
+            for (connection in connections) {
+                try {
+                    connection.disconnect()
+                } catch (_: Exception) {
+                }
+            }
+            connections.clear()
         }
 
         /** Задержка из ответа `GET /proxies/{name}/delay`; `-1`, если ответ пустой или `<= 0`. */
@@ -249,19 +265,32 @@ class ClashApiClient(
     /** Суммарный трафик (`uploadTotal` to `downloadTotal`) через `GET /connections`. */
     fun trafficTotals(): Pair<Long, Long>? = parseTrafficTotals(get("/connections"))
 
-    /** Замеряет задержку узла [node] (мс); `-1`, если узел не ответил. */
-    fun measureDelay(node: String, timeoutMs: Int = DEFAULT_DELAY_TIMEOUT_MS): Int {
+    /**
+     * Замеряет задержку узла [node] (мс); `-1`, если узел не ответил.
+     *
+     * @param activeConnections набор «в полёте»: [measureDelays] рвёт эти соединения
+     *   при отмене, иначе блокирующий `responseCode` висел бы до таймаута
+     */
+    fun measureDelay(
+        node: String,
+        timeoutMs: Int = DEFAULT_DELAY_TIMEOUT_MS,
+        activeConnections: MutableSet<HttpURLConnection>? = null
+    ): Int {
         var conn: HttpURLConnection? = null
         return try {
             val encoded = ClashApiPath.encodeSegment(node)
             val httpTimeout = timeoutMs + 1_000
+            // URL пробы уходит query-параметром: без кодирования `:`/`/` sing-box
+            // получал обрезанный адрес и мерил задержку до совсем другого места.
+            val probeUrl = URLEncoder.encode(DEFAULT_DELAY_URL, "UTF-8")
             val connection = openConnection(
-                "/proxies/$encoded/delay?timeout=$timeoutMs&url=$DEFAULT_DELAY_URL",
+                "/proxies/$encoded/delay?timeout=$timeoutMs&url=$probeUrl",
                 httpTimeout
             ).apply {
                 requestMethod = "GET"
             }
             conn = connection
+            activeConnections?.add(connection)
             val code = connection.responseCode
             val body = if (code in 200..299) {
                 connection.inputStream.bufferedReader().use { it.readText() }
@@ -273,6 +302,7 @@ class ClashApiClient(
         } catch (_: Exception) {
             -1
         } finally {
+            if (conn != null) activeConnections?.remove(conn)
             conn?.disconnect()
         }
     }
@@ -295,6 +325,9 @@ class ClashApiClient(
         val result = ConcurrentHashMap<String, Int>()
         val completed = AtomicInteger(0)
         val total = nodes.size
+        // Соединения «в полёте»: при отмене их нужно рвать явно — interrupt не
+        // прерывает блокирующий read в HttpURLConnection.
+        val activeConnections: MutableSet<HttpURLConnection> = ConcurrentHashMap.newKeySet()
         val pool = Executors.newFixedThreadPool(parallelism.coerceAtLeast(1)) { runnable ->
             Thread(runnable, "clash-delay-${threadCounter.getAndIncrement()}").apply {
                 isDaemon = true
@@ -304,7 +337,7 @@ class ClashApiClient(
             for (node in nodes) {
                 pool.execute {
                     if (!isCancelled() && !Thread.currentThread().isInterrupted) {
-                        val delay = measureDelay(node, timeoutMs)
+                        val delay = measureDelay(node, timeoutMs, activeConnections)
                         result[node] = delay
                         onProgress?.invoke(node, delay, completed.incrementAndGet(), total)
                     }
@@ -314,14 +347,19 @@ class ClashApiClient(
             val waitUntil = System.currentTimeMillis() + maxWaitMs.coerceAtLeast(1L)
             while (!pool.awaitTermination(250L, TimeUnit.MILLISECONDS)) {
                 if (isCancelled() || Thread.currentThread().isInterrupted || System.currentTimeMillis() >= waitUntil) {
+                    // Сначала рвём сокеты, потом будим пул: иначе зависшие запросы
+                    // продолжали бы занимать потоки до собственного таймаута.
+                    disconnectAll(activeConnections)
                     pool.shutdownNow()
                     break
                 }
             }
         } catch (_: InterruptedException) {
+            disconnectAll(activeConnections)
             pool.shutdownNow()
             Thread.currentThread().interrupt()
         } finally {
+            disconnectAll(activeConnections)
             if (!pool.isTerminated) pool.shutdownNow()
         }
         return result
