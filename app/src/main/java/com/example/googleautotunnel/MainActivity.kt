@@ -59,6 +59,15 @@ class MainActivity : AppCompatActivity() {
     private var wallpaperBlurActive = false
 
     /**
+     * Датчик наклона для живого преломления на гранях карточек: null, пока стекло
+     * выключено или экран уже уничтожен. В режиме «Выкл» сенсор не создаётся вовсе.
+     */
+    private var glassTiltTracker: GlassTiltTracker? = null
+
+    /** Снятие оптического мениска с нижней кромки контейнера вкладок (AGSL-эффект). */
+    private var detachScrollMeniscus: (() -> Unit)? = null
+
+    /**
      * Запрос разрешения на уведомления через Activity Result API: устаревший
      * `requestPermissions` с кодом запроса в API 30+ помечен deprecated, а результат
      * здесь приходит корректно даже после пересоздания Activity.
@@ -349,9 +358,31 @@ class MainActivity : AppCompatActivity() {
         }
         binding.fragmentContainer.setBackgroundColor(Color.TRANSPARENT)
         applyGlassBottomNav()
+        // Оптическое преломление живёт только в стеклянных режимах: датчик наклона
+        // подсвечивает грани карточек, а нижняя кромка контейнера изгибает пиксели
+        // прокручиваемого содержимого (Android 13+ AGSL, ниже — без эффекта).
+        glassTiltTracker = GlassTiltTracker(this)
+        attachScrollMeniscus(mode)
+        GlassLensRefraction.updatePhaseTint(currentPhase())
         // Один коллектор на экран: свечение градиента и тонировка scrim обоев
         // обновляются по фазе туннеля в обоих стеклянных режимах.
         observeGlassState()
+    }
+
+    /**
+     * Пересобирает оптический мениск под текущий режим и матовость обоев.
+     *
+     * Сила преломления зависит от ползунка «Матовость обоев»: плотное стекло изгибает
+     * содержимое слабее, чем почти прозрачное. Старый эффект снимается первым, иначе
+     * на кромке остался бы висеть RenderEffect прежней силы.
+     */
+    private fun attachScrollMeniscus(mode: String) {
+        val strength = GlassLensMath.refractionStrength(mode, Prefs.getWallpaperFrost(this))
+        detachScrollMeniscus?.invoke()
+        detachScrollMeniscus = GlassLensRefraction.attachScrollMeniscus(
+            binding.fragmentContainer,
+            strength
+        )
     }
 
     /** «Градиент»: многослойный фон на корне и живое свечение по фазе туннеля. */
@@ -496,6 +527,8 @@ class MainActivity : AppCompatActivity() {
         val blurActive = enableWallpaperBlur(GlassFxMath.wallpaperBlurRadiusDp(frost))
         wallpaperBlurActive = blurActive
         wallpaperScrimDrawable?.setScrimColor(resolveWallpaperScrimColor(frost, blurActive))
+        // Мениск на кромке следует за ползунком: чем прозрачнее стекло, тем сильнее изгиб.
+        attachScrollMeniscus(GlassMode.WALLPAPER)
     }
 
     /**
@@ -556,9 +589,26 @@ class MainActivity : AppCompatActivity() {
                         scrim.setStatusTintColor(wallpaperTintForPhase(phase), animate = true)
                         scrim.setBreathing(connecting)
                     }
+                    // Акцент преломления на гранях карточек — того же цвета, что и фаза.
+                    GlassLensRefraction.updatePhaseTint(phase)
                 }
             }
         }
+    }
+
+    /**
+     * Датчик наклона включается только на видимом экране: в фоне сенсор не должен
+     * ни будить процесс, ни жечь батарею. В режиме «Выкл» трекера нет вовсе.
+     */
+    override fun onResume() {
+        super.onResume()
+        glassTiltTracker?.start()
+    }
+
+    /** Любой уход с экрана (в том числе переход в фон) гасит сенсор. */
+    override fun onPause() {
+        glassTiltTracker?.stop()
+        super.onPause()
     }
 
     override fun onDestroy() {
@@ -568,6 +618,11 @@ class MainActivity : AppCompatActivity() {
         glassBlurLiveSync.detach(this)
         glassBackground = null
         wallpaperScrimDrawable = null
+        // Сенсор и AGSL-эффект тоже держат ссылки на окно: снимаем их до super.
+        glassTiltTracker?.stop()
+        glassTiltTracker = null
+        detachScrollMeniscus?.invoke()
+        detachScrollMeniscus = null
         super.onDestroy()
     }
 

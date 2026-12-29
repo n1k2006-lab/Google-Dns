@@ -10,7 +10,7 @@ import android.view.View
 import android.widget.RemoteViews
 
 /**
- * Builds adaptive frosted-glass [RemoteViews] for 1x1, 2x1, and 2x2 widget sizes.
+ * Builds adaptive thick-lens frosted-glass [RemoteViews] for 1x1, 2x1, and 2x2 widget sizes.
  *
  * On Android 12+ (API 31+) returns a responsive `RemoteViews(Map<SizeF, RemoteViews>)`
  * so the launcher switches smoothly between 1x1, 2x1, and 2x2 as the user resizes the widget.
@@ -32,6 +32,7 @@ object TunnelWidgetRenderer {
         actions: Actions
     ): RemoteViews {
         val bgAlpha = TunnelWidgetModel.widgetBackgroundAlpha(frostPercent)
+        val grainAlpha = TunnelWidgetModel.widgetGrainAlpha(frostPercent)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val compact = buildForTier(
@@ -39,21 +40,24 @@ object TunnelWidgetRenderer {
                 TunnelWidgetModel.LayoutTier.COMPACT_1X1,
                 state,
                 bgAlpha,
-                actions
+                actions,
+                grainAlpha
             )
             val wide = buildForTier(
                 context,
                 TunnelWidgetModel.LayoutTier.WIDE_2X1,
                 state,
                 bgAlpha,
-                actions
+                actions,
+                grainAlpha
             )
             val expanded = buildForTier(
                 context,
                 TunnelWidgetModel.LayoutTier.EXPANDED_2X2,
                 state,
                 bgAlpha,
-                actions
+                actions,
+                grainAlpha
             )
             val sizeMap = mapOf(
                 SizeF(56f, 56f) to compact,
@@ -66,7 +70,7 @@ object TunnelWidgetRenderer {
         val minW = options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 140) ?: 140
         val minH = options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 60) ?: 60
         val tier = TunnelWidgetModel.selectLayoutTier(minW, minH)
-        return buildForTier(context, tier, state, bgAlpha, actions)
+        return buildForTier(context, tier, state, bgAlpha, actions, grainAlpha)
     }
 
     fun buildForTier(
@@ -74,7 +78,8 @@ object TunnelWidgetRenderer {
         tier: TunnelWidgetModel.LayoutTier,
         state: TunnelWidgetModel.WidgetUiState,
         bgAlpha: Int,
-        actions: Actions
+        actions: Actions,
+        grainAlpha: Int = TunnelWidgetModel.MIN_WIDGET_GRAIN_ALPHA
     ): RemoteViews {
         val layoutRes = when (tier) {
             TunnelWidgetModel.LayoutTier.COMPACT_1X1 -> R.layout.widget_tunnel_1x1
@@ -84,6 +89,7 @@ object TunnelWidgetRenderer {
 
         val views = RemoteViews(context.packageName, layoutRes)
         views.setInt(R.id.widgetGlassFill, "setImageAlpha", bgAlpha.coerceIn(0, 255))
+        views.setInt(R.id.widgetLensGrain, "setImageAlpha", grainAlpha.coerceIn(0, 255))
 
         val powerBgRes = when (state.phase) {
             TunnelWidgetModel.WidgetPhase.RUNNING -> R.drawable.bg_widget_power_running

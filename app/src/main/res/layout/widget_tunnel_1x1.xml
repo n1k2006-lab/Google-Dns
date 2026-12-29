@@ -14,6 +14,15 @@
         android:src="@drawable/bg_widget_glass_fill_compact" />
 
     <ImageView
+        android:id="@+id/widgetLensGrain"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription="@null"
+        android:importantForAccessibility="no"
+        android:scaleType="fitXY"
+        android:src="@drawable/tex_widget_lens_grain" />
+
+    <ImageView
         android:id="@+id/widgetGlassBorder"
         android:layout_width="match_parent"
         android:layout_height="match_parent"

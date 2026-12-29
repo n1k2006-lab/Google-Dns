@@ -168,6 +168,19 @@ class SettingsFragment : Fragment(), TabScrollable {
         updatePermissionsStatus()
         // Скрываем блоки, которые не работают в выбранном движке/режиме Split.
         updateContextualAvailability()
+        // Стеклянные режимы: карточки настроек получают оптическую фаску с дисперсией,
+        // а прокрутка ленты сдвигает блик по граням. В режиме «Выкл» — ничего.
+        if (GlassMode.isEnabled(Prefs.getGlassMode(requireContext()))) {
+            GlassLensRefraction.attachCardLens(binding.themeCard)
+            GlassLensRefraction.attachCardLens(binding.subscriptionCard)
+            GlassLensRefraction.attachCardLens(binding.optionsCard)
+            GlassLensRefraction.attachCardLens(binding.notificationCard)
+            binding.root.setOnScrollChangeListener(
+                View.OnScrollChangeListener { _, _, scrollY, _, _ ->
+                    GlassLensRefraction.updateScrollOffset(scrollY)
+                }
+            )
+        }
     }
 
     override fun onPause() {
@@ -219,6 +232,13 @@ class SettingsFragment : Fragment(), TabScrollable {
 
     override fun onDestroyView() {
         saveHandler.removeCallbacks(saveSubscriptionRunnable)
+        // Оптические линзы живут в overlay карточек: снимаем их, пока binding доступен.
+        if (_binding != null) {
+            GlassLensRefraction.detachCardLens(binding.themeCard)
+            GlassLensRefraction.detachCardLens(binding.subscriptionCard)
+            GlassLensRefraction.detachCardLens(binding.optionsCard)
+            GlassLensRefraction.detachCardLens(binding.notificationCard)
+        }
         super.onDestroyView()
         _binding = null
     }

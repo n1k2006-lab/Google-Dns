@@ -149,6 +149,16 @@ class HomeFragment : Fragment(), TabScrollable {
         if (isGlassUiEnabled()) {
             GlassSurfaceDrawables.attachGlassHighlight(binding.vpnToggleCard)
             GlassSurfaceDrawables.attachGlassHighlight(binding.connectionCard)
+            // Оптическая фаска с хроматической дисперсией: центр карточки остаётся
+            // чётким, преломление живёт только по краю и следует за наклоном/скроллом.
+            GlassLensRefraction.attachCardLens(binding.vpnToggleCard)
+            GlassLensRefraction.attachCardLens(binding.connectionCard)
+            // Прокрутка ленты сдвигает блик по граням (в «Выкл» слушателя нет вовсе).
+            binding.root.setOnScrollChangeListener(
+                View.OnScrollChangeListener { _, _, scrollY, _, _ ->
+                    GlassLensRefraction.updateScrollOffset(scrollY)
+                }
+            )
         }
 
         viewLifecycleOwner.lifecycleScope.launch {
@@ -190,6 +200,9 @@ class HomeFragment : Fragment(), TabScrollable {
         // Блик живёт в overlay карточки: снимаем его, пока binding ещё доступен.
         if (_binding != null) {
             GlassSurfaceDrawables.cancelGlassGlint(binding.vpnToggleCard)
+            // Линзы тоже живут в overlay: без снятия они держали бы ссылку на view.
+            GlassLensRefraction.detachCardLens(binding.vpnToggleCard)
+            GlassLensRefraction.detachCardLens(binding.connectionCard)
         }
         _binding = null
     }

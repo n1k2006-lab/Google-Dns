@@ -4,9 +4,17 @@
 
     <!-- Frosted glass base fill (alpha modulated dynamically by widgetBackgroundAlpha) -->
     <color name="widget_glass_fill">#182330</color>
-    <color name="widget_glass_border">#47EEF3F8</color>
-    <color name="widget_glass_sheen_top">#29FFFFFF</color>
-    <color name="widget_glass_sheen_mid">#08FFFFFF</color>
+    <color name="widget_glass_border">#59EEF3F8</color>
+    <color name="widget_glass_sheen_top">#38FFFFFF</color>
+    <color name="widget_glass_sheen_mid">#0DFFFFFF</color>
+
+    <!-- Thick-lens double bevel, inner depth shadow & optical caustic bounce -->
+    <color name="widget_lens_rim_outer">#66EEF3F8</color>
+    <color name="widget_lens_rim_inner">#295EEAD4</color>
+    <color name="widget_lens_inner_shadow">#4704090F</color>
+    <color name="widget_lens_caustic_bottom">#3D27B874</color>
+    <color name="widget_lens_caustic_mid">#1A38BDF8</color>
+    <color name="widget_lens_spec_corner">#42FFFFFF</color>
 
     <!-- Inner frosted tiles & action pills -->
     <color name="widget_glass_tile_fill">#38263342</color>

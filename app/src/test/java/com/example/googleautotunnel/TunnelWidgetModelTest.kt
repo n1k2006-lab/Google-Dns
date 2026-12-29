@@ -49,6 +49,19 @@ class TunnelWidgetModelTest {
     }
 
     @Test
+    fun widgetGrainAlpha_clampsAndScalesMonotonically() {
+        val atZero = TunnelWidgetModel.widgetGrainAlpha(0)
+        val atMid = TunnelWidgetModel.widgetGrainAlpha(55)
+        val atFull = TunnelWidgetModel.widgetGrainAlpha(100)
+
+        assertEquals(TunnelWidgetModel.MIN_WIDGET_GRAIN_ALPHA, atZero)
+        assertEquals(TunnelWidgetModel.MAX_WIDGET_GRAIN_ALPHA, atFull)
+        assertTrue(atZero < atMid && atMid < atFull)
+        assertEquals(atZero, TunnelWidgetModel.widgetGrainAlpha(-10))
+        assertEquals(atFull, TunnelWidgetModel.widgetGrainAlpha(200))
+    }
+
+    @Test
     fun countryFlagEmoji_convertsIsoCodesAndSkipsInvalidOrEu() {
         assertEquals("\uD83C\uDDE9\uD83C\uDDEA", TunnelWidgetModel.countryFlagEmoji("de"))
         assertEquals("\uD83C\uDDF3\uD83C\uDDF1", TunnelWidgetModel.countryFlagEmoji(" NL "))

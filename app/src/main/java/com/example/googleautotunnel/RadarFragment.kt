@@ -22,6 +22,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.SimpleItemAnimator
 import com.example.googleautotunnel.databinding.BottomSheetConnectionActionsBinding
 import com.example.googleautotunnel.databinding.FragmentRadarBinding
@@ -118,6 +119,18 @@ class RadarFragment : Fragment(), TabScrollable {
         // Стеклянные режимы: карточка сводки получает матовый блик и подсветку граней.
         if (GlassMode.isEnabled(Prefs.getGlassMode(requireContext()))) {
             GlassSurfaceDrawables.attachGlassHighlight(binding.radarSummaryCard)
+            // Оптическая фаска с дисперсией: центр карточки остаётся чётким.
+            GlassLensRefraction.attachCardLens(binding.radarSummaryCard)
+            // Прокрутка потоков двигает блик по граням карточки сводки.
+            binding.radarList.addOnScrollListener(
+                object : RecyclerView.OnScrollListener() {
+                    override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                        GlassLensRefraction.updateScrollOffset(
+                            recyclerView.computeVerticalScrollOffset()
+                        )
+                    }
+                }
+            )
         }
 
         binding.radarSearch.doAfterTextChanged { refreshList() }
@@ -189,6 +202,8 @@ class RadarFragment : Fragment(), TabScrollable {
         detailsSheet?.dismiss()
         detailsSheet = null
         binding.radarList.adapter = null
+        // Линза сводки живёт в overlay карточки: снимаем её вместе с адаптером.
+        GlassLensRefraction.detachCardLens(binding.radarSummaryCard)
         super.onDestroyView()
         _binding = null
     }

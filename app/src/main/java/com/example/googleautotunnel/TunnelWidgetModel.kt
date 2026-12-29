@@ -4,7 +4,7 @@ import kotlin.math.roundToInt
 
 /**
  * Pure JVM model for the adaptive frosted-glass home screen widget (1x1, 2x1, 2x2).
- * Keeps layout selection, opacity math, and display formatting 100% unit-testable.
+ * Keeps layout selection, opacity/grain math, and display formatting 100% unit-testable.
  */
 object TunnelWidgetModel {
 
@@ -51,6 +51,9 @@ object TunnelWidgetModel {
     const val MIN_WIDGET_BG_ALPHA = 38   // ~15% at frost = 0%
     const val MAX_WIDGET_BG_ALPHA = 228  // ~89% at frost = 100%
 
+    const val MIN_WIDGET_GRAIN_ALPHA = 22  // delicate optical shimmer at frost = 0%
+    const val MAX_WIDGET_GRAIN_ALPHA = 76  // tactile thick-lens frosted grain at frost = 100%
+
     private const val GLOBE_EMOJI = "\uD83C\uDF10"
 
     /** Selects the best widget tier from launcher-reported minWidth/minHeight in dp. */
@@ -73,6 +76,18 @@ object TunnelWidgetModel {
         val clamped = frostPercent.coerceIn(0, 100)
         val t = clamped / 100f
         return (MIN_WIDGET_BG_ALPHA + (MAX_WIDGET_BG_ALPHA - MIN_WIDGET_BG_ALPHA) * t)
+            .roundToInt()
+            .coerceIn(0, 255)
+    }
+
+    /**
+     * Maps the same frost slider to the alpha of the procedural lens micro-grain texture
+     * (`R.drawable.tex_widget_lens_grain`): the thicker the glass, the more tactile the grain.
+     */
+    fun widgetGrainAlpha(frostPercent: Int): Int {
+        val clamped = frostPercent.coerceIn(0, 100)
+        val t = clamped / 100f
+        return (MIN_WIDGET_GRAIN_ALPHA + (MAX_WIDGET_GRAIN_ALPHA - MIN_WIDGET_GRAIN_ALPHA) * t)
             .roundToInt()
             .coerceIn(0, 255)
     }

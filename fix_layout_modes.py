@@ -68,10 +68,24 @@
 # адаптивная карта размеров на Android 12+), регистрацию TunnelWidgetProvider в манифесте
 # с экшенами .action.WIDGET_TOGGLE / .WIDGET_SWITCH, троттлинг requestUpdate(force) и
 # триггеры из TunnelVpnService/SettingsFragment, а также симметрию палитры values-night.
+# Часть 21: проверяем «толстую оптическую линзу» виджета — процедурную текстуру зерна
+# (tex_widget_lens_grain + widgetLensGrain в трёх макетах + widgetGrainAlpha в модели и
+# рендерере) и симметричные цвета widget_lens_* в обеих палитрах, — а также настоящее
+# GPU-преломление внутри приложения: чистую математику GlassLensMath с JVM-тестом,
+# GlassLensRefraction (RuntimeShader/RenderEffect на Android 13+ и Canvas-фолбэк),
+# GlassTiltTracker строго в onResume/onPause, оптический мениск на нижней кромке
+# fragmentContainer и фаски карточек на всех четырёх вкладках со снятием в onDestroyView.
 
 
 import os
 import re
+import sys
+
+# Консоль Windows по умолчанию cp1251: итоговая строка отчёта содержит «×» и «ё»,
+# и print() падал бы с UnicodeEncodeError уже после всех проверок. Непечатаемые
+# для консоли символы заменяются, сам отчёт остаётся читаемым.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(errors="replace")
 
 BASE = "app/src/main/java/com/example/googleautotunnel"
 
@@ -4001,11 +4015,154 @@ for widget_test in ("fun selectLayoutTier_maps1x1_2x1_2x2Boundaries(",
     assert widget_test in widget_model_test, f"TunnelWidgetModelTest: нет {widget_test}"
 
 
+# --- Часть 21: «толстая линза» виджета и AGSL-преломление внутри приложения ---
+# Чистая математика преломления (GlassLensMath + JVM-тест), сам движок эффектов
+# (GlassLensRefraction: фаски карточек и мениск кромки) и процедурное зерно виджета.
+lens_math_path = f"{BASE}/GlassLensMath.kt"
+lens_refraction_path = f"{BASE}/GlassLensRefraction.kt"
+lens_math_test_path = "app/src/test/java/com/example/googleautotunnel/GlassLensMathTest.kt"
+lens_ids = read_text("app/src/main/res/values/ids_glass_lens.xml")
+lens_grain_path = "app/src/main/res/drawable-nodpi/tex_widget_lens_grain.png"
+for path in (lens_math_path, lens_refraction_path, lens_math_test_path, lens_grain_path):
+    assert os.path.exists(path), f"Нет {path}"
+
+lens_math_code = read_text(lens_math_path)
+lens_refraction_code = read_text(lens_refraction_path)
+lens_math_test_code = read_text(lens_math_test_path)
+
+for lens_marker in ("object GlassLensMath",
+                    "fun normalizeTiltToLight(gx: Float, gy: Float)",
+                    "fun smoothAxis(",
+                    "fun shouldPublishLightUpdate(",
+                    "fun scrollShiftFactor(",
+                    "fun refractionStrength(glassMode: String, frostPercent: Int): Float",
+                    "fun supportsAgsl(sdkInt: Int): Boolean"):
+    assert lens_marker in lens_math_code, f"GlassLensMath: нет {lens_marker}"
+assert "if (!GlassMode.isEnabled(glassMode)) return 0f" in lens_math_code, \
+    "В режиме «Выкл» сила преломления обязана быть строго нулевой"
+assert "sdkInt >= 33" in lens_math_code, "AGSL доступен только с Android 13 (API 33)"
+
+for refraction_marker in ("object GlassLensRefraction",
+                          "fun attachCardLens(",
+                          "fun detachCardLens(",
+                          "fun updateLightFromTilt(",
+                          "fun updateScrollOffset(",
+                          "fun updatePhaseTint(phase: TunnelState.Phase)",
+                          "fun attachScrollMeniscus(container: View, strength: Float)",
+                          "class GlassLensBevelDrawable",
+                          "class GlassTiltTracker",
+                          "RuntimeShader(MENISCUS_REFRACTION_AGSL)",
+                          "RuntimeShader(GlassLensRefraction.CARD_BEVEL_REFRACTION_AGSL)",
+                          "RenderEffect.createRuntimeShaderEffect(",
+                          "MENISCUS_REFRACTION_AGSL",
+                          "CARD_BEVEL_REFRACTION_AGSL"):
+    assert refraction_marker in lens_refraction_code, \
+        f"GlassLensRefraction: нет {refraction_marker}"
+assert "view.overlay.add(drawable)" in lens_refraction_code and \
+    "view.overlay.remove(state.drawable)" in lens_refraction_code, \
+    "Оптическая фаска обязана жить в overlay и сниматься оттуда"
+assert "R.id.tag_glass_lens_refraction" in lens_refraction_code and \
+    'name="tag_glass_lens_refraction"' in lens_ids, \
+    "Идемпотентность линзы держится на tag_glass_lens_refraction"
+assert "Build.VERSION_CODES.TIRAMISU" in lens_refraction_code and \
+    "fun stop()" in lens_refraction_code, \
+    "RenderEffect/AGSL подключаются только на Android 13+, а сенсор обязан выключаться"
+
+for lens_test in ("fun normalizeTiltToLight_returnsUnitVectorAndRespondsToTilt(",
+                  "fun smoothAxis_interpolatesWithoutOvershoot(",
+                  "fun shouldPublishLightUpdate_filtersTinySensorNoise(",
+                  "fun scrollShiftFactor_staysWithinSmoothBounds(",
+                  "fun refractionStrength_zeroWhenOffAndPositiveForGlassModes(",
+                  "fun supportsAgsl_requiresApi33("):
+    assert lens_test in lens_math_test_code, f"GlassLensMathTest: нет {lens_test}"
+
+
+# MainActivity: датчик наклона, мениск кромки и акцент преломления по фазе туннеля.
+assert "private var glassTiltTracker: GlassTiltTracker? = null" in main_code, \
+    "MainActivity не держит GlassTiltTracker"
+assert "private var detachScrollMeniscus: (() -> Unit)? = null" in main_code, \
+    "MainActivity не держит снятие оптического мениска"
+assert "GlassLensRefraction.attachScrollMeniscus(" in main_code and \
+    "GlassLensMath.refractionStrength(" in main_code, \
+    "Мениск обязан подключаться с силой преломления из GlassLensMath"
+assert "GlassLensRefraction.updatePhaseTint(phase)" in main_code, \
+    "Акцент преломления обязан следовать за фазой туннеля"
+resume_body = main_code.split("override fun onResume()")[1].split("override fun onPause()")[0]
+pause_body = main_code.split("override fun onPause()")[1].split("override fun onDestroy()")[0]
+assert "glassTiltTracker?.start()" in resume_body, \
+    "Датчик наклона обязан включаться в onResume"
+assert "glassTiltTracker?.stop()" in pause_body, \
+    "Датчик наклона обязан гаснуть в onPause: иначе сенсор жжёт батарею в фоне"
+main_destroy_body = main_code.split("override fun onDestroy()")[1][:900]
+for main_cleanup in ("glassTiltTracker?.stop()",
+                     "glassTiltTracker = null",
+                     "detachScrollMeniscus?.invoke()",
+                     "detachScrollMeniscus = null"):
+    assert main_cleanup in main_destroy_body, \
+        f"onDestroy MainActivity не сбрасывает «{main_cleanup}»"
+
+# Линзы карточек и реакция на скролл — на всех четырёх вкладках и только при стекле.
+for screen_name, screen_code in (("HomeFragment", home_code),
+                                 ("RadarFragment", radar_code),
+                                 ("ServersFragment", servers_code),
+                                 ("SettingsFragment", settings_code)):
+    assert "GlassLensRefraction.updateScrollOffset(" in screen_code, \
+        f"{screen_name}: прокрутка не двигает блик по граням карточек"
+assert "GlassLensRefraction.attachCardLens(binding.vpnToggleCard)" in home_code and \
+    "GlassLensRefraction.attachCardLens(binding.connectionCard)" in home_code, \
+    "Главная: карточки не получают оптическую фаску"
+assert "GlassLensRefraction.detachCardLens(binding.vpnToggleCard)" in home_code and \
+    "GlassLensRefraction.detachCardLens(binding.connectionCard)" in home_code, \
+    "Главная: линзы не снимаются в onDestroyView"
+assert "GlassLensRefraction.attachCardLens(binding.radarSummaryCard)" in radar_code and \
+    "GlassLensRefraction.detachCardLens(binding.radarSummaryCard)" in radar_code, \
+    "Радар: линза карточки сводки не подключается или не снимается"
+assert "RecyclerView.OnScrollListener" in radar_code and \
+    "computeVerticalScrollOffset()" in radar_code, \
+    "Радар: прокрутка списка потоков обязана двигать блик"
+for settings_card in ("themeCard", "subscriptionCard", "optionsCard", "notificationCard"):
+    assert f"GlassLensRefraction.attachCardLens(binding.{settings_card})" in settings_code, \
+        f"Настройки: карточка {settings_card} не получает оптическую фаску"
+    assert f"GlassLensRefraction.detachCardLens(binding.{settings_card})" in settings_code, \
+        f"Настройки: линза {settings_card} не снимается в onDestroyView"
+glass_lens_guard = "GlassMode.isEnabled(Prefs.getGlassMode(requireContext()))"
+for screen_name, screen_code in (("RadarFragment", radar_code),
+                                 ("ServersFragment", servers_code),
+                                 ("SettingsFragment", settings_code)):
+    assert glass_lens_guard in screen_code, \
+        f"{screen_name}: эффекты обязаны подключаться только в стеклянных режимах"
+
+# Виджет: процедурное зерно линзы и 5-слойная «толстая» фаска.
+assert os.path.getsize(lens_grain_path) > 0, "Текстура микро-зерна виджета пуста"
+for layout_name, layout_code in widget_layouts.items():
+    assert "@+id/widgetLensGrain" in layout_code, f"{layout_name}: нет widgetLensGrain"
+    assert "@drawable/tex_widget_lens_grain" in layout_code, \
+        f"{layout_name}: зерно не подключено к текстуре линзы"
+assert "const val MIN_WIDGET_GRAIN_ALPHA" in widget_model_code and \
+    "const val MAX_WIDGET_GRAIN_ALPHA" in widget_model_code and \
+    "fun widgetGrainAlpha(frostPercent: Int): Int" in widget_model_code, \
+    "TunnelWidgetModel: нет widgetGrainAlpha(frostPercent)"
+assert "TunnelWidgetModel.widgetGrainAlpha(frostPercent)" in widget_renderer_code and \
+    "R.id.widgetLensGrain" in widget_renderer_code, \
+    "Рендерер обязан прокидывать альфу зерна в widgetLensGrain"
+for lens_color in ("widget_lens_rim_outer", "widget_lens_rim_inner",
+                   "widget_lens_inner_shadow", "widget_lens_caustic_bottom",
+                   "widget_lens_caustic_mid", "widget_lens_spec_corner"):
+    assert f'name="{lens_color}"' in widget_colors_day, f"values: нет {lens_color}"
+    assert f'name="{lens_color}"' in widget_colors_night, f"values-night: нет {lens_color}"
+for border_drawable in ("bg_widget_glass_border", "bg_widget_glass_border_compact"):
+    border_code = read_text(f"app/src/main/res/drawable/{border_drawable}.xml")
+    assert not re.search(r"#[0-9a-fA-F]{3,8}\b", border_code), \
+        f"{border_drawable}: raw hex-цвет запрещён — цвет берётся из ресурсов"
+    assert "@color/widget_lens_rim_outer" in border_code and \
+        "@color/widget_lens_caustic_bottom" in border_code, \
+        f"{border_drawable}: нет внешней грани и оптического каустика"
+
 print("OK: вкладки (главная/серверы/радар/настройки), список серверов, режимы, шторка, "
       "Edge-to-Edge, ночная палитра, M3-диалоги, сегментированные настройки, хаптика, "
       "режим «Только Smart DNS», радар соединений, стиль прозрачности «Стекло», "
-      "стеклянные эффекты (блики/пробег света/живой scrim) и адаптивный виджет "
-      "1×1/2×1/2×2 согласованы")
+      "стеклянные эффекты (блики/пробег света/живой scrim), адаптивный виджет "
+      "1×1/2×1/2×2 с толстой линзой и AGSL-преломление карточек и кромки согласованы")
 
 
 

@@ -27,6 +27,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.example.googleautotunnel.databinding.BottomSheetServerActionsBinding
 import com.example.googleautotunnel.databinding.FragmentServersBinding
 import com.google.android.material.bottomsheet.BottomSheetDialog
@@ -160,6 +161,20 @@ class ServersFragment : Fragment(), TabScrollable {
         )
         binding.serversSwipeRefresh.setOnRefreshListener {
             if (smartDnsMode) startSmartDnsProbe() else pingAllServers(fromSwipe = true)
+        }
+
+        // Стеклянные режимы: прокрутка списка сдвигает блик по граням карточек.
+        // В режиме «Выкл» слушатель не ставится вовсе — нулевая нагрузка.
+        if (GlassMode.isEnabled(Prefs.getGlassMode(requireContext()))) {
+            binding.serversList.addOnScrollListener(
+                object : RecyclerView.OnScrollListener() {
+                    override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                        GlassLensRefraction.updateScrollOffset(
+                            recyclerView.computeVerticalScrollOffset()
+                        )
+                    }
+                }
+            )
         }
 
         binding.serverSearch.doAfterTextChanged {

@@ -1,24 +1,69 @@
 <?xml version="1.0" encoding="utf-8"?>
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 1. Top-left diagonal optical specular reflection -->
     <item>
         <shape android:shape="rectangle">
             <corners android:radius="24dp" />
             <gradient
-                android:angle="270"
+                android:angle="315"
                 android:centerColor="@color/widget_glass_sheen_mid"
-                android:centerY="0.34"
+                android:centerX="0.28"
+                android:centerY="0.26"
                 android:endColor="@color/widget_glass_transparent"
                 android:startColor="@color/widget_glass_sheen_top"
                 android:type="linear" />
         </shape>
     </item>
+    <!-- 2. Bottom-right internal caustic light bounce inside thick glass -->
+    <item>
+        <shape android:shape="rectangle">
+            <corners android:radius="24dp" />
+            <gradient
+                android:angle="135"
+                android:centerColor="@color/widget_lens_caustic_mid"
+                android:centerX="0.78"
+                android:centerY="0.80"
+                android:endColor="@color/widget_glass_transparent"
+                android:startColor="@color/widget_lens_caustic_bottom"
+                android:type="linear" />
+        </shape>
+    </item>
+    <!-- 3. Recessed inner depth shadow (thick slab illusion) -->
+    <item
+        android:bottom="1dp"
+        android:left="1dp"
+        android:right="1dp"
+        android:top="1dp">
+        <shape android:shape="rectangle">
+            <corners android:radius="23dp" />
+            <solid android:color="@color/widget_glass_transparent" />
+            <stroke
+                android:width="2dp"
+                android:color="@color/widget_lens_inner_shadow" />
+        </shape>
+    </item>
+    <!-- 4. Secondary inset refractive bevel rim -->
+    <item
+        android:bottom="1.5dp"
+        android:left="1.5dp"
+        android:right="1.5dp"
+        android:top="1.5dp">
+        <shape android:shape="rectangle">
+            <corners android:radius="22.5dp" />
+            <solid android:color="@color/widget_glass_transparent" />
+            <stroke
+                android:width="0.8dp"
+                android:color="@color/widget_lens_rim_inner" />
+        </shape>
+    </item>
+    <!-- 5. Crisp 1dp outer luminous glass edge -->
     <item>
         <shape android:shape="rectangle">
             <corners android:radius="24dp" />
             <solid android:color="@color/widget_glass_transparent" />
             <stroke
                 android:width="1dp"
-                android:color="@color/widget_glass_border" />
+                android:color="@color/widget_lens_rim_outer" />
         </shape>
     </item>
 </layer-list>
