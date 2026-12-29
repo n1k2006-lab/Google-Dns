@@ -4,7 +4,33 @@ import android.content.Context
 
 import org.json.JSONObject
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Слот пробы: свой `probe`-селектор и свой локальный HTTP-порт.
+ *
+ * sing-box держит [SubscriptionParser.PROBE_SLOT_COUNT] независимых пар
+ * «selector + `http`-вход», поэтому пробы на разных слотах не мешают друг другу:
+ * переключение узла в одном селекторе не сбивает запрос, уже ушедший через другой.
+ */
+data class ProbeSlot(val outboundTag: String, val proxyPort: Int)
+
+/**
+ * Слот `0`: `probe` + `http-in` на [SubscriptionParser.LOCAL_PROXY_PORT].
+ *
+ * Им пользуются одиночные операции ([GeminiScanner.afterNodeChangeAsync],
+ * [GeminiScanner.trustNodeAsync], health-watch) и докачка подписок: этих портов
+ * и тегов хватало и до появления параллельного скана.
+ */
+val DEFAULT_PROBE_SLOT = ProbeSlot(
+    SubscriptionParser.PROBE_OUTBOUND_TAG,
+    SubscriptionParser.LOCAL_PROXY_PORT
+)
 
 /**
  * Проверка доступности Gemini через отдельный `probe`-селектор и локальный HTTP-прокси
@@ -64,6 +90,21 @@ class GeminiScanner(
     /** Страна выхода и причина, по которой её не удалось определить. */
     private data class CountryProbe(val country: String?, val error: String?)
 
+    /**
+     * Лучший найденный узел.
+     *
+     * @param index позиция в списке проверяемых узлов: список отсортирован по задержке,
+     *   поэтому минимальный индекс — самый быстрый рабочий сервер. В параллельном скане
+     *   так сравниваются результаты разных воркеров.
+     */
+    private data class BestNode(
+        val index: Int,
+        val name: String,
+        val country: String?,
+        val delay: Int,
+        val pageVerified: Boolean
+    )
+
     companion object {
         private const val TAG = "GeminiScanner"
         private const val WORKER_SCAN = "scanThread"
@@ -97,6 +138,37 @@ class GeminiScanner(
         private const val BROWSER_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) " +
                 "Chrome/126.0.0.0 Mobile Safari/537.36"
+
+        /** Имя потоков параллельного скана: видно в трейсах и логах. */
+        private const val PROBE_POOL_THREAD_NAME = "gemini-probe"
+
+        /** Шаг ожидания пула: между шагами проверяем отмену и бюджет скана. */
+        private const val PROBE_POOL_WAIT_STEP_MS = 200L
+
+        /**
+         * Сколько ждём остановки пула после `shutdownNow()`: сетевой запрос внутри
+         * пробы может висеть до таймаута, но «Стоп скан» не должен ждать его целиком.
+         */
+        private const val PROBE_POOL_SHUTDOWN_WAIT_MS = 1_500L
+
+        /**
+         * Какие `probe`-слоты реально есть в Clash API.
+         *
+         * Проверка по тегам, а не по числу из константы: если VPN поднят со старым
+         * кэшем конфига, в нём живёт только один `probe` и один `http-in`. Список из
+         * одного слота не даёт сканеру стучаться в закрытые порты `2081..2083`.
+         * Пустой список — в конфиге probe-групп нет вовсе (например, Smart DNS).
+         */
+        fun availableProbeSlots(proxies: JSONObject): List<ProbeSlot> {
+            val slots = ArrayList<ProbeSlot>(SubscriptionParser.PROBE_SLOT_COUNT)
+            for (index in 0 until SubscriptionParser.PROBE_SLOT_COUNT) {
+                val tag = SubscriptionParser.probeOutboundTag(index)
+                if (proxies.has(tag)) {
+                    slots.add(ProbeSlot(tag, SubscriptionParser.probeProxyPort(index)))
+                }
+            }
+            return slots
+        }
 
         /** Узлы из Clash API вместе с известной (кэш) страной выхода. */
         fun buildCandidates(
@@ -399,9 +471,15 @@ class GeminiScanner(
         return fresh
     }
 
-    private fun selectProbeNodeInternal(node: String) {
+    /**
+     * Переключает узел в `probe`-селекторе слота [slot].
+     *
+     * Слот приходит снаружи: параллельный скан держит за каждым воркером свой селектор,
+     * одиночные операции пользуются [DEFAULT_PROBE_SLOT].
+     */
+    private fun selectProbeNodeInternal(node: String, slot: ProbeSlot = DEFAULT_PROBE_SLOT) {
         if (isCancelled()) return
-        clashApi.selectProxy(SubscriptionParser.PROBE_OUTBOUND_TAG, node)
+        clashApi.selectProxy(slot.outboundTag, node)
         try {
             Thread.sleep(PROBE_WARMUP_DELAY_MS)
         } catch (_: InterruptedException) {
@@ -411,11 +489,13 @@ class GeminiScanner(
 
     private fun fetchThroughLocalProxy(
         url: String,
-        timeoutMs: Int = COUNTRY_PROBE_TIMEOUT_MS
+        timeoutMs: Int = COUNTRY_PROBE_TIMEOUT_MS,
+        slot: ProbeSlot = DEFAULT_PROBE_SLOT
     ): ProxyFetch {
         return try {
             val response = LocalProxyHttpClient.get(
                 url = url,
+                proxyPort = slot.proxyPort,
                 proxyPassword = localProxyPasswordValue(),
                 timeoutMs = timeoutMs,
                 headers = mapOf("User-Agent" to "GoogleAutoTunnel"),
@@ -445,7 +525,11 @@ class GeminiScanner(
      *   бессмысленно, пользователь ждёт рабочий узел.
      * @return страна выхода и причина, по которой её не удалось определить
      */
-    private fun probeExitCountry(deadlineMs: Long = 0L, fastOnly: Boolean = false): CountryProbe {
+    private fun probeExitCountry(
+        deadlineMs: Long = 0L,
+        fastOnly: Boolean = false,
+        slot: ProbeSlot = DEFAULT_PROBE_SLOT
+    ): CountryProbe {
         val urls = if (fastOnly) {
             listOf(GeminiRegions.COUNTRY_API_URL)
         } else {
@@ -463,7 +547,7 @@ class GeminiScanner(
             val attempts = if (fastOnly) 1 else ProbeBudget.attempts(deadlineMs, now)
             for (attempt in 1..attempts) {
                 if (isCancelled()) return CountryProbe(null, error)
-                val fetched = fetchThroughLocalProxy(url)
+                val fetched = fetchThroughLocalProxy(url, slot = slot)
                 if (fetched.error != null) error = fetched.error
                 val body = fetched.body
                 if (body != null) {
@@ -492,7 +576,8 @@ class GeminiScanner(
     private fun probeNodeState(
         node: String,
         deadlineMs: Long = 0L,
-        fastReturnOnPageOk: Boolean = false
+        fastReturnOnPageOk: Boolean = false,
+        slot: ProbeSlot = DEFAULT_PROBE_SLOT
     ): NodeState {
         if (isCancelled()) return cancelledNodeState()
         val entries = loadCountryCache()
@@ -508,7 +593,7 @@ class GeminiScanner(
             )
         }
 
-        selectProbeNodeInternal(node)
+        selectProbeNodeInternal(node, slot)
         if (isCancelled()) return cancelledNodeState()
 
         // Ошибка хранится локально: общий `lastProbeError` перезаписывался фоновыми
@@ -516,7 +601,7 @@ class GeminiScanner(
         var error: String? = null
         var verdict = GeminiProbe.Verdict.UNKNOWN
         if (ProbeBudget.canProbe(deadlineMs, System.currentTimeMillis())) {
-            val page = fetchGeminiVerdict(GeminiProbe.PAGE_URL)
+            val page = fetchGeminiVerdict(GeminiProbe.PAGE_URL, slot)
             verdict = page.verdict
             error = page.error
             if (verdict == GeminiProbe.Verdict.UNKNOWN &&
@@ -524,7 +609,7 @@ class GeminiScanner(
             ) {
                 for (url in GeminiProbe.SECONDARY_URLS) {
                     if (isCancelled()) return cancelledNodeState()
-                    val secondary = fetchGeminiVerdict(url)
+                    val secondary = fetchGeminiVerdict(url, slot)
                     verdict = secondary.verdict
                     if (secondary.error != null) error = secondary.error
                     if (verdict != GeminiProbe.Verdict.UNKNOWN) break
@@ -539,9 +624,14 @@ class GeminiScanner(
             fastReturnOnPageOk && verdict == GeminiProbe.Verdict.OK -> {
                 // Страна из кэша или из тега узла — без сети; иначе один быстрый запрос.
                 val known = cached?.country ?: GeminiRegions.codeOfTag(node).ifEmpty { null }
-                if (known != null) CountryProbe(known, null) else probeExitCountry(deadlineMs, fastOnly = true)
+                if (known != null) {
+                    CountryProbe(known, null)
+                } else {
+                    probeExitCountry(deadlineMs, fastOnly = true, slot = slot)
+                }
             }
-            ProbeBudget.canProbe(deadlineMs, System.currentTimeMillis()) -> probeExitCountry(deadlineMs)
+            ProbeBudget.canProbe(deadlineMs, System.currentTimeMillis()) ->
+                probeExitCountry(deadlineMs, slot = slot)
             else -> CountryProbe(null, null)
         }
         if (isCancelled()) return cancelledNodeState()
@@ -595,10 +685,11 @@ class GeminiScanner(
         AppLog.i(TAG, "Узел $node: страна=${country ?: "?"}, страница=$verdict, статус=$status")
     }
 
-    private fun fetchGeminiVerdict(url: String): PageProbe {
+    private fun fetchGeminiVerdict(url: String, slot: ProbeSlot = DEFAULT_PROBE_SLOT): PageProbe {
         return try {
             val response = LocalProxyHttpClient.get(
                 url = url,
+                proxyPort = slot.proxyPort,
                 proxyPassword = localProxyPasswordValue(),
                 timeoutMs = PAGE_PROBE_TIMEOUT_MS,
                 headers = mapOf(
@@ -775,24 +866,44 @@ class GeminiScanner(
         val scanTotal = minOf(toCheck.size, probeLimit)
         TunnelState.scanStarted(scanTotal)
 
-        val closedCountries = linkedSetOf<String>()
-        var probeFailures = 0
-        var checked = 0
-        var okCount = 0
-        var blockedCount = 0
-        var unknownCount = 0
-        var bestOk: Triple<String, String?, Int>? = null
-        var bestOkPageVerified = false
-        // Причина последней неудачи — локальная переменная скана: общий lastProbeError
-        // перезаписывался health-watch и подменял текст отчёта.
-        var lastError: String? = null
         // Обычный скан не должен «сдаться» после нескольких мёртвых узлов подряд.
         // Полный проход (`sweepAll`) не обрывается вовсе: его ограничивают бюджет
         // GEMINI_SWEEP_BUDGET_MS и лимит MAX_GEMINI_SWEEP, иначе часть живых серверов
         // осталась бы непроверенной.
         val failureLimit = if (sweepAll) Int.MAX_VALUE else MAX_PROBE_FAILURES
 
-        for ((candidate, delay) in toCheck) {
+        // Слоты берём из живого Clash API: старый конфиг с одним `probe` даёт один слот,
+        // и скан не будет стучаться в закрытые порты 2081..2083.
+        val slots = availableProbeSlots(proxies).ifEmpty { listOf(DEFAULT_PROBE_SLOT) }
+        if (slots.size > 1 && scanTotal > 1) {
+            // Несколько узлов проверяются одновременно, каждый через свой probe-селектор.
+            scanNodesInParallel(
+                workItems = toCheck.take(scanTotal),
+                scanTotal = scanTotal,
+                probeLimit = probeLimit,
+                deadlineMs = deadlineMs,
+                sweepAll = sweepAll,
+                failureLimit = failureLimit,
+                slots = slots
+            )
+            return
+        }
+
+        // Один доступный слот (старый кэш конфига) или один узел: пул не нужен.
+        val slot = slots.first()
+        val closedCountries = linkedSetOf<String>()
+        var probeFailures = 0
+        var checked = 0
+        var okCount = 0
+        var blockedCount = 0
+        var unknownCount = 0
+        var best: BestNode? = null
+        // Причина последней неудачи — локальная переменная скана: общий lastProbeError
+        // перезаписывался health-watch и подменял текст отчёта.
+        var lastError: String? = null
+
+        for ((itemIndex, item) in toCheck.withIndex()) {
+            val (candidate, delay) = item
             if (isCancelled()) return
             if (checked >= probeLimit) break
             if (!ProbeBudget.canProbe(deadlineMs, System.currentTimeMillis())) break
@@ -802,7 +913,8 @@ class GeminiScanner(
             val state = probeNodeState(
                 candidate.name,
                 deadlineMs,
-                fastReturnOnPageOk = !sweepAll
+                fastReturnOnPageOk = !sweepAll,
+                slot = slot
             )
             if (isCancelled()) return
             if (!state.determined) {
@@ -823,9 +935,14 @@ class GeminiScanner(
             when (state.status) {
                 GeminiRegions.Status.OK -> {
                     okCount++
-                    if (bestOk == null) {
-                        bestOk = Triple(candidate.name, state.country, delay)
-                        bestOkPageVerified = state.pageVerified
+                    if (best == null) {
+                        best = BestNode(
+                            index = itemIndex,
+                            name = candidate.name,
+                            country = state.country,
+                            delay = delay,
+                            pageVerified = state.pageVerified
+                        )
                     }
                     if (!sweepAll) {
                         if (clashApi.currentSelectedNode() != candidate.name &&
@@ -855,19 +972,55 @@ class GeminiScanner(
             if (sweepAll) notifySweepProgress(checked, scanTotal, okCount, blockedCount, unknownCount)
         }
 
+        concludeGeminiScan(
+            sweepAll = sweepAll,
+            scanTotal = scanTotal,
+            checked = checked,
+            okCount = okCount,
+            blockedCount = blockedCount,
+            unknownCount = unknownCount,
+            probeFailures = probeFailures,
+            closedCountries = closedCountries,
+            lastError = lastError,
+            best = best
+        )
+    }
+
+    /**
+     * Итог прохода: переключение рабочего селектора на лучший узел (`selectNode`
+     * проверяется по `Boolean`!) или отчёт о неудаче. Вызывается один раз в потоке
+     * `WORKER_SCAN` — после завершения или остановки проб.
+     */
+    private fun concludeGeminiScan(
+        sweepAll: Boolean,
+        scanTotal: Int,
+        checked: Int,
+        okCount: Int,
+        blockedCount: Int,
+        unknownCount: Int,
+        probeFailures: Int,
+        closedCountries: Set<String>,
+        lastError: String?,
+        best: BestNode?
+    ) {
         if (isCancelled()) return
-        val best = bestOk
         if (best != null) {
-            val switched = clashApi.currentSelectedNode() == best.first || selectNode(best.first)
+            val switched = clashApi.currentSelectedNode() == best.name || selectNode(best.name)
             if (switched) {
-                finishGeminiPick(best.first, best.second, best.third, pageVerified = bestOkPageVerified)
+                finishGeminiPick(
+                    best.name,
+                    best.country,
+                    best.delay,
+                    pageVerified = best.pageVerified
+                )
             } else {
                 // Узел рабочий, но Clash API его не принял: last_node не пишем и успех
                 // не показываем — иначе шторка и следующий запуск указывали бы на него.
-                AppLog.w(TAG, "Не удалось выбрать узел ${best.first}: Clash API отказал")
+                AppLog.w(TAG, "Не удалось выбрать узел ${best.name}: Clash API отказал")
             }
             if (sweepAll) {
-                val message = "✅ Gemini работает: $okCount из $checked · 🚫 $blockedCount · ❔ $unknownCount"
+                val message =
+                    "✅ Gemini работает: $okCount из $checked · 🚫 $blockedCount · ❔ $unknownCount"
                 updateNotification(nodeStatusText(message))
                 toast(message)
             }
@@ -878,9 +1031,174 @@ class GeminiScanner(
             aliveCount = scanTotal,
             checked = checked,
             closedCountries = closedCountries,
-            probeBlocked = probeFailures >= MAX_PROBE_FAILURES || (checked > 0 && probeFailures == checked),
+            probeBlocked = probeFailures >= MAX_PROBE_FAILURES ||
+                (checked > 0 && probeFailures == checked),
             nothingToCheck = false,
             probeError = lastError
+        )
+    }
+
+    /**
+     * Параллельный проход по узлам: каждый воркер закреплён за своим [ProbeSlot].
+     *
+     * [workItems] уже отсортирован по задержке, поэтому минимальный индекс = самый
+     * быстрый рабочий узел. В обычном скане (`!sweepAll`) первый `OK` поднимает
+     * `winnerFound`, и остальные воркеры больше не берут новые узлы; серия неудач
+     * подряд ограничена [failureLimit]. Рабочий селектор `proxy` переключается один
+     * раз — после завершения или остановки пула, в потоке `WORKER_SCAN`.
+     */
+    private fun scanNodesInParallel(
+        workItems: List<Pair<GeminiRegionPicker.Candidate, Int>>,
+        scanTotal: Int,
+        probeLimit: Int,
+        deadlineMs: Long,
+        sweepAll: Boolean,
+        failureLimit: Int,
+        slots: List<ProbeSlot>
+    ) {
+        val nextIndex = AtomicInteger(0)
+        val checked = AtomicInteger(0)
+        val okCount = AtomicInteger(0)
+        val blockedCount = AtomicInteger(0)
+        val unknownCount = AtomicInteger(0)
+        val consecutiveFailures = AtomicInteger(0)
+        val closedCountries: MutableSet<String> = ConcurrentHashMap.newKeySet()
+        val lastError = AtomicReference<String?>(null)
+        // Обычный скан: первый рабочий узел останавливает остальные слоты.
+        val winnerFound = AtomicBoolean(false)
+        val bestLock = Any()
+        var best: BestNode? = null
+
+        // Локальная функция, а не лямбда: пробы выходят из цикла обычным `return`.
+        fun probeWorker(slot: ProbeSlot) {
+            while (true) {
+                if (isCancelled() || winnerFound.get()) return
+                if (consecutiveFailures.get() >= failureLimit) return
+                if (!ProbeBudget.canProbe(deadlineMs, System.currentTimeMillis())) return
+                val index = nextIndex.getAndIncrement()
+                if (index >= workItems.size) return
+                val done = checked.incrementAndGet()
+                if (done > probeLimit) return
+                val (candidate, delay) = workItems[index]
+                // Обычный скан: страница уже открылась — перебор гео-URL не нужен.
+                val state = probeNodeState(
+                    candidate.name,
+                    deadlineMs,
+                    fastReturnOnPageOk = !sweepAll,
+                    slot = slot
+                )
+                if (isCancelled()) return
+                if (!state.determined) {
+                    consecutiveFailures.incrementAndGet()
+                    unknownCount.incrementAndGet()
+                    if (state.error != null) lastError.set(state.error)
+                    AppLog.w(
+                        TAG,
+                        "Узел ${candidate.name}: ни страну, ни страницу Gemini определить " +
+                            "не удалось" + (state.error?.let { " ($it)" } ?: "")
+                    )
+                    TunnelState.scanProgress(done, scanTotal, okCount.get())
+                    if (sweepAll) {
+                        notifySweepProgress(
+                            done,
+                            scanTotal,
+                            okCount.get(),
+                            blockedCount.get(),
+                            unknownCount.get()
+                        )
+                    }
+                    continue
+                }
+                consecutiveFailures.set(0)
+                when (state.status) {
+                    GeminiRegions.Status.OK -> {
+                        okCount.incrementAndGet()
+                        synchronized(bestLock) {
+                            val current = best
+                            if (current == null || index < current.index) {
+                                best = BestNode(
+                                    index = index,
+                                    name = candidate.name,
+                                    country = state.country,
+                                    delay = delay,
+                                    pageVerified = state.pageVerified
+                                )
+                            }
+                        }
+                        if (!sweepAll) winnerFound.set(true)
+                    }
+                    GeminiRegions.Status.UNSUPPORTED -> {
+                        blockedCount.incrementAndGet()
+                        closedCountries.add(state.country ?: "?")
+                        AppLog.i(
+                            TAG,
+                            "Узел ${candidate.name} не подходит для Gemini: " +
+                                (state.country ?: "регион закрыт")
+                        )
+                    }
+                    GeminiRegions.Status.UNKNOWN -> unknownCount.incrementAndGet()
+                }
+                TunnelState.scanProgress(done, scanTotal, okCount.get())
+                if (sweepAll) {
+                    notifySweepProgress(
+                        done,
+                        scanTotal,
+                        okCount.get(),
+                        blockedCount.get(),
+                        unknownCount.get()
+                    )
+                }
+            }
+        }
+
+        // Воркеров ровно столько, сколько слотов: два потока никогда не переключают
+        // один и тот же probe-селектор.
+        val workerCount = minOf(slots.size, scanTotal)
+        val pool = Executors.newFixedThreadPool(workerCount) { runnable ->
+            Thread(runnable, PROBE_POOL_THREAD_NAME).apply { isDaemon = true }
+        }
+        for (workerIndex in 0 until workerCount) {
+            val slot = slots[workerIndex]
+            pool.execute { probeWorker(slot) }
+        }
+        // Новые задачи не добавляем, поэтому пул сразу закрывается для приёма задач:
+        // работающие воркеры продолжают свой цикл, а awaitTermination честно вернёт
+        // true, когда все они выйдут (у живого пула он ждал бы до конца бюджета).
+        pool.shutdown()
+
+        // Ждём короткими шагами: «Стоп скан» и остановка VPN должны обрывать все слоты.
+        var interrupted = false
+        while (true) {
+            try {
+                if (pool.awaitTermination(PROBE_POOL_WAIT_STEP_MS, TimeUnit.MILLISECONDS)) break
+            } catch (_: InterruptedException) {
+                interrupted = true
+                break
+            }
+            if (isCancelled() || !ProbeBudget.canProbe(deadlineMs, System.currentTimeMillis())) break
+        }
+        pool.shutdownNow()
+        try {
+            pool.awaitTermination(PROBE_POOL_SHUTDOWN_WAIT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            interrupted = true
+        }
+        // Прерывание не теряем: сервис по флагу потока понимает, что работу оборвали.
+        if (interrupted) Thread.currentThread().interrupt()
+
+        if (isCancelled()) return
+        val winner = synchronized(bestLock) { best }
+        concludeGeminiScan(
+            sweepAll = sweepAll,
+            scanTotal = scanTotal,
+            checked = checked.get(),
+            okCount = okCount.get(),
+            blockedCount = blockedCount.get(),
+            unknownCount = unknownCount.get(),
+            probeFailures = consecutiveFailures.get(),
+            closedCountries = closedCountries,
+            lastError = lastError.get(),
+            best = winner
         )
     }
 

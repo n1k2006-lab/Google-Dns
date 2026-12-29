@@ -2973,6 +2973,105 @@ assert 'android:dataExtractionRules="@xml/data_extraction_rules"' in manifest_co
 assert 'android:allowBackup="false"' in manifest_code, \
     "allowBackup=false нужен для старых версий Android"
 
+# --- Часть 14: параллельный скан Gemini на четырёх probe-слотах ---
+# Скан проверяет 3–4 узла одновременно. Для этого конфиг держит столько же независимых
+# пар «selector + локальный http-вход» на портах 2080..2083: два воркера никогда не
+# переключают один `probe` друг у друга, а пробы не стоят в одной очереди.
+assert "const val PROBE_SLOT_COUNT = 4" in parser_code, \
+    "Слотов проб должно быть 4: скан ускоряется в 3–4 раза"
+for helper in (
+    "fun probeOutboundTag(slotIndex: Int): String",
+    "fun probeInboundTag(slotIndex: Int): String",
+    "fun probeProxyPort(slotIndex: Int): Int",
+):
+    assert helper in parser_code, f"SubscriptionParser: нет {helper}"
+assert parser_code.count("for (slotIndex in 0 until PROBE_SLOT_COUNT)") >= 4, \
+    "Селекторы, http-входы, DNS- и route-правила обязаны собираться циклом по слотам"
+for expected in (
+    'put("tag", probeOutboundTag(slotIndex))',
+    'put("tag", probeInboundTag(slotIndex))',
+    'put("listen_port", probeProxyPort(slotIndex))',
+    "put(probeInboundTag(slotIndex))",
+    '.put("outbound", probeOutboundTag(slotIndex))',
+):
+    assert expected in parser_code, f"Слоты проб: нет {expected}"
+assert parser_code.count('put("type", "http")') == 1, \
+    "HTTP-входы слотов собираются одним циклом, а не копипастой"
+# Пароль синхронизируется на всех http-входах: иначе проба на 2081..2083 получает 407.
+assert "private fun applyLocalProxyPassword(" in parser_code and \
+    'if (inbound.optString("type") != "http") continue' in parser_code and \
+    "return if (changed) root.toString() else configJson" in parser_code, \
+    "ensureLocalProxyPassword обязан править все http-входы и не пересобирать конфиг зря"
+
+# Кэш конфига обязан пересобраться: в старом файле один слот и один порт.
+assert 'const val CACHE_FILE_NAME = "singbox_config_v14.json"' in service, \
+    "Кэш конфига должен быть пересобран под четыре слота (v14)"
+legacy_cache_name = "singbox_config_" + "v13.json"
+assert f'private const val LEGACY_CACHE_FILE_NAME = "{legacy_cache_name}"' in service, \
+    "Нет константы старого имени кэша — его нечем удалять"
+assert service.count(legacy_cache_name) == 1, \
+    "Старое имя кэша должно встречаться только в константе для удаления"
+assert service.count("deleteLegacyCacheFile()") >= 2, \
+    "Старый кэш удаляется при старте и при записи нового"
+for checked_path in (
+    "app/src/main/java/com/example/googleautotunnel/SubscriptionParser.kt",
+    "app/src/test/java/com/example/googleautotunnel/SubscriptionParserTest.kt",
+    "app/src/test/java/com/example/googleautotunnel/GeminiScannerTest.kt",
+):
+    assert legacy_cache_name not in read_text(checked_path), \
+        f"Старое имя кэша осталось в {checked_path}"
+
+# Сканер: слот протаскивается в пробу, параллельный проход держит поток за слотом.
+assert "data class ProbeSlot(val outboundTag: String, val proxyPort: Int)" in \
+    gemini_scanner_code, "Нет модели ProbeSlot"
+assert "val DEFAULT_PROBE_SLOT = ProbeSlot(" in gemini_scanner_code, \
+    "Нет слота по умолчанию для одиночных операций"
+assert "fun availableProbeSlots(proxies: JSONObject): List<ProbeSlot>" in \
+    gemini_scanner_code, "Нет проверки доступных слотов по Clash API"
+assert "slot: ProbeSlot = DEFAULT_PROBE_SLOT" in gemini_scanner_code, \
+    "Слот должен быть необязательным параметром проб"
+assert "clashApi.selectProxy(slot.outboundTag, node)" in gemini_scanner_code and \
+    "proxyPort = slot.proxyPort" in gemini_scanner_code, \
+    "Проба обязана переключать селектор слота и идти на его порт"
+assert "val slots = availableProbeSlots(proxies).ifEmpty { listOf(DEFAULT_PROBE_SLOT) }" in \
+    gemini_scanner_code, \
+    "Скан обязан брать слоты из Clash API, а без них — падать на слот 0"
+assert "if (slots.size > 1 && scanTotal > 1)" in gemini_scanner_code, \
+    "Один слот или один узел — последовательный проход без пула"
+assert "Executors.newFixedThreadPool(workerCount)" in gemini_scanner_code and \
+    "isDaemon = true" in gemini_scanner_code and \
+    "val index = nextIndex.getAndIncrement()" in gemini_scanner_code, \
+    "Параллельный скан: пул daemon-потоков и AtomicInteger-раздача узлов"
+for counter in ("AtomicBoolean(false)", "AtomicReference<String?>(null)",
+                "ConcurrentHashMap.newKeySet()", "synchronized(bestLock)"):
+    assert counter in gemini_scanner_code, f"Параллельный скан: нет {counter}"
+assert "pool.awaitTermination(PROBE_POOL_WAIT_STEP_MS, TimeUnit.MILLISECONDS)" in \
+    gemini_scanner_code and "pool.shutdownNow()" in gemini_scanner_code and \
+    "if (interrupted) Thread.currentThread().interrupt()" in gemini_scanner_code, \
+    "«Стоп скан» и остановка VPN обязаны обрывать все слоты"
+assert "pool.shutdown()" in gemini_scanner_code, \
+    "Пул закрывается для новых задач: иначе awaitTermination ждёт до конца бюджета"
+assert "val switched = clashApi.currentSelectedNode() == best.name || selectNode(best.name)" in \
+    gemini_scanner_code, \
+    "Рабочий селектор переключается один раз и с проверкой Boolean"
+assert "fastReturnOnPageOk = !sweepAll" in gemini_scanner_code, \
+    "Обычный скан должен оставаться быстрым (fastReturnOnPageOk)"
+
+for expected in (
+    "fun buildsFourProbeSlotsWithOwnPortsAndRoutes(",
+    "fun ensureLocalProxyPasswordUpdatesEveryProbeInbound(",
+):
+    assert expected in parser_test_code, f"SubscriptionParserTest: нет {expected}"
+scanner_test_code = read_text(
+    "app/src/test/java/com/example/googleautotunnel/GeminiScannerTest.kt"
+)
+for expected in (
+    "fun availableProbeSlots_detectsAllFourSlots(",
+    "fun availableProbeSlots_fallsBackToSingleSlotForOldConfig(",
+    "fun availableProbeSlots_returnsEmptyWithoutProbeGroup(",
+):
+    assert expected in scanner_test_code, f"GeminiScannerTest: нет {expected}"
+
 print("OK: вкладки (главная/серверы/настройки), список серверов, режимы, шторка, "
       "Edge-to-Edge, ночная палитра, M3-диалоги, сегментированные настройки, хаптика "
       "и режим «Только Smart DNS» согласованы")

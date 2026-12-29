@@ -77,6 +77,29 @@ object SubscriptionParser {
      */
     const val PROBE_OUTBOUND_TAG = "probe"
 
+    /**
+     * Сколько независимых слотов для проб собирается в конфиге.
+     *
+     * Каждый слот — своя пара «selector + локальный HTTP-вход» на собственном порту
+     * ([probeProxyPort]). Скан Gemini раздаёт слоты воркерам, поэтому несколько узлов
+     * проверяются одновременно, и два потока никогда не переключают один селектор.
+     * Слот `0` — прежние `probe` и `http-in` на [LOCAL_PROXY_PORT]: ими по-прежнему
+     * пользуются [downloadViaLocalProxy], проверка после смены узла, «доверенный узел»
+     * и health-watch.
+     */
+    const val PROBE_SLOT_COUNT = 4
+
+    /** Тег probe-селектора слота: `probe`, `probe-1`, `probe-2`, … */
+    fun probeOutboundTag(slotIndex: Int): String =
+        if (slotIndex == 0) PROBE_OUTBOUND_TAG else "$PROBE_OUTBOUND_TAG-$slotIndex"
+
+    /** Тег локального HTTP-входа слота: `http-in`, `http-in-1`, `http-in-2`, … */
+    fun probeInboundTag(slotIndex: Int): String =
+        if (slotIndex == 0) "http-in" else "http-in-$slotIndex"
+
+    /** Порт локального HTTP-входа слота: 2080, 2081, 2082, … */
+    fun probeProxyPort(slotIndex: Int): Int = LOCAL_PROXY_PORT + slotIndex
+
     private const val VLESS_SCHEME = "vless://"
     private const val TROJAN_SCHEME = "trojan://"
     private const val SS_SCHEME = "ss://"
@@ -390,19 +413,25 @@ object SubscriptionParser {
             put("default", "auto")
         }
 
-        // Отдельный селектор для проб: http-in смотрит только сюда, поэтому переключение
-        // узла при проверке (Clash API /proxies/probe) не трогает рабочий `proxy`.
-        val probeOutbounds = JSONArray().apply {
-            put("auto")
-            for (i in 0 until nodeTags.length()) {
-                put(nodeTags.getString(i))
+        // Селекторы проб: у каждого слота свой собственный selector, поэтому параллельные
+        // воркеры скана не переключают узел друг у друга. Рабочий `proxy` они не трогают.
+        val probeSelectors = JSONArray().apply {
+            for (slotIndex in 0 until PROBE_SLOT_COUNT) {
+                val slotOutbounds = JSONArray().apply {
+                    put("auto")
+                    for (i in 0 until nodeTags.length()) {
+                        put(nodeTags.getString(i))
+                    }
+                }
+                put(
+                    JSONObject().apply {
+                        put("type", "selector")
+                        put("tag", probeOutboundTag(slotIndex))
+                        put("outbounds", slotOutbounds)
+                        put("default", "auto")
+                    }
+                )
             }
-        }
-        val probeSelector = JSONObject().apply {
-            put("type", "selector")
-            put("tag", PROBE_OUTBOUND_TAG)
-            put("outbounds", probeOutbounds)
-            put("default", "auto")
         }
 
         val urltest = JSONObject().apply {
@@ -424,7 +453,9 @@ object SubscriptionParser {
         val finalOutbounds = JSONArray().apply {
             put(selector)
             put(urltest)
-            put(probeSelector)
+            for (i in 0 until probeSelectors.length()) {
+                put(probeSelectors.getJSONObject(i))
+            }
             for (i in 0 until outbounds.length()) {
                 put(outbounds.getJSONObject(i))
             }
@@ -472,17 +503,24 @@ object SubscriptionParser {
                     )
                 })
                 put("rules", JSONArray().apply {
-                    // Все DNS-запросы (в том числе от локального `http-in`, через который
-                    // сканер пробует узел в селекторе `probe`) резолвятся напрямую сервером
+                    // Все DNS-запросы (в том числе от локальных `http-in*`, через которые
+                    // сканер пробует узел в селекторах `probe*`) резолвятся напрямую сервером
                     // `local`. Иначе имя gemini.google.com резолвилось бы сервером `remote`
                     // с `detour: proxy`, то есть через рабочий узел: пока он мёртв, проба
                     // живого узла в `probe` ждала бы DNS от мёртвого `proxy`.
                     put(JSONObject().put("outbound", "any").put("server", "local"))
-                    // Явная страховка для входящего http-in: останется верной, даже если
+                    // Явная страховка для входящих http-in*: останется верной, даже если
                     // общее правило выше когда-нибудь поменяют.
                     put(
                         JSONObject()
-                            .put("inbound", JSONArray().put("http-in"))
+                            .put(
+                                "inbound",
+                                JSONArray().apply {
+                                    for (slotIndex in 0 until PROBE_SLOT_COUNT) {
+                                        put(probeInboundTag(slotIndex))
+                                    }
+                                }
+                            )
                             .put("server", "local")
                     )
                 })
@@ -501,32 +539,39 @@ object SubscriptionParser {
                     put("stack", "gvisor")
                     put("sniff", true)
                 })
-                put(JSONObject().apply {
-                    put("type", "http")
-                    put("tag", "http-in")
-                    put("listen", "127.0.0.1")
-                    put("listen_port", LOCAL_PROXY_PORT)
-                    if (httpProxyPassword.isNotEmpty()) {
-                        put("users", JSONArray().apply {
-                            put(JSONObject().apply {
-                                put("username", LOCAL_PROXY_USER)
-                                put("password", httpProxyPassword)
+                // Локальные HTTP-входы слотов проб: каждый на своём порту (2080..2083),
+                // чтобы параллельные пробы скана не стояли в очереди друг за другом.
+                for (slotIndex in 0 until PROBE_SLOT_COUNT) {
+                    put(JSONObject().apply {
+                        put("type", "http")
+                        put("tag", probeInboundTag(slotIndex))
+                        put("listen", "127.0.0.1")
+                        put("listen_port", probeProxyPort(slotIndex))
+                        if (httpProxyPassword.isNotEmpty()) {
+                            put("users", JSONArray().apply {
+                                put(JSONObject().apply {
+                                    put("username", LOCAL_PROXY_USER)
+                                    put("password", httpProxyPassword)
+                                })
                             })
-                        })
-                    }
-                })
+                        }
+                    })
+                }
             })
             put("outbounds", finalOutbounds)
             put("route", JSONObject().apply {
                 put("rules", JSONArray().apply {
                     put(JSONObject().put("protocol", "dns").put("outbound", "dns-out"))
-                    // Локальный прокси (пробы скана) ходит строго через probe: рабочий
-                    // селектор `proxy` при этом не меняется и соединения не рвутся.
-                    put(
-                        JSONObject()
-                            .put("inbound", JSONArray().put("http-in"))
-                            .put("outbound", PROBE_OUTBOUND_TAG)
-                    )
+                    // Локальный прокси слота (пробы скана) ходит строго через свой probe-
+                    // селектор: рабочий `proxy` при этом не меняется и соединения не рвутся,
+                    // а два воркера не переключают один селектор друг у друга.
+                    for (slotIndex in 0 until PROBE_SLOT_COUNT) {
+                        put(
+                            JSONObject()
+                                .put("inbound", JSONArray().put(probeInboundTag(slotIndex)))
+                                .put("outbound", probeOutboundTag(slotIndex))
+                        )
+                    }
                     // Локальные подсети — мимо туннеля: критично для Split Tunneling EXCLUDE,
                     // иначе запросы к 192.168.x.x/10.x.x.x заворачивались бы в VPN.
                     put(JSONObject().put("ip_is_private", true).put("outbound", "direct"))
@@ -553,19 +598,43 @@ object SubscriptionParser {
     }
 
     /**
-     * Приводит `users` локального `http-in` к актуальному паролю из настроек.
+     * Приводит `users` **всех** локальных HTTP-входов (`http-in`, `http-in-1`, …)
+     * к актуальному паролю из настроек.
      *
      * Возвращает **тот же** объект строки, если менять нечего: сервис по этой проверке
-     * понимает, что кэш конфига не нужно переписывать.
+     * понимает, что кэш конфига не нужно переписывать. Расхождение хотя бы на одном
+     * входе даёт `HTTP 407` для пробы, которая пришла именно на его порт, поэтому
+     * слоты правятся все сразу, а не только первый.
      */
     fun ensureLocalProxyPassword(configJson: String, password: String): String {
-        val inbound = httpInboundOf(configJson) ?: return configJson
+        val root = try {
+            JSONObject(configJson)
+        } catch (_: Exception) {
+            return configJson
+        }
+        val inbounds = root.optJSONArray("inbounds") ?: return configJson
+        var changed = false
+        for (index in 0 until inbounds.length()) {
+            val inbound = inbounds.optJSONObject(index) ?: continue
+            if (inbound.optString("type") != "http") continue
+            if (applyLocalProxyPassword(inbound, password)) changed = true
+        }
+        // Ничего не менялось — возвращаем исходную ссылку, а не пересобранный JSON.
+        return if (changed) root.toString() else configJson
+    }
+
+    /**
+     * Синхронизирует `users` одного HTTP-входа.
+     *
+     * @return `true`, если блок пришлось изменить (значит, конфиг надо переписать).
+     */
+    private fun applyLocalProxyPassword(inbound: JSONObject, password: String): Boolean {
         val current = inbound.optJSONArray("users")
         if (password.isEmpty()) {
             // Пустой пароль = прокси без авторизации: блок users не нужен.
-            if (current == null) return configJson
+            if (current == null) return false
             inbound.remove("users")
-            return configJsonWith(configJson, inbound)
+            return true
         }
         if (current != null && current.length() == 1) {
             val user = current.optJSONObject(0)
@@ -573,7 +642,7 @@ object SubscriptionParser {
                 user.optString("username", "") == LOCAL_PROXY_USER &&
                 user.optString("password", "") == password
             ) {
-                return configJson
+                return false
             }
         }
         inbound.put(
@@ -584,10 +653,10 @@ object SubscriptionParser {
                     .put("password", password)
             )
         )
-        return configJsonWith(configJson, inbound)
+        return true
     }
 
-    /** Inbound `http-in` из конфига: по типу `http`, а не по позиции в массиве. */
+    /** Первый inbound `http*` из конфига: по типу `http`, а не по позиции в массиве. */
     private fun httpInboundOf(configJson: String): JSONObject? {
         val root = try {
             JSONObject(configJson)
@@ -600,27 +669,6 @@ object SubscriptionParser {
             if (inbound.optString("type") == "http") return inbound
         }
         return null
-    }
-
-    /**
-     * Пересобирает JSON с изменённым inbound. `inbound` — живой объект внутри дерева
-     * `configJson`, поэтому достаточно сериализовать корень заново.
-     */
-    private fun configJsonWith(configJson: String, inbound: JSONObject): String {
-        val root = try {
-            JSONObject(configJson)
-        } catch (_: Exception) {
-            return configJson
-        }
-        val inbounds = root.optJSONArray("inbounds") ?: return configJson
-        for (index in 0 until inbounds.length()) {
-            val candidate = inbounds.optJSONObject(index) ?: continue
-            if (candidate.optString("type") == "http") {
-                inbounds.put(index, inbound)
-                return root.toString()
-            }
-        }
-        return configJson
     }
 
     /**

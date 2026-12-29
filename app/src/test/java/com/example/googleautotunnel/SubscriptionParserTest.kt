@@ -1904,4 +1904,129 @@ class SubscriptionParserTest {
         assertTrue("все DNS-запросы идут напрямую сервером local", anyLocal)
         assertTrue("у http-in есть явное правило на local", httpInLocal)
     }
+
+    // --- Слоты проб: параллельный скан Gemini ---
+
+    /**
+     * Четыре независимых слота: у каждого свой `probe`-селектор, свой `http`-вход на
+     * порту 2080..2083 и правило «вход → селектор своего слота».
+     *
+     * Без этого параллельный скан не сможет проверять узлы одновременно: воркеры
+     * переключали бы один селектор друг у друга, а пробы стояли бы в одной очереди.
+     */
+    @Test
+    fun buildsFourProbeSlotsWithOwnPortsAndRoutes() {
+        val result = SubscriptionParser.fetchAndBuildConfig(
+            uri("type=tcp&security=tls&sni=example.com"),
+            httpProxyPassword = "s3cret"
+        )
+        val root = JSONObject(result.configJson)
+
+        val expectedTags = (0 until SubscriptionParser.PROBE_SLOT_COUNT)
+            .map { SubscriptionParser.probeOutboundTag(it) }
+        val expectedInbounds = (0 until SubscriptionParser.PROBE_SLOT_COUNT)
+            .map { SubscriptionParser.probeInboundTag(it) }
+        val expectedPorts = (0 until SubscriptionParser.PROBE_SLOT_COUNT)
+            .map { SubscriptionParser.probeProxyPort(it) }
+        assertEquals(listOf("probe", "probe-1", "probe-2", "probe-3"), expectedTags)
+        assertEquals(listOf("http-in", "http-in-1", "http-in-2", "http-in-3"), expectedInbounds)
+        assertEquals(listOf(2080, 2081, 2082, 2083), expectedPorts)
+
+        // Селекторы слотов: каждый содержит auto и все узлы, default = auto.
+        val outbounds = root.getJSONArray("outbounds")
+        val selectors = ArrayList<JSONObject>()
+        for (i in 0 until outbounds.length()) {
+            val outbound = outbounds.getJSONObject(i)
+            if (outbound.optString("type") == "selector") selectors.add(outbound)
+        }
+        assertEquals("proxy + 4 слота проб", 1 + SubscriptionParser.PROBE_SLOT_COUNT, selectors.size)
+        assertEquals("proxy", selectors.first().getString("tag"))
+        assertEquals(expectedTags, selectors.drop(1).map { it.getString("tag") })
+        for (selector in selectors.drop(1)) {
+            assertEquals("auto", selector.getString("default"))
+            val group = selector.getJSONArray("outbounds")
+            assertEquals("auto", group.getString(0))
+            assertEquals(result.nodeTags, (1 until group.length()).map { group.getString(it) })
+        }
+
+        // HTTP-входы: порты 2080..2083 с одинаковым паролем.
+        val inbounds = root.getJSONArray("inbounds")
+        val httpInbounds = ArrayList<JSONObject>()
+        for (i in 0 until inbounds.length()) {
+            val inbound = inbounds.getJSONObject(i)
+            if (inbound.optString("type") == "http") httpInbounds.add(inbound)
+        }
+        assertEquals(expectedInbounds, httpInbounds.map { it.getString("tag") })
+        assertEquals(expectedPorts, httpInbounds.map { it.getInt("listen_port") })
+        for (inbound in httpInbounds) {
+            assertEquals("127.0.0.1", inbound.getString("listen"))
+            val user = inbound.getJSONArray("users").getJSONObject(0)
+            assertEquals(SubscriptionParser.LOCAL_PROXY_USER, user.getString("username"))
+            assertEquals("s3cret", user.getString("password"))
+        }
+
+        // DNS: все входы слотов резолвятся напрямую сервером local.
+        val dnsRules = root.getJSONObject("dns").getJSONArray("rules")
+        val localInbounds = linkedSetOf<String>()
+        for (i in 0 until dnsRules.length()) {
+            val rule = dnsRules.getJSONObject(i)
+            if (rule.optString("server") != "local") continue
+            val inbound = rule.optJSONArray("inbound") ?: continue
+            for (j in 0 until inbound.length()) localInbounds.add(inbound.getString(j))
+        }
+        assertEquals(expectedInbounds.toSet(), localInbounds)
+
+        // Маршрут: вход слота ходит строго через селектор этого же слота.
+        val routeRules = root.getJSONObject("route").getJSONArray("rules")
+        val routes = HashMap<String, String>()
+        for (i in 0 until routeRules.length()) {
+            val rule = routeRules.getJSONObject(i)
+            val inbound = rule.optJSONArray("inbound") ?: continue
+            if (inbound.length() != 1) continue
+            routes[inbound.getString(0)] = rule.getString("outbound")
+        }
+        for (slotIndex in 0 until SubscriptionParser.PROBE_SLOT_COUNT) {
+            assertEquals(
+                SubscriptionParser.probeOutboundTag(slotIndex),
+                routes[SubscriptionParser.probeInboundTag(slotIndex)]
+            )
+        }
+    }
+
+    /**
+     * Пароль синхронизируется на **всех** HTTP-входах: проба, пришедшая на 2081,
+     * иначе получила бы `HTTP 407`, хотя на 2080 всё работает.
+     */
+    @Test
+    fun ensureLocalProxyPasswordUpdatesEveryProbeInbound() {
+        val stale = SubscriptionParser.fetchAndBuildConfig(
+            uri("type=tcp&security=tls&sni=example.com"),
+            httpProxyPassword = "old-pass"
+        ).configJson
+        assertEquals("old-pass", SubscriptionParser.localProxyPasswordOf(stale))
+
+        val patched = SubscriptionParser.ensureLocalProxyPassword(stale, "new-pass")
+        assertNotEquals("пароль изменился — конфиг должен быть пересобран", stale, patched)
+
+        val inbounds = JSONObject(patched).getJSONArray("inbounds")
+        var httpCount = 0
+        for (i in 0 until inbounds.length()) {
+            val inbound = inbounds.getJSONObject(i)
+            if (inbound.optString("type") != "http") continue
+            httpCount++
+            assertEquals(
+                "слот ${inbound.getString("tag")} должен получить новый пароль",
+                "new-pass",
+                inbound.getJSONArray("users").getJSONObject(0).getString("password")
+            )
+        }
+        assertEquals(SubscriptionParser.PROBE_SLOT_COUNT, httpCount)
+        assertEquals("new-pass", SubscriptionParser.localProxyPasswordOf(patched))
+
+        // Идемпотентность: когда пароли уже совпадают, возвращается исходная ссылка.
+        assertTrue(
+            "совпадающие пароли не должны пересобирать конфиг",
+            patched === SubscriptionParser.ensureLocalProxyPassword(patched, "new-pass")
+        )
+    }
 }

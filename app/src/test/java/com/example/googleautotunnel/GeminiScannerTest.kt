@@ -189,4 +189,71 @@ class GeminiScannerTest {
             )
         )
     }
+
+    // --- Слоты параллельных проб ---
+
+    /**
+     * Новый конфиг: в Clash API есть все четыре `probe`-селектора, значит пробы можно
+     * развести по четырём портам 2080..2083.
+     */
+    @Test
+    fun availableProbeSlots_detectsAllFourSlots() {
+        val proxies = JSONObject(
+            """
+            {
+              "proxy": {"type":"Selector","all":["auto","DE-a1b2c3d4"]},
+              "auto": {"type":"URLTest"},
+              "probe": {"type":"Selector","all":["auto","DE-a1b2c3d4"]},
+              "probe-1": {"type":"Selector","all":["auto","DE-a1b2c3d4"]},
+              "probe-2": {"type":"Selector","all":["auto","DE-a1b2c3d4"]},
+              "probe-3": {"type":"Selector","all":["auto","DE-a1b2c3d4"]},
+              "DE-a1b2c3d4": {"history":[]}
+            }
+            """.trimIndent()
+        )
+
+        val slots = GeminiScanner.availableProbeSlots(proxies)
+
+        assertEquals(SubscriptionParser.PROBE_SLOT_COUNT, slots.size)
+        assertEquals(
+            listOf("probe", "probe-1", "probe-2", "probe-3"),
+            slots.map { it.outboundTag }
+        )
+        assertEquals(listOf(2080, 2081, 2082, 2083), slots.map { it.proxyPort })
+        // Слот 0 — те же `probe`/`http-in`, которыми пользуются одиночные пробы.
+        assertEquals(DEFAULT_PROBE_SLOT, slots.first())
+    }
+
+    /**
+     * Старый кэш конфига: в нём только один `probe`. Порты 2081..2083 закрыты, поэтому
+     * сканер обязан видеть один слот, а не пытаться достучаться до остальных.
+     */
+    @Test
+    fun availableProbeSlots_fallsBackToSingleSlotForOldConfig() {
+        val proxies = JSONObject(
+            """
+            {
+              "proxy": {"type":"Selector","all":["auto","DE-a1b2c3d4"]},
+              "probe": {"type":"Selector","all":["auto","DE-a1b2c3d4"]}
+            }
+            """.trimIndent()
+        )
+
+        val slots = GeminiScanner.availableProbeSlots(proxies)
+
+        assertEquals(1, slots.size)
+        assertEquals(DEFAULT_PROBE_SLOT, slots.single())
+        assertEquals(SubscriptionParser.LOCAL_PROXY_PORT, slots.single().proxyPort)
+    }
+
+    /** Конфиг без probe-групп (например, Smart DNS): слотов нет вовсе. */
+    @Test
+    fun availableProbeSlots_returnsEmptyWithoutProbeGroup() {
+        assertTrue(GeminiScanner.availableProbeSlots(JSONObject("{}")).isEmpty())
+        assertTrue(
+            GeminiScanner.availableProbeSlots(
+                JSONObject("""{"proxy":{"type":"Selector","all":["auto"]}}""")
+            ).isEmpty()
+        )
+    }
 }
