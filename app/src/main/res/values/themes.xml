@@ -33,4 +33,16 @@
         <item name="colorSurfaceContainerLow">@color/glass_surface_container_low</item>
         <item name="colorOutlineVariant">@color/glass_outline</item>
     </style>
+
+    <!-- Окно режима «Обои»: обои рабочего стола за стеклом.
+         `windowShowWallpaper` просит SystemUI вывести слой обоев под окном, а
+         прозрачный `windowBackground` не перекрывает его. Здесь намеренно НЕТ
+         `android:windowIsTranslucent`: этот флаг сломал бы `adjustResize` (клавиатура)
+         и анимации окна в режимах «Выкл»/«Градиент». Полупрозрачность же Activity
+         включается в MainActivity через `window.setFormat(PixelFormat.TRANSLUCENT)`
+         и `setTranslucent(true)` — но только пока выбран этот режим. -->
+    <style name="ThemeOverlay.GoogleAutoTunnel.Wallpaper" parent="">
+        <item name="android:windowShowWallpaper">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+    </style>
 </resources>

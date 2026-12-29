@@ -145,6 +145,12 @@ class HomeFragment : Fragment(), TabScrollable {
             refreshSetupCard()
         }
 
+        // Стеклянные блики — только в режимах «Стекло»: в «Выкл» вид остаётся прежним.
+        if (isGlassUiEnabled()) {
+            GlassSurfaceDrawables.attachGlassHighlight(binding.vpnToggleCard)
+            GlassSurfaceDrawables.attachGlassHighlight(binding.connectionCard)
+        }
+
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 TunnelState.state.collect { render(it) }
@@ -181,6 +187,10 @@ class HomeFragment : Fragment(), TabScrollable {
         lastRenderedPhase = null
         currentCardBgColor = null
         currentContentColor = null
+        // Блик живёт в overlay карточки: снимаем его, пока binding ещё доступен.
+        if (_binding != null) {
+            GlassSurfaceDrawables.cancelGlassGlint(binding.vpnToggleCard)
+        }
         _binding = null
     }
 
@@ -310,6 +320,7 @@ class HomeFragment : Fragment(), TabScrollable {
      */
     private fun renderHero(phase: TunnelState.Phase) {
         if (lastRenderedPhase == phase) return
+        val previousPhase = lastRenderedPhase
         val targetBg = ContextCompat.getColor(requireContext(), heroContainerColor(phase))
         val targetContent = ContextCompat.getColor(requireContext(), heroContentColor(phase))
         if (lastRenderedPhase == null) {
@@ -330,8 +341,21 @@ class HomeFragment : Fragment(), TabScrollable {
         }
         binding.vpnProgress.isVisible = phase == TunnelState.Phase.STARTING
         updatePulse(phase)
+        // Реальный переход в RUNNING (а не холодное открытие экрана) — короткий
+        // диагональный пробег блика по Hero-карточке, только в стеклянных режимах.
+        if (previousPhase != null &&
+            previousPhase != TunnelState.Phase.RUNNING &&
+            phase == TunnelState.Phase.RUNNING &&
+            isGlassUiEnabled()
+        ) {
+            GlassSurfaceDrawables.playGlassGlint(binding.vpnToggleCard)
+        }
         lastRenderedPhase = phase
     }
+
+    /** Включён ли стеклянный режим: блики и анимации света нужны только тогда. */
+    private fun isGlassUiEnabled(): Boolean =
+        GlassMode.isEnabled(Prefs.getGlassMode(requireContext()))
 
     private fun heroContainerColor(phase: TunnelState.Phase): Int = when (phase) {
         TunnelState.Phase.RUNNING -> R.color.state_running_container

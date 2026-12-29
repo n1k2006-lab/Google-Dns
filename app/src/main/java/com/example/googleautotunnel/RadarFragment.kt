@@ -115,6 +115,10 @@ class RadarFragment : Fragment(), TabScrollable {
         binding.radarList.adapter = adapter
         // Скорости обновляются каждые 2 секунды: анимация смены содержимого мигала бы.
         (binding.radarList.itemAnimator as? SimpleItemAnimator)?.supportsChangeAnimations = false
+        // Стеклянные режимы: карточка сводки получает матовый блик и подсветку граней.
+        if (GlassMode.isEnabled(Prefs.getGlassMode(requireContext()))) {
+            GlassSurfaceDrawables.attachGlassHighlight(binding.radarSummaryCard)
+        }
 
         binding.radarSearch.doAfterTextChanged { refreshList() }
 

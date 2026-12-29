@@ -4,12 +4,10 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.PixelFormat
 import android.graphics.drawable.ColorDrawable
-import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.LayerDrawable
 import android.os.Build
 import android.os.Bundle
-import android.view.Gravity
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
@@ -47,15 +45,18 @@ class MainActivity : AppCompatActivity() {
 
         /** Радиус системного размытия обоев в режиме «Обои», dp (Android 12+). */
         private const val BLUR_RADIUS_DP = 26f
-
-        /** Толщина верхней линии нижней навигации в стеклянных режимах, dp. */
-        private const val NAV_LINE_DP = 1f
     }
 
     private lateinit var binding: ActivityMainBinding
 
     /** Живой фон режима «Градиент»: null в остальных режимах и после onDestroy. */
     private var glassBackground: GlassBackgroundDrawable? = null
+
+    /** Стеклянный scrim режима «Обои»: живёт столько же, сколько Activity. */
+    private var wallpaperScrimDrawable: GlassWallpaperScrimDrawable? = null
+
+    /** Android 12+: системный блюр включили/выключили на ходу — scrim подстраивается. */
+    private val glassBlurLiveSync = GlassBlurLiveSync()
 
     /** Системный blur обоев реально включился: от него зависит плотность scrim. */
     private var wallpaperBlurActive = false
@@ -91,6 +92,10 @@ class MainActivity : AppCompatActivity() {
         if (GlassMode.isEnabled(glassMode)) {
             theme.applyStyle(R.style.ThemeOverlay_GoogleAutoTunnel_Glass, true)
         }
+        // Окно готовится до setContentView: в режиме «Обои» Surface обязан быть
+        // полупрозрачным уже на первом кадре, иначе HWUI не очищает буфер и поверх
+        // обоев мерцают «призраки» предыдущих вкладок.
+        prepareGlassWindow(glassMode)
         // Edge-to-Edge: контент уходит под статус-бар и полосу навигации,
         // а отступы расставляет applySystemBarInsets() по реальным инсетам.
         enableEdgeToEdge()
@@ -293,6 +298,46 @@ class MainActivity : AppCompatActivity() {
     // --- Стиль прозрачности «Стекло» ---
 
     /**
+     * Подготовка окна под стиль прозрачности — строго до `setContentView`.
+     *
+     * «Обои»: оверлей темы с `windowShowWallpaper`, прозрачный `windowBackground` и
+     * альфа-формат Surface. `PixelFormat.TRANSLUCENT` — исправление «призраков»:
+     * с OPAQUE-поверхностью HWUI/RenderThread не очищает буфер до прозрачного, и в
+     * кадре остаются мерцающие следы предыдущих вкладок и других окон.
+     *
+     * «Выкл»/«Градиент»: окно обязано быть OPAQUE. После переключения «Обои» →
+     * «Градиент/Выкл» через `recreate()` прозрачность Activity на уровне
+     * ActivityTaskManager снимается явно (`setTranslucent(false)`, Android 11+).
+     */
+    private fun prepareGlassWindow(mode: String) {
+        if (GlassMode.isWallpaper(mode)) {
+            theme.applyStyle(R.style.ThemeOverlay_GoogleAutoTunnel_Wallpaper, true)
+            window.setFormat(PixelFormat.TRANSLUCENT)
+            window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
+            window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            return
+        }
+        window.clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
+        window.setFormat(PixelFormat.OPAQUE)
+        resetActivityTranslucency()
+    }
+
+    /**
+     * Снимает «прозрачность» Activity, оставшуюся от режима «Обои».
+     *
+     * `setTranslucent(false)` доступен с Android 11: без него система продолжала бы
+     * считать Activity прозрачной и после смены режима с `recreate()`.
+     */
+    private fun resetActivityTranslucency() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        try {
+            setTranslucent(false)
+        } catch (_: Exception) {
+            // Прошивка не поддержала вызов: окно всё равно OPAQUE — мерцания не будет.
+        }
+    }
+
+    /**
      * Включает выбранный стиль прозрачности.
      *
      * Режим «Выкл» ничего не меняет: контейнер вкладок и навигация остаются как в
@@ -307,39 +352,83 @@ class MainActivity : AppCompatActivity() {
         }
         binding.fragmentContainer.setBackgroundColor(Color.TRANSPARENT)
         applyGlassBottomNav()
+        // Один коллектор на экран: свечение градиента и тонировка scrim обоев
+        // обновляются по фазе туннеля в обоих стеклянных режимах.
+        observeGlassState()
     }
 
-    /** «Градиент»: свой фон на корне и живое свечение по фазе туннеля. */
+    /** «Градиент»: многослойный фон на корне и живое свечение по фазе туннеля. */
     private fun applyGradientGlass() {
         val background = GlassBackgroundDrawable(
             topColor = ContextCompat.getColor(this, R.color.glass_bg_top),
             bottomColor = ContextCompat.getColor(this, R.color.glass_bg_bottom),
             // Первый показ — без анимации: иначе фон «мигал» бы из пустого цвета.
-            glowColor = ContextCompat.getColor(this, glowColorRes(currentPhase()))
+            initialGlowColor = ContextCompat.getColor(this, glowColorRes(currentPhase())),
+            // Вторичное контр-свечение в правом нижнем углу: глубина «матового стекла».
+            secondaryGlowColor = ContextCompat.getColor(this, R.color.glass_fx_secondary_glow)
         )
         glassBackground = background
         binding.root.background = background
-        observeGlassPhase()
     }
 
     /**
      * «Обои»: рабочий стол за стеклом.
      *
-     * Вместо запрещённого `windowIsTranslucent` (ломает `adjustResize` и анимации окна)
-     * используются `FLAG_SHOW_WALLPAPER` и прозрачный `windowBackground`. На Android 12+
-     * с включённым системным размытием добавляется `FLAG_BLUR_BEHIND`; если размытие
-     * недоступно — scrim плотнее, чтобы мелкий текст читался поверх любых обоев.
+     * `windowIsTranslucent` в теме не используется (ломает `adjustResize` и анимации
+     * окна): полупрозрачность Activity включается `setTranslucent(true)` на Android 11+,
+     * иначе система считает окно непрозрачным (`occludesParent = true`) и вообще не
+     * выводит слой обоев под ним. Формат Surface и флаги окна выставлены раньше —
+     * в [prepareGlassWindow], до `setContentView`.
+     *
+     * Если прошивка или многооконный режим запретили прозрачность, полупрозрачный scrim
+     * на непрозрачном окне дал бы мерцание — тогда честно откатываемся на встроенный
+     * градиент и возвращаем окну `PixelFormat.OPAQUE`.
      */
     private fun applyWallpaperGlass() {
-        window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
-        window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-        wallpaperBlurActive = enableWallpaperBlur()
-        val scrim = if (wallpaperBlurActive) {
-            R.color.glass_scrim_blur
-        } else {
-            R.color.glass_scrim_solid
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val becameTranslucent = runCatching { setTranslucent(true) }.getOrDefault(false)
+            if (!becameTranslucent) {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
+                window.setFormat(PixelFormat.OPAQUE)
+                applyGradientGlass()
+                return
+            }
         }
-        binding.root.setBackgroundColor(ContextCompat.getColor(this, scrim))
+        wallpaperBlurActive = enableWallpaperBlur()
+        applyWallpaperScrim(wallpaperBlurActive)
+        // Android 12+: системный блюр могут включить/выключить на ходу (экономия
+        // батареи, настройки) — плотность scrim подстраивается без перезапуска экрана.
+        glassBlurLiveSync.attach(this) { systemBlurEnabled ->
+            val active = if (systemBlurEnabled) enableWallpaperBlur() else disableWallpaperBlur()
+            val nextScrim = ContextCompat.getColor(
+                this,
+                if (active) R.color.glass_scrim_blur else R.color.glass_scrim_solid
+            )
+            wallpaperScrimDrawable?.setScrimColor(nextScrim)
+        }
+    }
+
+    /**
+     * Мягкий scrim поверх обоев: плотность зависит от доступности системного блюра,
+     * верхняя кромка подсвечивается цветом фазы туннеля (тонировка, не отдельный View).
+     */
+    private fun applyWallpaperScrim(blurActive: Boolean) {
+        val scrimColor = ContextCompat.getColor(
+            this,
+            if (blurActive) R.color.glass_scrim_blur else R.color.glass_scrim_solid
+        )
+        val initialPhase = TunnelState.effectivePhase(
+            TunnelState.state.value,
+            serviceRunning = TunnelVpnService.isRunning
+        )
+        val scrimDrawable = GlassWallpaperScrimDrawable(
+            initialScrimColor = scrimColor,
+            initialTintColor = wallpaperTintForPhase(initialPhase)
+        ).apply {
+            setBreathing(initialPhase == TunnelState.Phase.STARTING)
+        }
+        wallpaperScrimDrawable = scrimDrawable
+        binding.root.background = scrimDrawable
     }
 
     /**
@@ -354,28 +443,34 @@ class MainActivity : AppCompatActivity() {
             val blurPx = (BLUR_RADIUS_DP * resources.displayMetrics.density).roundToInt()
             window.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
             window.attributes = window.attributes.apply { blurBehindRadius = blurPx }
+            // На части прошивок обои сквозь прозрачный windowBackground размывает
+            // именно backgroundBlurRadius, а не blurBehindRadius: ставим оба.
+            runCatching { window.setBackgroundBlurRadius(blurPx) }
             true
         } catch (_: Exception) {
             false
         }
     }
 
-    /** Полупрозрачная подложка нижней навигации с тонкой верхней линией стекла. */
+    /** Снимает системное размытие обоев: флаг и радиусы обнуляются. */
+    @Suppress("DEPRECATION")
+    private fun disableWallpaperBlur(): Boolean {
+        window.clearFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching {
+                window.attributes = window.attributes.apply { blurBehindRadius = 0 }
+                window.setBackgroundBlurRadius(0)
+            }
+        }
+        return false
+    }
+
+    /**
+     * Полупрозрачная подложка нижней навигации: матовый градиент и светящаяся верхняя
+     * линия. Общая для «Градиента» и «Обоев» — рисует [GlassBottomNavDrawable].
+     */
     private fun applyGlassBottomNav() {
-        val navColor = ContextCompat.getColor(this, R.color.glass_nav_surface)
-        val outline = ContextCompat.getColor(this, R.color.glass_outline)
-        val lineWidth = (NAV_LINE_DP * resources.displayMetrics.density)
-            .roundToInt()
-            .coerceAtLeast(1)
-        val fill = GradientDrawable().apply { setColor(navColor) }
-        val topLine = GradientDrawable().apply {
-            setColor(outline)
-            setSize(0, lineWidth)
-        }
-        binding.bottomNav.background = LayerDrawable(arrayOf(fill, topLine)).apply {
-            // Линия стоит сверху и растягивается по всей ширине панели.
-            setLayerGravity(1, Gravity.TOP or Gravity.FILL_HORIZONTAL)
-        }
+        binding.bottomNav.background = GlassSurfaceDrawables.createBottomNavBackground(this)
     }
 
     /** Фаза туннеля с учётом флагов сервиса — как на главной карточке. */
@@ -392,30 +487,54 @@ class MainActivity : AppCompatActivity() {
         TunnelState.Phase.STOPPED -> R.color.glass_glow_stopped
     }
 
-    /** Фон «Градиент» следует за фазой туннеля, пока экран виден. */
-    private fun observeGlassPhase() {
+    /** Тонировка верхней кромки scrim по фазе: работающий / подключающийся / выключенный. */
+    private fun wallpaperTintForPhase(phase: TunnelState.Phase): Int = ContextCompat.getColor(
+        this,
+        when (phase) {
+            TunnelState.Phase.RUNNING -> R.color.glass_fx_wallpaper_tint_running
+            TunnelState.Phase.STARTING -> R.color.glass_fx_wallpaper_tint_starting
+            TunnelState.Phase.STOPPED -> R.color.glass_fx_wallpaper_tint_stopped
+        }
+    )
+
+    /**
+     * Оба стеклянных режима следуют за фазой туннеля, пока экран виден: свечение
+     * градиента и тонировка scrim обоев плавно перекрашиваются, а в фазе STARTING
+     * мягко «дышат».
+     */
+    private fun observeGlassState() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 TunnelState.state.collect { snapshot ->
-                    val background = glassBackground ?: return@collect
                     val phase = TunnelState.effectivePhase(
                         snapshot,
                         serviceRunning = TunnelVpnService.isRunning,
                         serviceReady = TunnelVpnService.isReady
                     )
-                    background.setGlowColor(
-                        ContextCompat.getColor(this@MainActivity, glowColorRes(phase)),
-                        animate = true
-                    )
+                    val connecting = phase == TunnelState.Phase.STARTING
+                    glassBackground?.let { background ->
+                        background.setGlowColor(
+                            ContextCompat.getColor(this@MainActivity, glowColorRes(phase)),
+                            animate = true
+                        )
+                        background.setBreathing(connecting)
+                    }
+                    wallpaperScrimDrawable?.let { scrim ->
+                        scrim.setStatusTintColor(wallpaperTintForPhase(phase), animate = true)
+                        scrim.setBreathing(connecting)
+                    }
                 }
             }
         }
     }
 
     override fun onDestroy() {
-        // Аниматор держит ссылку на Activity: без остановки он жил бы до конца анимации.
+        // Аниматоры держат ссылку на Activity: без остановки жили бы после смерти экрана.
         glassBackground?.stopAnimation()
+        wallpaperScrimDrawable?.stopAnimation()
+        glassBlurLiveSync.detach(this)
         glassBackground = null
+        wallpaperScrimDrawable = null
         super.onDestroy()
     }
 

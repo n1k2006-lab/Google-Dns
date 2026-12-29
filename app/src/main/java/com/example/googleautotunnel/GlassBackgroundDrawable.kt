@@ -1,7 +1,5 @@
 package com.example.googleautotunnel
 
-import android.animation.Animator
-import android.animation.AnimatorListenerAdapter
 import android.animation.ArgbEvaluator
 import android.animation.ValueAnimator
 import android.graphics.Canvas
@@ -14,158 +12,205 @@ import android.graphics.RadialGradient
 import android.graphics.Rect
 import android.graphics.Shader
 import android.graphics.drawable.Drawable
+import android.view.animation.AccelerateDecelerateInterpolator
+import android.view.animation.LinearInterpolator
 import kotlin.math.max
 
 /**
- * Живой фон режима «Градиент» (`GlassMode.GRADIENT`).
+ * Multi-layer ambient background for [GlassMode.GRADIENT].
  *
- * Снизу вверх: вертикальный градиент `topColor → bottomColor` и мягкое радиальное
- * свечение под фазу туннеля (`glass_glow_running` / `_starting` / `_stopped`).
- * Свечение перекрашивается плавно (320 мс, `ArgbEvaluator`) при смене фазы
- * [TunnelState.Phase]; при первом показе цвет ставится мгновенно, чтобы фон не
- * «мигал» из прозрачного состояния.
+ * Compatible with both the 3-arg constructor `(topColor, bottomColor, initialGlowColor)`
+ * and the optional 4th parameter [secondaryGlowColor]:
+ * 1. Vertical base gradient ([topColor] -> [bottomColor]).
+ * 2. Subtle counter-glow in the lower-right corner for frosted-glass depth.
+ * 3. Top radial status glow that smoothly animates on [TunnelState.Phase] changes
+ *    and supports a gentle breathing pulse via [setBreathing] while connecting.
  *
- * Шейдеры пересобираются только в [onBoundsChange] и при смене цвета — в `draw()`
- * нет ни одной аллокации `Paint`/`Shader`, фон не нагружает кадры.
+ * Zero object allocations inside [draw].
  */
 class GlassBackgroundDrawable(
     private val topColor: Int,
     private val bottomColor: Int,
-    glowColor: Int
+    initialGlowColor: Int,
+    private val secondaryGlowColor: Int = Color.TRANSPARENT
 ) : Drawable() {
 
-    companion object {
-        /** Центр свечения по горизонтали — посередине экрана. */
-        private const val GLOW_CENTER_X = 0.5f
+    private val basePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val secondaryPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
-        /** Центр свечения по вертикали — верхняя часть экрана (под статус-баром). */
-        private const val GLOW_CENTER_Y = 0.16f
-
-        /** Радиус свечения относительно большей стороны экрана. */
-        private const val GLOW_RADIUS_FACTOR = 0.65f
-
-        /** Длительность перекраски свечения при смене фазы туннеля. */
-        private const val GLOW_ANIMATION_MS = 320L
-    }
-
-    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-    }
-
-    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-    }
-
-    /** Текущий цвет свечения: во время анимации пересчитывается каждый кадр. */
-    private var glowColor: Int = glowColor
-
+    private var currentGlowColor: Int = initialGlowColor
+    private var targetGlowColor: Int = initialGlowColor
+    private var breathingScale: Float = 1f
     private var glowAnimator: ValueAnimator? = null
+    private var breathingAnimator: ValueAnimator? = null
 
-    private val evaluator = ArgbEvaluator()
+    fun setGlowColor(color: Int, animate: Boolean = true) {
+        if (color == targetGlowColor && glowAnimator == null) return
+        targetGlowColor = color
+        glowAnimator?.cancel()
+        glowAnimator = null
+
+        if (!animate || bounds.isEmpty) {
+            currentGlowColor = color
+            rebuildPrimaryGlowShader(bounds)
+            invalidateSelf()
+            return
+        }
+
+        val startColor = currentGlowColor
+        val animator = ValueAnimator.ofObject(ArgbEvaluator(), startColor, color).apply {
+            duration = GLOW_ANIMATION_MS
+            interpolator = AccelerateDecelerateInterpolator()
+            addUpdateListener { anim ->
+                currentGlowColor = anim.animatedValue as Int
+                rebuildPrimaryGlowShader(bounds)
+                invalidateSelf()
+            }
+        }
+        glowAnimator = animator
+        animator.start()
+    }
+
+    /**
+     * Enables or disables a subtle breathing pulse on the top status glow
+     * (ideal for [TunnelState.Phase.STARTING] while connecting or scanning).
+     */
+    fun setBreathing(enabled: Boolean) {
+        if (!enabled) {
+            if (breathingAnimator != null || breathingScale != 1f) {
+                breathingAnimator?.cancel()
+                breathingAnimator = null
+                breathingScale = 1f
+                rebuildPrimaryGlowShader(bounds)
+                invalidateSelf()
+            }
+            return
+        }
+        if (breathingAnimator?.isRunning == true) return
+
+        val animator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = BREATHING_CYCLE_MS
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.RESTART
+            interpolator = LinearInterpolator()
+            addUpdateListener { anim ->
+                val phase = anim.animatedValue as Float
+                breathingScale = GlassFxMath.breathingScale(phase)
+                rebuildPrimaryGlowShader(bounds)
+                invalidateSelf()
+            }
+        }
+        breathingAnimator = animator
+        animator.start()
+    }
+
+    fun stopAnimation() {
+        glowAnimator?.cancel()
+        glowAnimator = null
+        breathingAnimator?.cancel()
+        breathingAnimator = null
+        breathingScale = 1f
+    }
 
     override fun onBoundsChange(bounds: Rect) {
         super.onBoundsChange(bounds)
-        val width = bounds.width().toFloat()
-        val height = bounds.height().toFloat()
-        if (width <= 0f || height <= 0f) {
-            fillPaint.shader = null
+        if (bounds.width() <= 0 || bounds.height() <= 0) {
+            basePaint.shader = null
             glowPaint.shader = null
+            secondaryPaint.shader = null
             return
         }
-        fillPaint.shader = LinearGradient(
+        basePaint.shader = LinearGradient(
             0f,
+            bounds.top.toFloat(),
             0f,
-            0f,
-            height,
+            bounds.bottom.toFloat(),
             topColor,
             bottomColor,
             Shader.TileMode.CLAMP
         )
-        updateGlowShader(width, height)
+        rebuildPrimaryGlowShader(bounds)
+        rebuildSecondaryGlowShader(bounds)
     }
 
-    /**
-     * Перекрашивает свечение: [animate] = `false` ставит цвет сразу (первый показ),
-     * `true` — плавный переход 320 мс.
-     */
-    fun setGlowColor(color: Int, animate: Boolean) {
-        glowAnimator?.cancel()
-        glowAnimator = null
-        if (!animate) {
-            glowColor = color
-            rebuildGlow()
-            invalidateSelf()
-            return
-        }
-        val from = glowColor
-        if (from == color) return
-        val animation = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = GLOW_ANIMATION_MS
-            addUpdateListener { value ->
-                glowColor = evaluator.evaluate(value.animatedFraction, from, color) as Int
-                rebuildGlow()
-                invalidateSelf()
-            }
-        }
-        animation.addListener(object : AnimatorListenerAdapter() {
-            override fun onAnimationEnd(animation: Animator) {
-                if (glowAnimator === animation) glowAnimator = null
-            }
-        })
-        glowAnimator = animation
-        animation.start()
-    }
-
-    /** Останавливает анимацию (вызывается из `MainActivity.onDestroy`). */
-    fun stopAnimation() {
-        glowAnimator?.cancel()
-        glowAnimator = null
-    }
-
-    /** Пересобирает радиальный шейдер под текущие границы и цвет свечения. */
-    private fun rebuildGlow() {
-        val bounds = bounds
-        val width = bounds.width().toFloat()
-        val height = bounds.height().toFloat()
-        if (width <= 0f || height <= 0f) {
+    private fun rebuildPrimaryGlowShader(b: Rect) {
+        val w = b.width().toFloat()
+        val h = b.height().toFloat()
+        if (w <= 0f || h <= 0f) {
             glowPaint.shader = null
             return
         }
-        updateGlowShader(width, height)
+        val effectiveColor = if (breathingScale == 1f) {
+            currentGlowColor
+        } else {
+            GlassFxMath.scaleAlpha(currentGlowColor, breathingScale)
+        }
+        val radius = max(w, h) * PRIMARY_GLOW_RADIUS_FACTOR
+        glowPaint.shader = RadialGradient(
+            b.left + w * 0.5f,
+            b.top + h * 0.15f,
+            radius,
+            effectiveColor,
+            Color.TRANSPARENT,
+            Shader.TileMode.CLAMP
+        )
     }
 
-    private fun updateGlowShader(width: Float, height: Float) {
-        glowPaint.shader = RadialGradient(
-            width * GLOW_CENTER_X,
-            height * GLOW_CENTER_Y,
-            max(width, height) * GLOW_RADIUS_FACTOR,
-            glowColor,
+    private fun rebuildSecondaryGlowShader(b: Rect) {
+        val w = b.width().toFloat()
+        val h = b.height().toFloat()
+        if (w <= 0f || h <= 0f || Color.alpha(secondaryGlowColor) == 0) {
+            secondaryPaint.shader = null
+            return
+        }
+        val radius = max(w, h) * SECONDARY_GLOW_RADIUS_FACTOR
+        secondaryPaint.shader = RadialGradient(
+            b.left + w * 0.88f,
+            b.top + h * 0.82f,
+            radius,
+            secondaryGlowColor,
             Color.TRANSPARENT,
             Shader.TileMode.CLAMP
         )
     }
 
     override fun draw(canvas: Canvas) {
-        val bounds = bounds
         if (bounds.isEmpty) return
-        val fill = fillPaint.shader
-        if (fill != null) canvas.drawRect(bounds, fillPaint)
-        val glow = glowPaint.shader
-        if (glow != null) canvas.drawRect(bounds, glowPaint)
+        if (basePaint.shader != null) {
+            canvas.drawRect(bounds, basePaint)
+        } else {
+            canvas.drawColor(topColor)
+        }
+        if (secondaryPaint.shader != null) {
+            canvas.drawRect(bounds, secondaryPaint)
+        }
+        if (glowPaint.shader != null) {
+            canvas.drawRect(bounds, glowPaint)
+        }
     }
 
     override fun setAlpha(alpha: Int) {
-        fillPaint.alpha = alpha
+        basePaint.alpha = alpha
         glowPaint.alpha = alpha
+        secondaryPaint.alpha = alpha
         invalidateSelf()
     }
 
     override fun setColorFilter(colorFilter: ColorFilter?) {
-        fillPaint.colorFilter = colorFilter
+        basePaint.colorFilter = colorFilter
         glowPaint.colorFilter = colorFilter
+        secondaryPaint.colorFilter = colorFilter
         invalidateSelf()
     }
 
     @Deprecated("Deprecated in Java")
-    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    override fun getOpacity(): Int = PixelFormat.OPAQUE
+
+    companion object {
+        private const val GLOW_ANIMATION_MS = 360L
+        private const val BREATHING_CYCLE_MS = 2_400L
+        private const val PRIMARY_GLOW_RADIUS_FACTOR = 0.68f
+        private const val SECONDARY_GLOW_RADIUS_FACTOR = 0.55f
+    }
 }

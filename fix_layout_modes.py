@@ -48,6 +48,15 @@
 # применение режимов в MainActivity (FLAG_SHOW_WALLPAPER + scrim + blur на Android 12+,
 # без windowIsTranslucent), полупрозрачные Hero-карточку и активные строки списков,
 # чипы «Выкл / Градиент / Обои» в настройках и поле glass_mode в JSON-бэкапе.
+# Часть 17 (фикс рендеринга «Обоев»): Surface окна переводится в PixelFormat.TRANSLUCENT,
+# Activity — в setTranslucent(true) (иначе HWUI не очищает буфер и поверх обоев мерцают
+# «призраки» предыдущих вкладок), при запрете прозрачности — откат на градиент и OPAQUE,
+# в OFF/GRADIENT прозрачность снимается setTranslucent(false).
+# Часть 18: проверяем пакет стеклянных эффектов google_dns_glass_fx_v2 — чистую математику
+# (GlassFxMath + тест), блики карточек через overlay (attachGlassHighlight), одноразовый
+# пробег света при переходе в RUNNING (playGlassGlint), матовую нижнюю навигацию
+# (GlassBottomNavDrawable), живой scrim обоев с тонировкой статуса (GlassWallpaperScrimDrawable)
+# и подписку на системный блюр (GlassBlurLiveSync).
 
 import os
 import re
@@ -3478,15 +3487,29 @@ for attr, color in (("colorSurfaceContainer", "glass_surface_container"),
     assert f'<item name="{attr}">@color/{color}</item>' in themes_xml, \
         f"Оверлей стекла не подменяет {attr} на @color/{color}"
 
-# Живой фон «Градиента»: шейдеры только в onBoundsChange, свечение — 320 мс.
+# Окно «Обоев»: отдельный оверлей темы, по-прежнему без android:windowIsTranslucent
+# (этот флаг ломает adjustResize в «Выкл»/«Градиент»).
+assert 'name="ThemeOverlay.GoogleAutoTunnel.Wallpaper"' in themes_xml, \
+    "Нет оверлея окна для режима «Обои»"
+assert '<item name="android:windowShowWallpaper">true</item>' in themes_xml, \
+    "Оверлей «Обоев» не просит показать системные обои"
+assert '<item name="android:windowBackground">@android:color/transparent</item>' in themes_xml, \
+    "Фон окна «Обоев» должен быть прозрачным"
+
+# Живой фон «Градиента»: шейдеры только в onBoundsChange, свечение — 360 мс
+# (второй слой контр-свечения и «дыхание» в фазе STARTING — из пакета glass_fx_v2).
 for marker in ("class GlassBackgroundDrawable", "LinearGradient(", "RadialGradient(",
                "override fun onBoundsChange(",
-               "fun setGlowColor(color: Int, animate: Boolean)",
-               "fun stopAnimation()", "GLOW_ANIMATION_MS = 320L", "ArgbEvaluator()"):
+               "fun setGlowColor(color: Int, animate: Boolean = true)",
+               "fun setBreathing(enabled: Boolean)",
+               "fun stopAnimation()", "GLOW_ANIMATION_MS = 360L",
+               "BREATHING_CYCLE_MS = 2_400L", "ArgbEvaluator()", "secondaryGlowColor"):
     assert marker in glass_bg_code, f"GlassBackgroundDrawable: нет {marker}"
-assert "width * GLOW_CENTER_X" in glass_bg_code and "height * GLOW_CENTER_Y" in glass_bg_code and \
-    "max(width, height) * GLOW_RADIUS_FACTOR" in glass_bg_code, \
+assert "b.left + w * 0.5f" in glass_bg_code and "b.top + h * 0.15f" in glass_bg_code and \
+    "max(w, h) * PRIMARY_GLOW_RADIUS_FACTOR" in glass_bg_code, \
     "Свечение рисуется сверху по центру с радиусом от большей стороны экрана"
+assert "GlassFxMath.scaleAlpha(currentGlowColor, breathingScale)" in glass_bg_code, \
+    "«Дыхание» свечения считается через GlassFxMath"
 assert "Color.TRANSPARENT" in glass_bg_code, "Свечение обязано растворяться в прозрачность"
 
 # MainActivity: режимы применяются до/после setContentView ровно как задумано.
@@ -3504,6 +3527,8 @@ assert "WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER" in main_code, \
     "Режим «Обои» обязан показывать обои через FLAG_SHOW_WALLPAPER"
 assert "window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))" in main_code, \
     "Фон окна в режиме «Обои» должен быть прозрачным"
+# `android:windowIsTranslucent` в XML запрещён (ломает adjustResize), но прозрачность
+# Activity в режиме «Обои» включается кодом: setTranslucent(true) + PixelFormat.TRANSLUCENT.
 assert "android:windowIsTranslucent" not in main_code, \
     "windowIsTranslucent ломает adjustResize — использовать FLAG_SHOW_WALLPAPER"
 assert "android:windowIsTranslucent" not in main_layout, \
@@ -3514,12 +3539,58 @@ assert "R.color.glass_scrim_blur" in main_code and "R.color.glass_scrim_solid" i
     "Scrim поверх обоев должен зависеть от доступности размытия"
 assert "binding.fragmentContainer.setBackgroundColor(Color.TRANSPARENT)" in main_code, \
     "Контейнер вкладок в стеклянных режимах обязан быть прозрачным"
-assert "R.color.glass_nav_surface" in main_code and "R.color.glass_outline" in main_code and \
-    "LayerDrawable" in main_code, "Нижняя навигация должна стать полупрозрачной с линией стекла"
+assert "GlassSurfaceDrawables.createBottomNavBackground(this)" in main_code and \
+    "LayerDrawable" not in main_code, \
+    "Нижняя навигация рисуется матовым GlassBottomNavDrawable, а не ручным LayerDrawable"
+assert "secondaryGlowColor = ContextCompat.getColor(this, R.color.glass_fx_secondary_glow)" \
+    in main_code, "У градиента нет вторичного контр-свечения"
+assert "applyWallpaperScrim(" in main_code and "GlassWallpaperScrimDrawable(" in main_code, \
+    "В «Обоях» scrim должен быть живым drawable, а не плоским цветом"
+assert "glassBlurLiveSync.attach(this)" in main_code and \
+    "glassBlurLiveSync.detach(this)" in main_code, \
+    "Живая синхронизация системного блюра не подключена"
+assert "disableWallpaperBlur()" in main_code, "Нет снятия системного блюра"
+assert "wallpaperTintForPhase(" in main_code and \
+    "R.color.glass_fx_wallpaper_tint_running" in main_code, \
+    "Тонировка scrim по фазе туннеля не подключена"
+assert "wallpaperScrimDrawable?.stopAnimation()" in main_code, \
+    "Анимация scrim не останавливается в onDestroy"
 assert "repeatOnLifecycle(Lifecycle.State.STARTED)" in main_code and \
-    "background.setGlowColor(" in main_code, "Свечение не следует за фазой туннеля"
+    "background.setGlowColor(" in main_code and "background.setBreathing(connecting)" in main_code, \
+    "Свечение и «дыхание» не следуют за фазой туннеля"
 assert "glassBackground?.stopAnimation()" in main_code, \
     "Анимация фона не останавливается в onDestroy"
+
+# «Призраки» предыдущих вкладок: Surface в «Обоях» обязан быть альфа-формата,
+# а «Выкл»/«Градиент» — строго OPAQUE.
+assert "theme.applyStyle(R.style.ThemeOverlay_GoogleAutoTunnel_Wallpaper, true)" in main_code, \
+    "Оверлей окна «Обоев» не применяется к теме"
+assert "window.setFormat(PixelFormat.TRANSLUCENT)" in main_code, \
+    "Без PixelFormat.TRANSLUCENT HWUI не очищает буфер и оставляет «призраки» вкладок"
+assert "window.setFormat(PixelFormat.OPAQUE)" in main_code, \
+    "В режимах «Выкл»/«Градиент» окно обязано вернуться к OPAQUE"
+assert main_code.index("prepareGlassWindow(glassMode)") < \
+    main_code.index("setContentView(binding.root)"), \
+    "Формат Surface и флаги окна обязаны выставляться до setContentView"
+assert "clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)" in main_code, \
+    "При выходе из «Обоев» флаг показа обоев обязан сниматься"
+assert "setTranslucent(true)" in main_code and "setTranslucent(false)" in main_code, \
+    "Прозрачность Activity включается и снимается через setTranslucent"
+prepare_body = main_code.split("private fun prepareGlassWindow(")[1].split(
+    "private fun applyGlassMode("
+)[0]
+assert "setTranslucent(false)" in prepare_body, \
+    "Выход из «Обоев» должен снимать прозрачность Activity (setTranslucent(false))"
+fallback_body = main_code.split("private fun applyWallpaperGlass(")[1].split(
+    "private fun enableWallpaperBlur("
+)[0]
+assert "val becameTranslucent = runCatching { setTranslucent(true) }.getOrDefault(false)" \
+    in fallback_body, "Результат setTranslucent(true) обязан проверяться"
+assert "becameTranslucent" in fallback_body and "applyGradientGlass()" in fallback_body and \
+    "PixelFormat.OPAQUE" in fallback_body, \
+    "При запрете прозрачности нужен откат на градиент с OPAQUE-окном"
+assert "window.setBackgroundBlurRadius(blurPx)" in main_code, \
+    "На части прошивок обои размывает именно backgroundBlurRadius"
 
 # Настройки: чипы «Выкл/Градиент/Обои», подсказка и JSON-бэкап.
 for view_id in ("glassModeGroup", "chipGlassOff", "chipGlassGradient", "chipGlassWallpaper",
@@ -3570,10 +3641,77 @@ for expected in ("fun defaultIsOff(", "fun recognizesAllThreeModesCaseInsensitiv
                  "fun unknownValuesFallBackToOff(", "fun predicatesMatchNormalizedValue("):
     assert expected in glass_test_code, f"GlassModeTest: нет {expected}"
 
+# --- Часть 18: пакет стеклянных эффектов (блики, блик-пробег, живой scrim, blur-sync) ---
+fx_math_path = f"{BASE}/GlassFxMath.kt"
+fx_surface_path = f"{BASE}/GlassSurfaceDrawables.kt"
+fx_test_path = "app/src/test/java/com/example/googleautotunnel/GlassFxMathTest.kt"
+for path in (fx_math_path, fx_surface_path, fx_test_path):
+    assert os.path.exists(path), f"Нет {path}"
+
+fx_math_code = read_text(fx_math_path)
+fx_surface_code = read_text(fx_surface_path)
+fx_test_code = read_text(fx_test_path)
+fx_values = read_text("app/src/main/res/values/colors_glass_fx.xml")
+fx_night = read_text("app/src/main/res/values-night/colors_glass_fx.xml")
+fx_ids = read_text("app/src/main/res/values/ids_glass_fx.xml")
+
+for marker in ("object GlassFxMath", "fun scaleAlpha(color: Int, factor: Float): Int",
+               "fun breathingScale(", "fun glintTranslateX("):
+    assert marker in fx_math_code, f"GlassFxMath: нет {marker}"
+
+for marker in ("object GlassSurfaceDrawables", "fun attachGlassHighlight(",
+               "fun detachGlassHighlight(", "fun playGlassGlint(", "fun cancelGlassGlint(",
+               "fun createBottomNavBackground(", "class GlassWallpaperScrimDrawable",
+               "class GlassBottomNavDrawable", "class GlassSpecularOverlayDrawable",
+               "class GlassGlintOverlayDrawable", "class GlassBlurLiveSync",
+               "fun setStatusTintColor(", "fun setScrimColor("):
+    assert marker in fx_surface_code, f"GlassSurfaceDrawables: нет {marker}"
+assert "view.overlay.add(drawable)" in fx_surface_code and \
+    "view.overlay.remove(state.drawable)" in fx_surface_code, \
+    "Блики обязаны жить в overlay и сниматься оттуда"
+assert "R.id.tag_glass_highlight_state" in fx_surface_code, \
+    "Идемпотентность блика держится на tag_glass_highlight_state"
+assert "addCrossWindowBlurEnabledListener" in fx_surface_code and \
+    "removeCrossWindowBlurEnabledListener" in fx_surface_code, \
+    "Blur-sync должен подписываться и отписываться от системного блюра"
+
+for color_name in ("glass_fx_sheen_top", "glass_fx_glint", "glass_fx_nav_top",
+                   "glass_fx_nav_divider", "glass_fx_secondary_glow",
+                   "glass_fx_wallpaper_tint_running", "glass_fx_wallpaper_tint_starting",
+                   "glass_fx_wallpaper_tint_stopped"):
+    assert f'name="{color_name}"' in fx_values, f"В colors_glass_fx.xml нет {color_name}"
+    assert f'name="{color_name}"' in fx_night, \
+        f"В values-night/colors_glass_fx.xml нет {color_name}"
+assert 'name="tag_glass_highlight_state"' in fx_ids and \
+    'name="tag_glass_glint_state"' in fx_ids, "Нет id-тегов состояния бликов"
+
+for test_name in ("fun scaleAlpha_preservesRgbAndClampsAlpha(",
+                  "fun breathingScale_peaksAtHalfCycleAndReturnsToMin(",
+                  "fun glintTranslateX_sweepsFromOffLeftToOffRight("):
+    assert test_name in fx_test_code, f"GlassFxMathTest: нет {test_name}"
+
+# Подключение бликов на экранах — только в стеклянных режимах.
+assert "GlassSurfaceDrawables.attachGlassHighlight(binding.vpnToggleCard)" in home_code, \
+    "Hero-карточка не получает матовый блик"
+assert "GlassSurfaceDrawables.attachGlassHighlight(binding.connectionCard)" in home_code, \
+    "Карточка соединения не получает матовый блик"
+assert "GlassSurfaceDrawables.playGlassGlint(binding.vpnToggleCard)" in home_code, \
+    "Нет пробега блика при переходе в RUNNING"
+assert "GlassSurfaceDrawables.cancelGlassGlint(binding.vpnToggleCard)" in home_code, \
+    "Блик не снимается в onDestroyView"
+assert "previousPhase != TunnelState.Phase.RUNNING" in home_code and \
+    "phase == TunnelState.Phase.RUNNING" in home_code, \
+    "Блик обязан играть только на реальном переходе фазы, не на открытии экрана"
+assert "private fun isGlassUiEnabled()" in home_code and \
+    "GlassMode.isEnabled(Prefs.getGlassMode(" in home_code, \
+    "В режиме «Выкл» блики подключаться не должны"
+assert "GlassSurfaceDrawables.attachGlassHighlight(binding.radarSummaryCard)" in radar_code, \
+    "Карточка сводки радара не получает матовый блик"
+
 print("OK: вкладки (главная/серверы/радар/настройки), список серверов, режимы, шторка, "
       "Edge-to-Edge, ночная палитра, M3-диалоги, сегментированные настройки, хаптика, "
-      "режим «Только Smart DNS», радар соединений и стиль прозрачности «Стекло» "
-      "согласованы")
+      "режим «Только Smart DNS», радар соединений, стиль прозрачности «Стекло» "
+      "и стеклянные эффекты (блики/пробег света/живой scrim) согласованы")
 
 
 

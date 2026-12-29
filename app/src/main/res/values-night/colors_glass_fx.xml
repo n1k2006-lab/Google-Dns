@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Specular frosted-glass highlights, glint sweep and luminous borders (Dark theme) -->
+    <color name="glass_fx_sheen_top">#1FFFFFFF</color>
+    <color name="glass_fx_sheen_mid">#05FFFFFF</color>
+    <color name="glass_fx_border_top">#47FFFFFF</color>
+    <color name="glass_fx_border_bottom">#12FFFFFF</color>
+    <color name="glass_fx_glint">#33FFFFFF</color>
+
+    <!-- Frosted bottom navigation bar gradient (Dark theme) -->
+    <color name="glass_fx_nav_top">#CC121922</color>
+    <color name="glass_fx_nav_bottom">#E00D131A</color>
+    <color name="glass_fx_nav_divider">#38FFFFFF</color>
+
+    <!-- Ambient secondary counter-glow for Gradient mode (Dark theme) -->
+    <color name="glass_fx_secondary_glow">#242563EB</color>
+
+    <!-- Subtle top-edge status tint over wallpaper scrim (Dark theme) -->
+    <color name="glass_fx_wallpaper_tint_running">#2910B981</color>
+    <color name="glass_fx_wallpaper_tint_starting">#29F59E0B</color>
+    <color name="glass_fx_wallpaper_tint_stopped">#1E38BDF8</color>
+</resources>
