@@ -56,7 +56,16 @@ object SubscriptionParser {
         }
     }
 
+    /**
+     * DNS для узла `remote` — только голый IP.
+     *
+     * Эти же константы уходят в [LibboxPlatformAdapter.openTunInterface] →
+     * `VpnService.Builder.addDnsServer()`, который префикс `tcp://` не принимает,
+     * поэтому схема добавляется только в конфиге sing-box ([fetchAndBuildConfig]).
+     */
     const val DEFAULT_DNS_ADDRESS = "1.1.1.1"
+
+    /** AdGuard DNS (блокировка рекламы). Тоже голый IP — см. [DEFAULT_DNS_ADDRESS]. */
     const val ADGUARD_DNS_ADDRESS = "94.140.14.14"
     const val LOCAL_PROXY_PORT = 2080
     const val CLASH_API_ADDRESS = "127.0.0.1:9090"
@@ -94,6 +103,12 @@ object SubscriptionParser {
     private const val TRANSPORT_WS = "ws"
     private const val TRANSPORT_GRPC = "grpc"
     private const val TRANSPORT_HTTPUPGRADE = "httpupgrade"
+
+    /**
+     * Заголовок, которым Xray передаёт WebSocket early data. В ссылке это просто
+     * `path=/ws?ed=2048`, а sing-box ждёт размер отдельным полем с именем заголовка.
+     */
+    private const val EARLY_DATA_HEADER_NAME = "Sec-WebSocket-Protocol"
 
     /** Значения `security=` из ссылок Xray: обычный TLS и Reality (pbk/sid). */
     private const val TLS_SECURITY = "tls"
@@ -427,13 +442,21 @@ object SubscriptionParser {
             })
             put("dns", JSONObject().apply {
                 put("strategy", "ipv4_only")
+                // Основной резолвер — явно: без `final` sing-box берёт первый сервер
+                // списка, и порядок `servers` стал бы частью поведения.
+                put("final", "remote")
                 put("servers", JSONArray().apply {
                     put(
                         JSONObject()
                             .put("tag", "remote")
+                            // DNS поверх TCP: на части узлов UDP-релей сломан (или режется
+                            // провайдером), и обычный UDP/53 через `detour: proxy` не отвечал.
+                            // Схема живёт только здесь: в TUN уходят голые IP
+                            // ([DEFAULT_DNS_ADDRESS]).
                             .put(
                                 "address",
-                                if (adBlockDns) ADGUARD_DNS_ADDRESS else DEFAULT_DNS_ADDRESS
+                                "tcp://" +
+                                    if (adBlockDns) ADGUARD_DNS_ADDRESS else DEFAULT_DNS_ADDRESS
                             )
                             .put("detour", "proxy")
                     )
@@ -642,6 +665,12 @@ object SubscriptionParser {
         append('|').append(uri.authority)
         append('|').append(uri.security)
         append('|').append(uri.flow)
+        // Заголовок Host для WS: CDN-узлы на одном IP с разными Host — разные сайты,
+        // без него они склеивались в один узел.
+        append('|').append(uri.wsHost)
+        // Reality-ключи — часть доступа: узлы на одном адресе с разными pbk/sid разные.
+        append('|').append(uri.publicKey)
+        append('|').append(uri.shortId)
     }
 
     /**
@@ -659,6 +688,8 @@ object SubscriptionParser {
         append('|').append(uri.security)
         append('|').append(uri.publicKey)
         append('|').append(uri.shortId)
+        // Host заголовка WS: разные сайты за одним CDN-адресом — разные узлы.
+        append('|').append(uri.wsHost)
     }
 
     private fun serverKeyOf(uri: ShadowsocksUri): String = buildString {
@@ -1362,17 +1393,23 @@ object SubscriptionParser {
      *  - `ss://base64(method:password)@host:port#remark` (SIP002);
      *  - `ss://base64(method:password@host:port)#remark` (старые панели).
      * Неизвестный sing-box метод и битый PSK 2022-метода отбрасываются: такой узел
-     * уронил бы сборку всего конфига libbox. Плагины (`?plugin=…`) не поддерживаются —
-     * узел останется обычным Shadowsocks.
+     * уронил бы сборку всего конфига libbox.
+     *
+     * Узел с плагином (`?plugin=obfs-local…`, `v2ray-plugin`) отбрасывается целиком:
+     * sing-box v1.10.7 плагины Shadowsocks не поддерживает, и без них такой сервер
+     * просто не пустит — в списке он выглядел бы живым, но не работал.
      */
     private fun parseShadowsocksUri(uriStr: String): ShadowsocksUri? {
         if (!uriStr.startsWith(SS_SCHEME, ignoreCase = true)) return null
         var body = uriStr.substring(SS_SCHEME.length)
         val hash = body.indexOf('#')
         if (hash >= 0) body = body.substring(0, hash)
-        // Хвост запроса (`?plugin=…`) не поддерживаем, но он не должен ломать адрес.
+        // Query-часть: `plugin=` — повод выбросить узел, остальные параметры не мешают.
         val question = body.indexOf('?')
-        if (question >= 0) body = body.substring(0, question)
+        if (question >= 0) {
+            if (hasShadowsocksPlugin(body.substring(question + 1))) return null
+            body = body.substring(0, question)
+        }
         body = body.trim()
         if (body.isEmpty()) return null
 
@@ -1399,6 +1436,14 @@ object SubscriptionParser {
         val (host, port) = splitHostPort(hostPort.trim(), 8388) ?: return null
         return ShadowsocksUri(method, password, host, port)
     }
+
+    /**
+     * `?plugin=obfs-local;obfs=http` или `?plugin=v2ray-plugin`: плагины Shadowsocks
+     * sing-box v1.10.7 не умеет. Пустое значение (`?plugin=`) плагином не считаем —
+     * такой узел работает обычным Shadowsocks.
+     */
+    private fun hasShadowsocksPlugin(query: String): Boolean =
+        parseQuery(query)["plugin"]?.trim()?.isNotEmpty() == true
 
     /**
      * Учётные данные ss://: либо base64(method:password), либо обычный `method:password`.
@@ -1838,6 +1883,10 @@ object SubscriptionParser {
      * Транспорт v2ray: поля строго из sing-box v1.10.7 — `path` + `headers.Host`
      * для WebSocket, `service_name` (+ `permit_without_stream`) для gRPC и
      * `host` + `path` для httpupgrade.
+     *
+     * Для WS размер early data из пути (`?ed=2048`) переезжает в `max_early_data`:
+     * в `path` его оставлять нельзя, иначе sing-box стучится на несуществующий
+     * `/ws?ed=2048` и узел не подключается.
      */
     private fun putTransport(
         obj: JSONObject,
@@ -1848,11 +1897,18 @@ object SubscriptionParser {
         grpcMode: String
     ) {
         when (type) {
-            TRANSPORT_WS -> obj.put("transport", JSONObject().apply {
-                put("type", "ws")
-                put("path", path.ifEmpty { "/" })
-                if (wsHost.isNotEmpty()) put("headers", JSONObject().put("Host", wsHost))
-            })
+            TRANSPORT_WS -> {
+                val (wsPath, earlyData) = splitEarlyData(path.ifEmpty { "/" })
+                obj.put("transport", JSONObject().apply {
+                    put("type", "ws")
+                    put("path", wsPath)
+                    if (wsHost.isNotEmpty()) put("headers", JSONObject().put("Host", wsHost))
+                    if (earlyData > 0) {
+                        put("max_early_data", earlyData)
+                        put("early_data_header_name", EARLY_DATA_HEADER_NAME)
+                    }
+                })
+            }
             TRANSPORT_GRPC -> obj.put("transport", JSONObject().apply {
                 put("type", "grpc")
                 put("service_name", serviceName)
@@ -1868,5 +1924,33 @@ object SubscriptionParser {
                 put("path", path.ifEmpty { "/" })
             })
         }
+    }
+
+    /**
+     * Отделяет `ed=<число>` от пути WebSocket: Xray пишет early data прямо в путь
+     * (`/?ed=2048`, `/ws?ed=2048&foo=1`), а sing-box ждёт его отдельным полем.
+     * Остальные параметры пути сохраняются, лишний `?` не остаётся.
+     *
+     * @return путь без `ed` и размер early data (0 — параметра нет или он не положительный)
+     */
+    private fun splitEarlyData(path: String): Pair<String, Int> {
+        val question = path.indexOf('?')
+        if (question < 0) return path to 0
+        var earlyData = 0
+        val kept = ArrayList<String>()
+        for (param in path.substring(question + 1).split('&')) {
+            if (param.isEmpty()) continue
+            if (!param.substringBefore('=').trim().equals("ed", ignoreCase = true)) {
+                kept.add(param)
+                continue
+            }
+            val value = param.substringAfter('=', "").trim().toIntOrNull() ?: 0
+            if (value > 0) earlyData = value
+        }
+        // `ed=0`, `ed=abc` или голый `ed` не трогаем: путь остаётся как в ссылке.
+        if (earlyData <= 0) return path to 0
+        val cleanPath = path.substring(0, question).ifEmpty { "/" }
+        val cleanQuery = if (kept.isEmpty()) "" else "?" + kept.joinToString("&")
+        return (cleanPath + cleanQuery) to earlyData
     }
 }

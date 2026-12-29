@@ -108,7 +108,7 @@ class SubscriptionParserTest {
         )
 
         assertEquals(
-            "94.140.14.14",
+            "tcp://94.140.14.14",
             root.getJSONObject("dns").getJSONArray("servers").getJSONObject(0).getString("address")
         )
 
@@ -145,7 +145,7 @@ class SubscriptionParserTest {
             ).configJson
         )
         assertEquals(
-            "1.1.1.1",
+            "tcp://1.1.1.1",
             root.getJSONObject("dns").getJSONArray("servers").getJSONObject(0).getString("address")
         )
         assertFalse(root.getJSONObject("experimental").getJSONObject("clash_api").has("secret"))
@@ -198,6 +198,34 @@ class SubscriptionParserTest {
             "firefox",
             proxy.getJSONObject("tls").getJSONObject("utls").getString("fingerprint")
         )
+    }
+
+    @Test
+    fun wsEarlyDataMovesFromPathIntoTransportFields() {
+        // Xray пишет early data прямо в путь: `/?ed=2048`. В sing-box это отдельные поля,
+        // а в path параметра быть не должно — иначе узел стучится на несуществующий путь.
+        val playback = uri(
+            "type=ws&security=tls&sni=example.com&path=%2F%3Fed%3D2048&host=cdn.example.com",
+            remark = "DE-1 Frankfurt"
+        )
+        val transport = node(0, SubscriptionParser.fetchAndBuildConfig(playback).configJson)
+            .getJSONObject("transport")
+
+        assertEquals("ws", transport.getString("type"))
+        assertEquals("/", transport.getString("path"))
+        assertEquals(2048, transport.getInt("max_early_data"))
+        assertEquals("Sec-WebSocket-Protocol", transport.getString("early_data_header_name"))
+
+        // Прочие параметры пути остаются, `ed` уходит только в поля транспорта.
+        val withExtra = uri(
+            "type=ws&security=tls&sni=example.com&path=%2Fws%3Fed%3D256%26foo%3D1",
+            remark = "DE-2 Frankfurt"
+        )
+        val second = node(0, SubscriptionParser.fetchAndBuildConfig(withExtra).configJson)
+            .getJSONObject("transport")
+
+        assertEquals("/ws?foo=1", second.getString("path"))
+        assertEquals(256, second.getInt("max_early_data"))
     }
 
     @Test
@@ -560,6 +588,43 @@ class SubscriptionParserTest {
     }
 
     @Test
+    fun keepsRealityKeysAndCdnHostsInServerFingerprint() {
+        // Один адрес, разные Reality-ключи: это разные серверы, а не дубль одного узла.
+        val otherKey = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(ByteArray(32) { i -> (i + 33).toByte() })
+        val firstReality = uri(
+            "type=tcp&security=reality&sni=example.com&pbk=${realityKey()}&sid=ab",
+            remark = "DE-1 Berlin"
+        )
+        val secondReality = uri(
+            "type=tcp&security=reality&sni=example.com&pbk=$otherKey&sid=cd",
+            remark = "DE-2 Berlin"
+        )
+
+        val reality = SubscriptionParser.fetchAndBuildConfig(
+            listOf(firstReality, secondReality).joinToString("\n")
+        )
+        assertEquals(2L, reality.nodeCount.toLong())
+        assertEquals(2, reality.nodeTags.toSet().size)
+        assertNotEquals(reality.nodeTags[0], reality.nodeTags[1])
+
+        // CDN: один IP и путь, но разные Host заголовка WS — разные сайты за адресом.
+        val cdnA = uri(
+            "type=ws&security=tls&sni=example.com&path=%2Fws&host=a.example.com",
+            remark = "NL-1 Amsterdam"
+        )
+        val cdnB = uri(
+            "type=ws&security=tls&sni=example.com&path=%2Fws&host=b.example.com",
+            remark = "NL-2 Amsterdam"
+        )
+
+        val cdn = SubscriptionParser.fetchAndBuildConfig(listOf(cdnA, cdnB).joinToString("\n"))
+        assertEquals(2L, cdn.nodeCount.toLong())
+        assertEquals(2, cdn.nodeTags.toSet().size)
+        assertNotEquals(cdn.nodeTags[0], cdn.nodeTags[1])
+    }
+
+    @Test
     fun parsesIpv6HostWithGrpcTransport() {
         val raw =
             "vless://$uuid@[fd00::2]:8443?type=grpc&security=tls&sni=example.com&serviceName=grpc6#PL-5"
@@ -845,6 +910,34 @@ class SubscriptionParserTest {
         }
     }
 
+    @Test
+    fun dropsShadowsocksWithPlugin() {
+        // obfs-local и v2ray-plugin sing-box v1.10.7 не умеет: без плагина узел не
+        // подключится, поэтому он не должен попадать в конфиг вовсе.
+        val obfs = "ss://${ssBase64("aes-256-gcm:pa55word")}@ss.example.com:8388" +
+            "?plugin=obfs-local%3Bobfs%3Dhttp#DE-3 Berlin"
+        val v2rayPlugin = "ss://${ssBase64("aes-256-gcm:pa55word")}@ss.example.com:8389" +
+            "?plugin=v2ray-plugin#DE-4 Berlin"
+
+        try {
+            SubscriptionParser.fetchAndBuildConfig(listOf(obfs, v2rayPlugin).joinToString("\n"))
+            fail("Ожидалось IllegalStateException: узлы с плагином не поддерживаются")
+        } catch (e: IllegalStateException) {
+        }
+    }
+
+    @Test
+    fun acceptsShadowsocksWithEmptyPluginParam() {
+        // `?plugin=` без значения — плагина нет: обычный Shadowsocks обязан остаться.
+        val raw = "ss://${ssBase64("aes-256-gcm:pa55word")}@ss.example.com:8388" +
+            "?plugin=#DE-5 Berlin"
+
+        val proxy = node(0, SubscriptionParser.fetchAndBuildConfig(raw).configJson)
+
+        assertEquals("shadowsocks", proxy.getString("type"))
+        assertEquals("ss.example.com", proxy.getString("server"))
+    }
+
     // --- hysteria2:// и hy2:// ---
 
     @Test
@@ -1052,7 +1145,7 @@ class SubscriptionParserTest {
         assertEquals(2, servers.length())
         val remote = servers.getJSONObject(0)
         assertEquals("remote", remote.getString("tag"))
-        assertEquals("1.1.1.1", remote.getString("address"))
+        assertEquals("tcp://1.1.1.1", remote.getString("address"))
         assertEquals("proxy", remote.getString("detour"))
         // Домены прокси-серверов резолвит локальный резолвер напрямую: без DNS-loop.
         val local = servers.getJSONObject(1)
@@ -1063,6 +1156,35 @@ class SubscriptionParserTest {
         val rule = dns.getJSONArray("rules").getJSONObject(0)
         assertEquals("any", rule.getString("outbound"))
         assertEquals("local", rule.getString("server"))
+    }
+
+    @Test
+    fun dnsGoesOverTcpButTunKeepsBareIp() {
+        val dns = JSONObject(
+            SubscriptionParser.fetchAndBuildConfig(
+                uri("type=tcp&security=tls&sni=example.com", remark = "DE-2 Berlin")
+            ).configJson
+        ).getJSONObject("dns")
+
+        // DNS поверх TCP: на части узлов UDP-релей сломан, и UDP/53 через proxy молчит.
+        assertEquals("tcp://1.1.1.1", dns.getJSONArray("servers").getJSONObject(0).getString("address"))
+        assertEquals("remote", dns.getString("final"))
+
+        // AdGuard-режим — тот же формат, другой сервер.
+        val adBlock = JSONObject(
+            SubscriptionParser.fetchAndBuildConfig(
+                uri("type=tcp&security=tls&sni=example.com", remark = "DE-3 Berlin"),
+                adBlockDns = true
+            ).configJson
+        ).getJSONObject("dns")
+        assertEquals(
+            "tcp://94.140.14.14",
+            adBlock.getJSONArray("servers").getJSONObject(0).getString("address")
+        )
+
+        // А в TUN уходят голые IP: Builder.addDnsServer() префикс tcp:// не принимает.
+        assertEquals("1.1.1.1", SubscriptionParser.DEFAULT_DNS_ADDRESS)
+        assertEquals("94.140.14.14", SubscriptionParser.ADGUARD_DNS_ADDRESS)
     }
 
     @Test

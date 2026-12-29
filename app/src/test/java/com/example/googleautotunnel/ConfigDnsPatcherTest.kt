@@ -71,6 +71,71 @@ class ConfigDnsPatcherTest {
     }
 
     @Test
+    fun tcpSchemeIsPreservedWhenSwitchingBothWays() {
+        // Новый конфиг: DNS поверх TCP (`tcp://1.1.1.1`). Схема обязана сохраниться.
+        val tcpDefault = "tcp://$defaultDns"
+        val tcpAdGuard = "tcp://$adGuardDns"
+
+        val withAdGuard = ConfigDnsPatcher.patch(
+            config(tcpDefault),
+            defaultDns,
+            adGuardDns,
+            adBlock = true
+        )
+        assertEquals(tcpAdGuard, dnsAddressOf(withAdGuard))
+
+        val restored = ConfigDnsPatcher.patch(withAdGuard, defaultDns, adGuardDns, adBlock = false)
+        assertEquals(tcpDefault, dnsAddressOf(restored))
+    }
+
+    @Test
+    fun bareIpAndTcpStringServerArePatchedInSameFormat() {
+        // Старый кэш: голый IP остаётся голым.
+        val bare = ConfigDnsPatcher.patch(config(defaultDns), defaultDns, adGuardDns, adBlock = true)
+        assertEquals(adGuardDns, dnsAddressOf(bare))
+
+        // Строковый сервер `tcp://…` получает новый адрес с той же схемой.
+        val json = JSONObject().put(
+            "dns",
+            JSONObject().put("servers", org.json.JSONArray().put("tcp://$defaultDns"))
+        ).toString()
+
+        val patched = ConfigDnsPatcher.patch(json, defaultDns, adGuardDns, adBlock = true)
+
+        assertEquals(
+            "tcp://$adGuardDns",
+            JSONObject(patched).getJSONObject("dns").getJSONArray("servers").getString(0)
+        )
+    }
+
+    @Test
+    fun localServerAndDohUrlsAreNotTouched() {
+        val json = JSONObject().put(
+            "dns",
+            JSONObject().put(
+                "servers",
+                org.json.JSONArray().apply {
+                    put(JSONObject().put("tag", "remote").put("address", "tcp://$defaultDns"))
+                    put(JSONObject().put("tag", "local").put("address", "local"))
+                    put(
+                        JSONObject().put("tag", "doh")
+                            .put("address", "https://$defaultDns/dns-query")
+                    )
+                }
+            )
+        ).toString()
+
+        val servers = JSONObject(
+            ConfigDnsPatcher.patch(json, defaultDns, adGuardDns, adBlock = true)
+        ).getJSONObject("dns").getJSONArray("servers")
+
+        assertEquals("tcp://$adGuardDns", servers.getJSONObject(0).getString("address"))
+        assertEquals("local", servers.getJSONObject(1).getString("address"))
+        // DoH-URL не совпадает целиком: подменять в нём путь/хост нельзя.
+        assertEquals("https://$defaultDns/dns-query", servers.getJSONObject(2).getString("address"))
+    }
+
+    @Test
     fun stringServersArePatchedToo() {
         // sing-box допускает "servers": ["1.1.1.1"] — старый строковый вариант.
         val json = JSONObject().put(
