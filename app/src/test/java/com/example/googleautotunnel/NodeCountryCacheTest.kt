@@ -223,4 +223,79 @@ class NodeCountryCacheTest {
             NodeCountryCache.isFresh(blocked["DE-1"], now + NodeCountryCache.TTL_MS + 1)
         )
     }
+
+    /**
+     * После вердикта BLOCKED гео-запрос не выполняется (страна = null): известную
+     * страну предыдущей проверки нельзя затирать, иначе узел потеряет метку региона.
+     */
+    @Test
+    fun putKeepsPreviousCountryWhenGeoProbeWasSkipped() {
+        val entries = mutableMapOf<String, NodeCountryCache.Entry>()
+        NodeCountryCache.put(entries, "DE-a1b2c3d4", "DE", now)
+        NodeCountryCache.put(
+            entries,
+            "DE-a1b2c3d4",
+            null,
+            now + 1_000,
+            pageOk = false,
+            pageBlocked = true
+        )
+
+        assertEquals("DE", entries["DE-a1b2c3d4"]?.country)
+        assertTrue(entries["DE-a1b2c3d4"]?.pageBlocked == true)
+        assertFalse(entries["DE-a1b2c3d4"]?.pageOk == true)
+    }
+
+    /**
+     * Гео-проба без вердикта страницы не должна продлевать просроченный «страница
+     * открылась»: иначе старый pageOk жил бы вечно, потому что checkedAt каждый раз новый.
+     */
+    @Test
+    fun putDoesNotExtendExpiredPageVerdict() {
+        val entries = mutableMapOf<String, NodeCountryCache.Entry>()
+        NodeCountryCache.put(entries, "RU-91ff0c2a", "RU", now, pageOk = true)
+        val in31Days = now + NodeCountryCache.PAGE_VERIFIED_TTL_MS + 1
+
+        NodeCountryCache.put(
+            entries = entries,
+            node = "RU-91ff0c2a",
+            country = "RU",
+            now = in31Days,
+            pageOk = false,
+            pageBlocked = false
+        )
+
+        // Флаг снят, узел снова оценивается по гео-IP (RU — закрытый регион).
+        assertFalse(entries["RU-91ff0c2a"]?.pageOk == true)
+        assertEquals(
+            GeminiRegions.Status.UNSUPPORTED,
+            NodeCountryCache.status(entries["RU-91ff0c2a"], in31Days)
+        )
+        // И запись живёт обычные TTL_MS, а не 30 дней от новой отметки.
+        assertFalse(
+            NodeCountryCache.isFresh(
+                entries["RU-91ff0c2a"],
+                in31Days + NodeCountryCache.TTL_MS + 1
+            )
+        )
+    }
+
+    /** Ручное «✅ Gemini здесь работает» кэш не вытесняет, даже когда он самый старый. */
+    @Test
+    fun trimNeverEvictsTrustedEntry() {
+        val entries = mutableMapOf<String, NodeCountryCache.Entry>()
+        // Доверенный узел — самая старая запись, но ещё в пределах TRUSTED_TTL_MS.
+        val trustedAt = now - NodeCountryCache.TRUSTED_TTL_MS + 24L * 60L * 60L * 1000L
+        NodeCountryCache.markTrusted(entries, "RU-91ff0c2a", "RU", trustedAt)
+
+        // Переполняем кэш (лимит MAX_ENTRIES = 400) свежими обычными проверками.
+        for (i in 0 until 400) {
+            NodeCountryCache.put(entries, "DE-%04d".format(i), "DE", now + i)
+        }
+
+        assertEquals(400, entries.size)
+        assertTrue(NodeCountryCache.isTrusted(entries["RU-91ff0c2a"], now + 400))
+        // Вытеснилась самая старая обычная запись, а не доверенная.
+        assertFalse(entries.containsKey("DE-0000"))
+    }
 }

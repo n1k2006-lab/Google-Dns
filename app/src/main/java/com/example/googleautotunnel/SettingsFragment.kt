@@ -701,17 +701,9 @@ class SettingsFragment : Fragment(), TabScrollable {
             return
         }
         val added = Prefs.addSubscriptionSources(requireContext(), sources.joinToString("\n"))
-        // Поле обновляем программно: слушатель не должен сохранять/предлагать
-        // «Применить» на каждую вставку — это уже сделано выше.
-        suppressListeners = true
-        try {
-            saveHandler.removeCallbacks(saveSubscriptionRunnable)
-            binding.proxyInput.setText(Prefs.getProxyUri(requireContext()))
-        } finally {
-            suppressListeners = false
-        }
-        updateSubscriptionSummary()
-        renderSourcesList()
+        // Поле обновляем по уже сохранённым prefs: слушатель не должен сохранять
+        // повторно и предлагать «Применить» на каждую вставку — флаг уже выставлен.
+        refreshSourcesUiFromPrefs()
         if (added > 0) {
             toast(
                 if (added == 1) "Подписка добавлена"
@@ -873,8 +865,25 @@ class SettingsFragment : Fragment(), TabScrollable {
      */
     private fun applySources(sources: List<String>) {
         if (_binding == null || !isAdded) return
-        saveHandler.removeCallbacks(saveSubscriptionRunnable)
         Prefs.setProxyUri(requireContext(), sources.joinToString("\n"))
+        refreshSourcesUiFromPrefs()
+        promptApplyRestart()
+    }
+
+    /**
+     * Обновляет поле, сводку и список по уже сохранённым prefs — ничего не записывая.
+     *
+     * Нужен там, где источники сохранены сами ([Prefs.addSubscriptionSources]): повторный
+     * [Prefs.setProxyUri] вычислил бы `changed = false` и сбросил только что выставленный
+     * `KEY_FORCE_REFRESH`, из-за чего кэш конфига не пересобрался бы.
+     *
+     * Отложенное автосохранение отменяется здесь же: иначе Runnable, поставленный набором
+     * в сыром поле, сработал бы уже после перезаписи поля и попытался сохранить ввод,
+     * которого пользователь больше не видит.
+     */
+    private fun refreshSourcesUiFromPrefs() {
+        if (_binding == null || !isAdded) return
+        saveHandler.removeCallbacks(saveSubscriptionRunnable)
         suppressListeners = true
         try {
             binding.proxyInput.setText(Prefs.getProxyUri(requireContext()))
@@ -883,7 +892,6 @@ class SettingsFragment : Fragment(), TabScrollable {
         }
         updateSubscriptionSummary()
         renderSourcesList()
-        promptApplyRestart()
     }
 
     /**
@@ -1012,16 +1020,19 @@ class SettingsFragment : Fragment(), TabScrollable {
                     requireContext(),
                     sources.joinToString("\n")
                 )
-                applySources(
-                    SubscriptionParser.splitSourceUrls(Prefs.getProxyUri(requireContext()))
-                )
-                toast(
-                    if (added > 0) {
+                if (added > 0) {
+                    // Источники уже сохранены addSubscriptionSources: поле и список
+                    // обновляем без повторного Prefs.setProxyUri, иначе он затёр бы
+                    // выставленный KEY_FORCE_REFRESH (changed = false).
+                    refreshSourcesUiFromPrefs()
+                    toast(
                         if (added == 1) "Источник добавлен" else "Добавлено источников: $added"
-                    } else {
-                        "Такой источник уже есть в списке"
-                    }
-                )
+                    )
+                    dialog.dismiss()
+                    promptApplyRestart()
+                    return@setOnClickListener
+                }
+                toast("Такой источник уже есть в списке")
                 dialog.dismiss()
             }
         }

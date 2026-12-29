@@ -342,14 +342,18 @@ object Prefs {
             nextAll,
             nextDisabled
         )
-        prefs.edit()
+        val editor = prefs.edit()
             .putString(KEY_PROXY_URI, normalized)
             .putString(
                 KEY_DISABLED_SOURCES,
                 SubscriptionSourcesState.serializeDisabled(nextDisabled)
             )
-            .putBoolean(KEY_FORCE_REFRESH, changed)
-            .apply()
+        // Раньше здесь было безусловное .putBoolean(KEY_FORCE_REFRESH, changed): второй
+        // setProxyUri подряд (добавление источника) вычисляет changed = false и затирал
+        // уже выставленный флаг. Теперь, как и в [setDisabledSources], флаг только
+        // выставляется — снимает его успешная загрузка ([consumeForceRefresh]).
+        if (changed) editor.putBoolean(KEY_FORCE_REFRESH, true)
+        editor.apply()
     }
 
     /** Источники так, как их увидит [getAllSubscriptionUrls] после сохранения [normalized]. */

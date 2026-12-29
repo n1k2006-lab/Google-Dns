@@ -97,6 +97,14 @@ object NodeCountryCache {
      * гео-запрос молча снимал бы «✅ Gemini здесь работает» и подменял подтверждённый
      * результат страницы данными гео-базы. Явный новый вердикт страницы
      * ([pageOk] или [pageBlocked]) перекрывает противоположный старый флаг.
+     *
+     * Известное ограничение: гео-проба при неопределённом ответе страницы (капча, 429)
+     * приходит с известной страной и `pageOk = false, pageBlocked = false` — у свежей
+     * записи `checkedAt` всё же сдвигается, а вместе с ним и срок подтверждённого
+     * `pageOk`. Деградацию такого узла ловят явный `BLOCKED` и фоновая перепроверка
+     * страницы; полностью развязать сроки позволит отдельное поле «время проверки
+     * страницы». Пустая проба без прошлой записи создаёт запись «неизвестно» на
+     * [TTL_MS] — на выбор узлов она не влияет: [status] вернёт `UNKNOWN`.
      */
     fun put(
         entries: MutableMap<String, Entry>,
@@ -108,14 +116,35 @@ object NodeCountryCache {
     ) {
         val previous = entries[node]
         val code = country?.trim()?.uppercase()?.takeIf { it.length == 2 }
+        // Прошлый вердикт страницы переносим, только пока он сам свежий: иначе старый
+        // pageOk/pageBlocked жил бы вечно — checkedAt обновляется при каждой проверке.
+        val previousIsFresh = isFresh(previous, now)
+        // Ничего не определили (гео-запрос пропущен после BLOCKED, страница молчит),
+        // а запись ещё годна: оставляем её как есть. Иначе checkedAt = now молча
+        // продлевал бы и вердикт страницы, и ручное «доверие» без новой проверки.
+        if (code == null && !pageOk && !pageBlocked &&
+            (previousIsFresh || isTrusted(previous, now))
+        ) {
+            return
+        }
         entries[node] = Entry(
-            country = code,
+            // Страну не затираем в null: после BLOCKED гео-запрос не выполняется,
+            // и «DE» предыдущей проверки — единственное, что мы знаем об узле.
+            country = code ?: previous?.country,
             checkedAt = now,
-            pageOk = if (pageBlocked) false else pageOk || previous?.pageOk == true,
-            pageBlocked = if (pageOk) false else pageBlocked || previous?.pageBlocked == true,
+            pageOk = when {
+                pageBlocked -> false
+                pageOk -> true
+                else -> previousIsFresh && previous?.pageOk == true
+            },
+            pageBlocked = when {
+                pageOk -> false
+                pageBlocked -> true
+                else -> previousIsFresh && previous?.pageBlocked == true
+            },
             trusted = isTrusted(previous, now)
         )
-        trim(entries)
+        trim(entries, now)
     }
 
     /** Пользователь нажал «✅ Gemini здесь работает»: узел больше не переключаем. */
@@ -127,7 +156,7 @@ object NodeCountryCache {
             pageOk = entries[node]?.pageOk == true,
             trusted = true
         )
-        trim(entries)
+        trim(entries, now)
     }
 
     /**
@@ -191,9 +220,21 @@ object NodeCountryCache {
         return now - entry.checkedAt <= TRUSTED_TTL_MS
     }
 
-    private fun trim(entries: MutableMap<String, Entry>) {
-        if (entries.size <= MAX_ENTRIES) return
-        val oldest = entries.entries.minByOrNull { it.value.checkedAt }?.key ?: return
-        entries.remove(oldest)
+    /**
+     * Держит размер кэша в пределах [MAX_ENTRIES].
+     *
+     * Вытесняется самая старая запись среди **не** доверенных: ручное «✅ Gemini здесь
+     * работает» не должно пропадать из-за того, что подписка принесла много новых
+     * узлов. Если доверенных записей больше лимита, вытесняем самую старую из всех.
+     */
+    private fun trim(entries: MutableMap<String, Entry>, now: Long) {
+        while (entries.size > MAX_ENTRIES) {
+            val oldest = entries.entries
+                .filterNot { isTrusted(it.value, now) }
+                .minByOrNull { it.value.checkedAt }
+                ?: entries.entries.minByOrNull { it.value.checkedAt }
+                ?: return
+            entries.remove(oldest.key)
+        }
     }
 }
