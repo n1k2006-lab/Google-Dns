@@ -152,6 +152,16 @@ class TunnelVpnService : VpnService() {
          */
         private const val SMART_DNS_HEALTH_INTERVAL_MS = 5 * 60 * 1000L
 
+        /**
+         * Пауза перед повторной пробой Smart DNS, если первая вернула `UNKNOWN` при
+         * живом физическом интернете. Без повтора одиночный таймаут заставлял watchdog
+         * ждать ещё два тика по 5 минут до переключения сервера.
+         */
+        private const val SMART_DNS_RETRY_DELAY_MS = 10_000L
+
+        /** Шаг ожидания перед повтором: между шагами проверяем отмену работы. */
+        private const val SMART_DNS_RETRY_STEP_MS = 1_000L
+
         @Volatile
         var isRunning: Boolean = false
             private set
@@ -583,6 +593,11 @@ class TunnelVpnService : VpnService() {
         // Режим «Только Smart DNS» решает всё остальное: подписок нет, узлов нет,
         // стартовый сервер выбирает [SmartDnsSelector].
         val smartDnsMode = Prefs.isSmartDnsMode(this)
+        // Флаг сессии ставим синхронно, до запуска WORKER_START: действия ACTION_VERIFY_GEMINI,
+        // ACTION_CANCEL_SCAN, ACTION_SWITCH_SERVER и ACTION_PIN_NODE, пришедшие во время
+        // старта, должны сразу идти в ветку Smart DNS. Иначе они уходили бы в сканер узлов
+        // и Clash API, которого в этом режиме нет. Неудачный старт сбросит флаг в [stopTunnel].
+        activeSmartDnsSession = smartDnsMode
         // Плитка и виджет получают фазу STARTING сразу: до этого они показывали «Выкл»
         // всё время, пока грузилась подписка и поднимался libbox.
         TunnelState.starting(
@@ -705,8 +720,23 @@ class TunnelVpnService : VpnService() {
                     val now = System.currentTimeMillis()
                     val isStale = (now - lastFetch) > REFRESH_INTERVAL_MS
 
-                    if (!forceRefresh && cacheFile.exists() && cacheFile.length() > 100) {
-                        configJson = applyRuntimePatches(cacheFile.readText())
+                    // Проверку и чтение кэша держим под тем же замком, что и запись
+                    // ([writeCacheAtomically]): иначе фоновая докачка успевала подменить
+                    // файл посреди readText(), и в libbox уходил обрезанный конфиг.
+                    val cachedConfig = if (forceRefresh) {
+                        null
+                    } else {
+                        synchronized(cacheFileLock) {
+                            if (cacheFile.exists() && cacheFile.length() > 100) {
+                                cacheFile.readText()
+                            } else {
+                                null
+                            }
+                        }
+                    }
+
+                    if (cachedConfig != null) {
+                        configJson = applyRuntimePatches(cachedConfig)
                         nodeCount = Prefs.getLastNodeCount(this)
                         if (isStale) {
                             refreshCacheInBackground(cacheFile)
@@ -781,10 +811,15 @@ class TunnelVpnService : VpnService() {
                     }
                 }
                 if (!published) {
-                    try {
-                        service.close()
-                    } catch (e: Exception) {
-                        AppLog.w(TAG, "Не удалось закрыть невостребованный boxService", e)
+                    // Закрываем через последовательную очередь [submitCloseTask]: следующий
+                    // startTunnel дождётся освобождения портов 9090/2080 через [lastCloseFuture].
+                    // Прямое закрытие здесь оставляло бы его без этого ожидания.
+                    submitCloseTask {
+                        try {
+                            service.close()
+                        } catch (e: Exception) {
+                            AppLog.w(TAG, "Не удалось закрыть невостребованный boxService", e)
+                        }
                     }
                     platformAdapter.stopDefaultInterfaceMonitor()
                     AppLog.i(TAG, "Запуск отменён остановкой VPN")
@@ -1188,30 +1223,89 @@ class TunnelVpnService : VpnService() {
         val address = activeSmartDnsAddress
         if (address.isEmpty() || isCancelled()) return
         lastSmartDnsProbeAt = System.currentTimeMillis()
-        val result = try {
+        var result = try {
             SmartDnsProbe.probe(address)
         } catch (e: Exception) {
             AppLog.w(TAG, "Плановая проверка Smart DNS не удалась", e)
             return
         }
         if (isCancelled()) return
+        // Первая проба и повтор через [SMART_DNS_RETRY_DELAY_MS] обе вернули `UNKNOWN`.
+        var repeatedFailure = false
+        // `UNKNOWN` при живом интернете — чаще всего таймаут, капча или медленный DNS,
+        // а не мёртвый сервер. Повторяем пробу через [SMART_DNS_RETRY_DELAY_MS] и только
+        // повторный `UNKNOWN` отдаём watchdog как провал: иначе переключение откладывалось
+        // бы на три тика по 5 минут.
+        if (result.verdict == GeminiProbe.Verdict.UNKNOWN &&
+            platformAdapter.hasPhysicalInternet()
+        ) {
+            if (!waitBeforeSmartDnsRetry()) return
+            result = try {
+                SmartDnsProbe.probe(address)
+            } catch (e: Exception) {
+                AppLog.w(TAG, "Повторная проверка Smart DNS не удалась", e)
+                return
+            }
+            if (isCancelled()) return
+            repeatedFailure = result.verdict == GeminiProbe.Verdict.UNKNOWN
+            AppLog.i(TAG, "Smart DNS $address: повторная проба после UNKNOWN — ${result.verdict}")
+        }
         saveSmartDnsProbeResult(result)
         val entry = smartDnsEntryOf(address)
         if (entry != null) {
             publishSmartDnsState(entry)
             notifications.onNodeStatusUpdated(smartDnsStatusLine(entry))
         }
+        val hasPhysicalInternet = platformAdapter.hasPhysicalInternet()
         val decision = watchdog.onProbeResult(
             success = result.verdict != GeminiProbe.Verdict.UNKNOWN,
-            hasPhysicalInternet = platformAdapter.hasPhysicalInternet(),
+            hasPhysicalInternet = hasPhysicalInternet,
             pinMode = isPinMode(),
             scanActive = smartDnsScanActive,
             nowMs = System.currentTimeMillis()
         )
         val blocked = result.verdict == GeminiProbe.Verdict.BLOCKED
-        if (blocked || decision == ConnectivityWatchdog.Decision.SWITCH_NODE) {
-            AppLog.w(TAG, "Smart DNS $address не открывает Gemini — переключаем сервер")
-            mainHandler.post { switchToNextServer(manual = false) }
+        // Два `UNKNOWN` подряд при живом интернете — уже подтверждённый отказ: иначе
+        // [ConnectivityWatchdog.FAILURE_THRESHOLD] копился бы по одному сбою за тик,
+        // и мёртвый сервер переключался бы через 10–15 минут.
+        val confirmedFailure = repeatedFailure &&
+            hasPhysicalInternet &&
+            !isPinMode() &&
+            !smartDnsScanActive
+        val shouldSwitch = blocked ||
+            confirmedFailure ||
+            decision == ConnectivityWatchdog.Decision.SWITCH_NODE
+        if (shouldSwitch) {
+            if (isPinMode()) {
+                // Закреплённый сервер не трогаем: switchToNextSmartDns проверяет это сам,
+                // но писать «переключаем сервер» при закреплении — прямая ложь в логе.
+                AppLog.i(TAG, "Smart DNS $address: автопереключение отключено — сервер закреплён")
+            } else {
+                AppLog.w(TAG, "Smart DNS $address не открывает Gemini — переключаем сервер")
+                mainHandler.post { switchToNextServer(manual = false) }
+            }
+        }
+    }
+
+    /**
+     * Пауза перед повторной пробой Smart DNS.
+     *
+     * @return false — туннель выключили или поток прервали, повторять пробу незачем.
+     */
+    private fun waitBeforeSmartDnsRetry(): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + SMART_DNS_RETRY_DELAY_MS
+        while (true) {
+            if (isCancelled()) return false
+            val left = deadline - SystemClock.elapsedRealtime()
+            if (left <= 0) return true
+            try {
+                Thread.sleep(minOf(left, SMART_DNS_RETRY_STEP_MS))
+            } catch (_: InterruptedException) {
+                // Остановка VPN: прерывание нужно сохранить, иначе следующий sleep
+                // пройдёт мгновенно и проба всё-таки уйдёт в сеть.
+                Thread.currentThread().interrupt()
+                return false
+            }
         }
     }
 
@@ -1345,6 +1439,25 @@ class TunnelVpnService : VpnService() {
         workers.start(WORKER_PIN) {
             try {
                 if (isCancelled()) return@start
+                // В Smart DNS группы `proxy` нет: Clash API вернул бы пустой список и
+                // закрепление молча ничего не делало. Закреплять здесь нечего — адрес
+                // и так выбран вручную, а «🔒» лишь выключает автопереключение.
+                if (activeSmartDnsSession) {
+                    val address = activeSmartDnsAddress
+                    val entry = smartDnsEntryOf(address)
+                    if (entry != null) {
+                        AppLog.i(TAG, "Smart DNS: сервер закреплён вручную (${entry.name})")
+                    } else {
+                        // Старт ещё не выбрал адрес: закреплять нечего, но шторку с «🔒»
+                        // всё равно перерисовываем — иначе тумблер выглядел бы не применённым.
+                        AppLog.i(TAG, "Smart DNS: активный сервер ещё не выбран, закреплять нечего")
+                    }
+                    notifications.onStyleChanged()
+                    if (entry != null) {
+                        notifications.onNodeStatusUpdated(smartDnsStatusLine(entry))
+                    }
+                    return@start
+                }
                 val proxies = clashApi.fetchProxies() ?: return@start
                 val current = ClashApiClient.currentProxyNode(proxies)
                 if (current.isEmpty()) return@start
@@ -1392,7 +1505,14 @@ class TunnelVpnService : VpnService() {
     private fun selectNodeInternal(node: String) {
         // VPN уже выключили — переключать нечего, Clash API вот-вот станет недоступен.
         if (isCancelled()) return
-        clashApi.selectProxy("proxy", node)
+        val ok = clashApi.selectProxy("proxy", node)
+        if (!ok) {
+            // Clash API узел не принял: записывать его в last_node нельзя — шторка,
+            // плитка и следующий запуск показывали бы узел, через который трафик не шёл.
+            // Тёплая пауза тоже не нужна: selector остался на прежнем сервере.
+            AppLog.w(TAG, "Не удалось переключить узел на $node: Clash API отказал")
+            return
+        }
         clashApi.closeAllConnections()
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
             .putString(NodeSelection.KEY_LAST_NODE, node)
