@@ -56,7 +56,13 @@ object AppLog {
     fun e(tag: String, message: String, tr: Throwable? = null) =
         write(Log.ERROR, tag, message, tr)
 
-    /** Всё, что есть в файле (включая прошлые запуски); иначе — кольцевой буфер. */
+    /**
+     * Всё, что есть в логах (включая прошлые запуски); иначе — кольцевой буфер.
+     *
+     * Сначала читаем предыдущую ротацию (`app.log.1`), потом текущий файл: сразу после
+     * достижения лимита в 256 КБ текущий файл почти пуст, и без старого файла
+     * пользователь получил бы выгрузку из пары строк.
+     */
     fun dump(): String {
         // Сначала дожидаемся уже поставленных в очередь записей: иначе последние
         // события (часто именно причина сбоя) не попадут в выгрузку.
@@ -70,7 +76,15 @@ object AppLog {
                 // Чтение идёт под тем же замком, что и запись с ротацией:
                 // иначе можно прочитать файл ровно между renameTo и appendText.
                 val text = synchronized(fileLock) {
-                    if (file.exists() && file.length() > 0L) file.readText() else null
+                    val old = File(file.parentFile, OLD_FILE_NAME)
+                    val parts = ArrayList<String>(2)
+                    if (old.exists() && old.length() > 0L) {
+                        parts.add(old.readText().trimEnd('\n'))
+                    }
+                    if (file.exists() && file.length() > 0L) {
+                        parts.add(file.readText().trimEnd('\n'))
+                    }
+                    parts.joinToString("\n").takeIf { it.isNotEmpty() }
                 }
                 if (text != null) return text
             } catch (_: Exception) {

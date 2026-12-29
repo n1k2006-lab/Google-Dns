@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -28,7 +29,26 @@ import com.google.android.material.snackbar.Snackbar
  */
 class MainActivity : AppCompatActivity() {
 
+    private companion object {
+        private const val TAG = "MainActivity"
+    }
+
     private lateinit var binding: ActivityMainBinding
+
+    /**
+     * Запрос разрешения на уведомления через Activity Result API: устаревший
+     * `requestPermissions` с кодом запроса в API 30+ помечен deprecated, а результат
+     * здесь приходит корректно даже после пересоздания Activity.
+     */
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            AppLog.i(TAG, "Разрешение на уведомления выдано")
+        } else {
+            AppLog.w(TAG, "Разрешение на уведомления не выдано")
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -237,7 +257,7 @@ class MainActivity : AppCompatActivity() {
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED
             ) {
-                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1002)
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
     }

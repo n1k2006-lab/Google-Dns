@@ -39,6 +39,7 @@ import androidx.core.view.isVisible
 import androidx.core.widget.doAfterTextChanged
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.setFragmentResultListener
+import androidx.lifecycle.lifecycleScope
 import com.example.googleautotunnel.databinding.FragmentSettingsBinding
 import com.google.android.material.checkbox.MaterialCheckBox
 import com.google.android.material.chip.Chip
@@ -47,6 +48,9 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Вкладка «Настройки»: всё, что раньше было разбросано по одной длинной ленте.
@@ -846,6 +850,13 @@ class SettingsFragment : Fragment(), TabScrollable {
         val beforeDisabled = Prefs.getDisabledSources(requireContext())
         val after = before.filterNot { it == raw }
         if (after.size == before.size) return
+        // Последний источник не удаляем: пустая строка в prefs означает «поле не
+        // заполнено», и Prefs.getProxyUri() молча подставит DEFAULT_SUB_URL — список
+        // источников подменился бы без ведома пользователя (см. SmartDnsCatalog.removeEntry).
+        if (after.isEmpty()) {
+            toast("Нельзя удалить последний источник — сначала добавьте другой")
+            return
+        }
         applySources(after)
         Snackbar.make(binding.root, "Источник удалён", Snackbar.LENGTH_LONG)
             .setAction("Отменить") {
@@ -1303,33 +1314,60 @@ class SettingsFragment : Fragment(), TabScrollable {
         }
     }
 
-    /** Сохранение в файл, выбранный в `CreateDocument` (имя по умолчанию — [BACKUP_FILE_NAME]). */
+    /**
+     * Сохранение в файл, выбранный в `CreateDocument` (имя по умолчанию — [BACKUP_FILE_NAME]).
+     *
+     * Сериализация — на главном потоке (это prefs), а запись через `ContentResolver` —
+     * в фоне: провайдер документа может отвечать медленно, и UI не должен ждать.
+     */
     private fun writeBackupFile(uri: Uri) {
-        try {
-            val text = buildBackupJson().toString(2)
-            val output = requireContext().contentResolver.openOutputStream(uri)
-                ?: throw IllegalStateException("пустой поток")
-            output.use { it.write(text.toByteArray(Charsets.UTF_8)) }
-            toast("Настройки сохранены в файл")
-        } catch (e: Exception) {
-            toast("Не удалось сохранить файл: ${e.message}")
+        val appContext = requireContext().applicationContext
+        val text = buildBackupJson().toString(2)
+        viewLifecycleOwner.lifecycleScope.launch {
+            val failure = withContext(Dispatchers.IO) {
+                try {
+                    val output = appContext.contentResolver.openOutputStream(uri)
+                        ?: throw IllegalStateException("пустой поток")
+                    output.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                    null
+                } catch (e: Exception) {
+                    e.message ?: e.javaClass.simpleName
+                }
+            }
+            if (_binding == null || !isAdded) return@launch
+            if (failure == null) toast("Настройки сохранены в файл")
+            else toast("Не удалось сохранить файл: $failure")
         }
     }
 
-    /** Чтение JSON из файла, выбранного в `OpenDocument`. */
+    /**
+     * Чтение JSON из файла, выбранного в `OpenDocument`.
+     *
+     * `ContentResolver` читается в фоне, разбор и применение настроек — на главном
+     * потоке: [importBackup] трогает UI и prefs.
+     */
     private fun readBackupFile(uri: Uri) {
-        try {
-            val text = requireContext().contentResolver.openInputStream(uri)
-                ?.bufferedReader(Charsets.UTF_8)
-                ?.use { it.readText() }
-                .orEmpty()
-            if (text.isBlank()) {
-                toast("Файл пуст")
-                return
+        val appContext = requireContext().applicationContext
+        viewLifecycleOwner.lifecycleScope.launch {
+            val result: Result<String> = withContext(Dispatchers.IO) {
+                try {
+                    Result.success(
+                        appContext.contentResolver.openInputStream(uri)
+                            ?.bufferedReader(Charsets.UTF_8)
+                            ?.use { it.readText() }
+                            .orEmpty()
+                    )
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
             }
-            importBackup(text)
-        } catch (e: Exception) {
-            toast("Не удалось прочитать файл: ${e.message}")
+            if (_binding == null || !isAdded) return@launch
+            result.fold(
+                onSuccess = { text ->
+                    if (text.isBlank()) toast("Файл пуст") else importBackup(text)
+                },
+                onFailure = { e -> toast("Не удалось прочитать файл: ${e.message}") }
+            )
         }
     }
 
@@ -1416,6 +1454,9 @@ class SettingsFragment : Fragment(), TabScrollable {
             return
         }
         saveHandler.removeCallbacks(saveSubscriptionRunnable)
+        // Material You пересоздаёт Activity целиком: значение до импорта запоминаем,
+        // чтобы после применения бэкапа понять, нужен ли recreate().
+        val prevDynamicColors = Prefs.isDynamicColorsEnabled(requireContext())
         suppressListeners = true
         try {
             val obj = org.json.JSONObject(raw)
@@ -1594,20 +1635,54 @@ class SettingsFragment : Fragment(), TabScrollable {
             suppressListeners = false
         }
         toast("Настройки восстановлены")
-        // Если VPN работает — предлагаем применить восстановленное одним тапом.
-        promptApplyRestart()
+        // Импортирован внешний движок (v2rayNG): перезапуск встроенного VPN тут ни при
+        // чём — если он работает, предлагаем его погасить, а не «применить» настройки.
+        if (Prefs.getMode(requireContext()) == Prefs.MODE_V2RAYNG && TunnelVpnService.isRunning) {
+            Snackbar.make(binding.root, "Импортирован режим v2rayNG", Snackbar.LENGTH_LONG)
+                .setAction("Остановить VPN") {
+                    TunnelUi.sendServiceAction(requireContext(), TunnelVpnService.ACTION_STOP)
+                    toast("Встроенный VPN остановлен")
+                }
+                .show()
+        } else {
+            // Если VPN работает — предлагаем применить восстановленное одним тапом.
+            promptApplyRestart()
+        }
+        if (Prefs.isDynamicColorsEnabled(requireContext()) != prevDynamicColors) {
+            // Палитра Material You применяется только в onCreate активности.
+            activity?.recreate()
+        }
     }
 
     /**
      * Логи: показываем их в диалоге, а копируем/делимся только по явному нажатию.
      *
-     * Раньше кнопка сразу клала весь лог в буфер обмена и показывала тост — буфер
-     * затирался без спроса, а на длинном логе тост ещё и перекрывал диалог.
+     * Чтение файлов и очистка секретов идут в фоне: лог бывает до 512 КБ (текущий файл
+     * плюс ротация), и на главном потоке это заметное подвисание интерфейса.
      */
     private fun shareLogs() {
         AppLog.init(requireContext().applicationContext)
-        val dump = AppLog.dump()
-        if (dump.isBlank()) {
+        // Шапку собираем на главном потоке: она читает ресурсы и состояние туннеля.
+        val header = buildLogHeader()
+        viewLifecycleOwner.lifecycleScope.launch {
+            val prepared = withContext(Dispatchers.IO) {
+                val dump = AppLog.dump()
+                if (dump.isBlank()) null else LogSharing.prepare(dump, header)
+            }
+            if (_binding == null || !isAdded) return@launch
+            showLogsDialog(prepared, header)
+        }
+    }
+
+    /**
+     * Диалог просмотра логов.
+     *
+     * @param prepared очищенный и обрезанный лог; `null` — писать ещё нечего
+     * @param header шапка, которой начинается [prepared] (её убираем из тела)
+     */
+    private fun showLogsDialog(prepared: LogSharing.Prepared?, header: String) {
+        if (_binding == null || !isAdded) return
+        if (prepared == null) {
             MaterialAlertDialogBuilder(requireContext())
                 .setTitle("Логи")
                 .setMessage(
@@ -1619,8 +1694,6 @@ class SettingsFragment : Fragment(), TabScrollable {
             return
         }
 
-        val header = buildLogHeader()
-        val prepared = LogSharing.prepare(dump, header)
         // Тело без шапки: в режиме «только ошибки» шапка остаётся на месте.
         val body = prepared.text.removePrefix(header)
 
@@ -1716,9 +1789,12 @@ class SettingsFragment : Fragment(), TabScrollable {
 
         clearChip.setOnClickListener {
             // Чистим и буфер, и файлы: иначе следующий «Поделиться» показал бы старый лог.
-            AppLog.clear()
+            // Удаление файлов — в фоне: диалог уже закрыт, ждать пользователю нечего.
             dialog.dismiss()
-            toast("Логи очищены")
+            viewLifecycleOwner.lifecycleScope.launch {
+                withContext(Dispatchers.IO) { AppLog.clear() }
+                if (_binding != null && isAdded) toast("Логи очищены")
+            }
         }
         dialog.show()
     }

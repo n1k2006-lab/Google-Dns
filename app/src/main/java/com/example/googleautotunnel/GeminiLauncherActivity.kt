@@ -189,6 +189,9 @@ class GeminiLauncherActivity : AppCompatActivity() {
 
     /** Открывает Gemini (или приложение Google) и закрывает ярлык. */
     private fun openGemini() {
+        // Решение уже принято: пользователь уходит в Gemini. Незавершённый запуск
+        // туннеля гасить нельзя — он понадобится через мгновение (см. onDestroy).
+        launchCancelled = true
         if (isFinishing || isDestroyed) {
             // Activity уже закрывается: запуск приложения отсюда не сработает.
             AppLog.w(TAG, "Activity завершается — открытие Gemini отменено")
@@ -227,6 +230,38 @@ class GeminiLauncherActivity : AppCompatActivity() {
         launchCancelled = true
         waitJob?.cancel()
         openGemini()
+    }
+
+    /**
+     * Ярлык закрывается не только кнопками: `setFinishOnTouchOutside(true)` и системная
+     * «Назад» закрывают Activity в обход [cancelLaunch]. Если туннель поднимали мы и он
+     * ещё не готов, запуск нужно погасить — иначе sing-box всплывёт в фоне без Gemini,
+     * и пользователь получит работающий VPN, которого не просил.
+     *
+     * Conditions:
+     *  - `isChangingConfigurations` — поворот экрана, туннель не трогаем;
+     *  - `launchCancelled` — «Отмена» и «Открыть сейчас» уже приняли решение сами.
+     */
+    override fun onDestroy() {
+        if (isFinishing && !isChangingConfigurations &&
+            startedByThisActivity && !launchCancelled
+        ) {
+            val ready = TunnelState.snapshot().isReady || TunnelVpnService.isReady
+            if (!ready) {
+                AppLog.i(TAG, "Ярлык закрыт до готовности туннеля — останавливаем запуск")
+                try {
+                    // applicationContext: Activity уже завершается.
+                    applicationContext.startService(
+                        Intent(applicationContext, TunnelVpnService::class.java).apply {
+                            action = TunnelVpnService.ACTION_STOP
+                        }
+                    )
+                } catch (e: Exception) {
+                    AppLog.w(TAG, "Не удалось остановить TunnelVpnService", e)
+                }
+            }
+        }
+        super.onDestroy()
     }
 
     /**

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Правила резервного копирования для Android 12+ (API 31+).
+    `allowBackup="false"` в манифесте уже отключает бэкап, но правила нужны и для
+    «переноса данных» на новый телефон: в prefs лежат ссылки подписок с токенами,
+    секрет Clash API и пароль локального прокси — они не должны покидать устройство.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <!-- sharedpref: proxy_uri (ссылки с ключами), clash_secret, local_proxy_password. -->
+        <exclude domain="sharedpref" path="." />
+        <!-- file: кэш конфига sing-box и логи с адресами узлов. -->
+        <exclude domain="file" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="file" path="." />
+    </device-transfer>
+</data-extraction-rules>

@@ -2933,6 +2933,46 @@ for smart_test in (
     assert smart_test in smart_test_code, f"SmartDnsListModelTest: нет {smart_test}"
 
 
+# --- Часть 13: фоновые операции UI, ротация логов и правила переноса данных ---
+app_log_code = read_text(f"{BASE}/AppLog.kt")
+assert "private const val OLD_FILE_NAME" in app_log_code, "Нет имени предыдущей ротации лога"
+assert "old.readText()" in app_log_code and "file.readText()" in app_log_code, \
+    "dump() обязан склеивать предыдущий файл ротации с текущим"
+for log_async in ("viewLifecycleOwner.lifecycleScope.launch", "Dispatchers.IO",
+                  "AppLog.dump()", "LogSharing.prepare(", "showLogsDialog("):
+    assert log_async in settings_code, f"shareLogs должен работать в фоне: нет {log_async}"
+assert "withContext(Dispatchers.IO) { AppLog.clear() }" in settings_code, \
+    "Кнопка «Очистить» должна чистить логи в фоне"
+assert "Нельзя удалить последний источник" in settings_code, \
+    "Последний источник подписки нельзя удалять: prefs молча подменят его дефолтным"
+assert "val prevDynamicColors = Prefs.isDynamicColorsEnabled(requireContext())" in settings_code and \
+    "activity?.recreate()" in settings_code, \
+    "Импорт бэкапа обязан пересоздать Activity при смене Material You"
+assert "Импортирован режим v2rayNG" in settings_code and \
+    "TunnelVpnService.ACTION_STOP" in settings_code, \
+    "Импорт режима v2rayNG не должен предлагать перезапуск встроенного VPN"
+assert "refreshCacheSnapshotAsync()" in servers_code, \
+    "onResume списка серверов не должен читать кэш конфига синхронно"
+assert "ActivityResultContracts.RequestPermission()" in main_code and \
+    "notificationPermissionLauncher.launch(" in main_code and \
+    "requestPermissions(" not in main_code, \
+    "Разрешение на уведомления запрашивается через Activity Result API"
+assert "override fun onDestroy()" in launcher_code and \
+    "isChangingConfigurations" in launcher_code and \
+    "TunnelVpnService.ACTION_STOP" in launcher_code, \
+    "Закрытие ярлыка мимо карточки должно гасить незавершённый запуск туннеля"
+
+rules_path = "app/src/main/res/xml/data_extraction_rules.xml"
+assert os.path.exists(rules_path), "Нет правил переноса данных (data_extraction_rules.xml)"
+rules_xml = read_text(rules_path)
+assert rules_xml.count('<exclude domain="sharedpref" path="." />') >= 2 and \
+    rules_xml.count('<exclude domain="file" path="." />') >= 2, \
+    "sharedpref и file обязаны исключаться из cloud-backup и device-transfer"
+assert 'android:dataExtractionRules="@xml/data_extraction_rules"' in manifest_code, \
+    "Манифест не ссылается на data_extraction_rules (Android 12+)"
+assert 'android:allowBackup="false"' in manifest_code, \
+    "allowBackup=false нужен для старых версий Android"
+
 print("OK: вкладки (главная/серверы/настройки), список серверов, режимы, шторка, "
       "Edge-to-Edge, ночная палитра, M3-диалоги, сегментированные настройки, хаптика "
       "и режим «Только Smart DNS» согласованы")

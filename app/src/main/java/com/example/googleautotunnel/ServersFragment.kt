@@ -239,7 +239,8 @@ class ServersFragment : Fragment(), TabScrollable {
         // и ей: обновляться будет onHiddenChanged в момент показа, а не парсинг
         // кэша на каждом возврате приложения.
         if (isHidden) return
-        refreshCacheSnapshot()
+        // Кэш конфига читается с диска: синхронное чтение блокировало бы главный поток.
+        refreshCacheSnapshotAsync()
         updateEmptyState()
         // Режим могли переключить в настройках: список переезжает на другой адаптер.
         syncDisplayMode()
@@ -998,17 +999,6 @@ class ServersFragment : Fragment(), TabScrollable {
     /** Пуст ли текущий список: в Smart DNS считаем строки своего адаптера. */
     private fun currentRowsEmpty(): Boolean =
         if (smartDnsMode) smartDnsAdapter.itemCount == 0 else adapter.itemCount == 0
-
-    /** Свежий снимок кэша стран: его обновляет сервис, читает UI-поток. */
-    private fun refreshCacheSnapshot() {
-        if (_binding == null) return
-        state.setCache(
-            NodeCountryCache.parse(
-                TunnelUi.tunnelPrefs(requireContext())
-                    .getString(TunnelVpnService.KEY_NODE_COUNTRY_CACHE, null)
-            )
-        )
-    }
 
     /** Загрузка списка узлов из Clash API: фон + результат на главном потоке. */
     private fun loadServers() {
