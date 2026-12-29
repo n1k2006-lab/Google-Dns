@@ -46,6 +46,7 @@ import com.google.android.material.chip.Chip
 import com.google.android.material.color.DynamicColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
+import com.google.android.material.slider.Slider
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
 import kotlinx.coroutines.Dispatchers
@@ -154,6 +155,7 @@ class SettingsFragment : Fragment(), TabScrollable {
         setupNotificationStyleSelector()
         setupThemeSelector()
         setupGlassModeSelector()
+        setupWallpaperFrost()
         setupBypassLocalDomainsSwitch()
         setupSmartDnsOptions()
         setupListeners()
@@ -558,6 +560,66 @@ class SettingsFragment : Fragment(), TabScrollable {
                 else -> R.string.glass_hint_off
             }
         )
+    }
+
+    /**
+     * Ползунок «Матовость обоев» (`0..100 %`).
+     *
+     * При перетаскивании значение сразу уходит в [MainActivity.updateWallpaperFrostLive] —
+     * блюр и scrim пересобираются в текущем окне без `recreate()`. В prefs значение
+     * попадает при отпускании пальца (и при программной установке), чтобы ввод не
+     * тормозил из-за записи на каждый кадр.
+     */
+    private fun setupWallpaperFrost() {
+        syncWallpaperFrost()
+        binding.wallpaperFrostSlider.addOnChangeListener { _, value, fromUser ->
+            val frost = GlassFxMath.clampWallpaperFrost(value.toInt())
+            updateWallpaperFrostValue(frost)
+            if (fromUser) {
+                // Живой предпросмотр при перетаскивании, без записи на каждый шаг.
+                (activity as? MainActivity)?.updateWallpaperFrostLive(frost)
+            } else if (!suppressListeners) {
+                // Программная установка (accessibility, импорт): сохраняем сразу.
+                Prefs.setWallpaperFrost(requireContext(), frost)
+                (activity as? MainActivity)?.updateWallpaperFrostLive(frost)
+            }
+        }
+        binding.wallpaperFrostSlider.addOnSliderTouchListener(
+            object : Slider.OnSliderTouchListener {
+                override fun onStartTrackingTouch(slider: Slider) = Unit
+
+                override fun onStopTrackingTouch(slider: Slider) {
+                    Prefs.setWallpaperFrost(
+                        requireContext(),
+                        GlassFxMath.clampWallpaperFrost(slider.value.toInt())
+                    )
+                }
+            }
+        )
+    }
+
+    /** Секция матовости видна только в режиме «Обои»: ползунок синхронизируется с prefs. */
+    private fun syncWallpaperFrost() {
+        val wallpaper = GlassMode.isWallpaper(Prefs.getGlassMode(requireContext()))
+        binding.wallpaperFrostContainer.isVisible = wallpaper
+        val frost = Prefs.getWallpaperFrost(requireContext())
+        suppressListeners = true
+        try {
+            binding.wallpaperFrostSlider.value = frost.toFloat()
+        } finally {
+            suppressListeners = false
+        }
+        updateWallpaperFrostValue(frost)
+    }
+
+    /** Подпись значения: «Прозрачно · 0 %», «55 %», «Матовое · 100 %». */
+    private fun updateWallpaperFrostValue(frostPercent: Int) {
+        val frost = GlassFxMath.clampWallpaperFrost(frostPercent)
+        binding.wallpaperFrostValue.text = when {
+            frost <= 0 -> getString(R.string.glass_frost_value_clear, frost)
+            frost >= 100 -> getString(R.string.glass_frost_value_matte, frost)
+            else -> getString(R.string.glass_frost_value_percent, frost)
+        }
     }
 
     /**
@@ -1348,6 +1410,8 @@ class SettingsFragment : Fragment(), TabScrollable {
             put("dynamic_colors", Prefs.isDynamicColorsEnabled(requireContext()))
             // Стиль прозрачности «Стекло»: без него после импорта вернулся бы плотный фон.
             put("glass_mode", Prefs.getGlassMode(requireContext()))
+            // Матовость обоев: иначе после импорта вернулся бы прежний баланс scrim/blur.
+            put("glass_wallpaper_frost", Prefs.getWallpaperFrost(requireContext()))
             // Режим «Только Smart DNS»: каталог серверов, выбранный адрес и блокировка
             // QUIC. Без них после переноса настроек пользователь получил бы пустой
             // список DNS — режим включить было бы нечем.
@@ -1654,6 +1718,22 @@ class SettingsFragment : Fragment(), TabScrollable {
                 )
                 syncGlassModeChips()
                 updateGlassModeHint(Prefs.getGlassMode(requireContext()))
+            }
+            // Матовость обоев: старый бэкап этого поля не содержит — тогда текущий
+            // ползунок не сбрасывается, а новый применяется сразу (и живьём, если
+            // recreate() из-за смены режима не случится).
+            if (obj.has("glass_wallpaper_frost")) {
+                Prefs.setWallpaperFrost(
+                    requireContext(),
+                    obj.optInt(
+                        "glass_wallpaper_frost",
+                        GlassFxMath.DEFAULT_WALLPAPER_FROST
+                    )
+                )
+                syncWallpaperFrost()
+                (activity as? MainActivity)?.updateWallpaperFrostLive(
+                    Prefs.getWallpaperFrost(requireContext())
+                )
             }
             // Режим «Только Smart DNS»: каждое поле восстанавливается, только если оно
             // есть в бэкапе — старый бэкап не должен обнулять каталог DNS и QUIC.

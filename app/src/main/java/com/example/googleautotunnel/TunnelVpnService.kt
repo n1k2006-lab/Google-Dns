@@ -1869,6 +1869,13 @@ class TunnelVpnService : VpnService() {
         activeSmartDnsPingMs = -1
         smartDnsScanActive = false
         lastSmartDnsProbeAt = 0L
+        // Флаги сервиса сбрасываем ДО публикации снимка. `TunnelState.effectivePhase()`
+        // доверяет `serviceRunning`/`serviceReady` больше самого снимка: при старом
+        // порядке `stopped()` уходил в UI, пока флаги ещё были true, и карточка главной
+        // замирала на «Активен» — последующий сброс флагов StateFlow уже не будил.
+        val wasActive = isRunning || boxService != null || platformAdapter.hasTun()
+        isRunning = false
+        isReady = false
         // Снимок сбрасываем сразу: плитка, виджет и ярлык Gemini не должны показывать
         // страну и пинг уже выключенного туннеля.
         TunnelState.stopped()
@@ -1876,7 +1883,7 @@ class TunnelVpnService : VpnService() {
         // синхронизацию страны (countrySyncThread) и действия со списком узлов. Иначе
         // после выключения VPN они продолжали сетевые пробы и показывали тосты.
         workers.cancelAll()
-        if (!isRunning && boxService == null && !platformAdapter.hasTun()) {
+        if (!wasActive) {
             startedByMonitor = false
             requestTileAndWidget()
             if (restart) {
@@ -1889,9 +1896,7 @@ class TunnelVpnService : VpnService() {
             }
             return
         }
-        isRunning = false
         startedByMonitor = false
-        isReady = false
         unregisterSystemWatchers()
         platformAdapter.stopDefaultInterfaceMonitor()
         stopProMonitor()

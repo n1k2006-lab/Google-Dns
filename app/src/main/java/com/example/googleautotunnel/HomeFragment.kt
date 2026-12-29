@@ -241,6 +241,13 @@ class HomeFragment : Fragment(), TabScrollable {
     private fun onToggleCardClick() {
         if (TunnelVpnService.isRunning) {
             TunnelUi.sendServiceAction(requireContext(), TunnelVpnService.ACTION_STOP)
+            // Страховка от дедупликации StateFlow: если снимок уже был STOPPED, повторная
+            // эмиссия не придёт — перерисовываем карточку по свежим флагам сервиса,
+            // чтобы «Активен» не висел до переключения вкладки.
+            val root = view ?: return
+            root.post {
+                if (_binding != null) render(TunnelState.snapshot())
+            }
             return
         }
         val intent = VpnService.prepare(requireContext())

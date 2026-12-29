@@ -74,4 +74,10 @@
     <string name="glass_hint_off">Стандартный плотный фон Material 3</string>
     <string name="glass_hint_gradient">Стеклянные карточки поверх встроенного градиента с подсветкой статуса</string>
     <string name="glass_hint_wallpaper">Стеклянные карточки поверх обоев рабочего стола с размытием</string>
+    <string name="glass_frost_title">Матовость обоев</string>
+    <string name="glass_frost_less">Прозрачнее</string>
+    <string name="glass_frost_more">Матовее</string>
+    <string name="glass_frost_value_percent">%1$d%%</string>
+    <string name="glass_frost_value_clear">Прозрачно · %1$d%%</string>
+    <string name="glass_frost_value_matte">Матовое · %1$d%%</string>
 </resources>

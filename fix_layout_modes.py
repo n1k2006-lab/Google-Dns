@@ -57,6 +57,11 @@
 # пробег света при переходе в RUNNING (playGlassGlint), матовую нижнюю навигацию
 # (GlassBottomNavDrawable), живой scrim обоев с тонировкой статуса (GlassWallpaperScrimDrawable)
 # и подписку на системный блюр (GlassBlurLiveSync).
+# Часть 19: проверяем ползунок «Матовость обоев» (GlassFxMath.wallpaperBlurRadiusDp /
+# wallpaperScrimAlpha / withAlpha, KEY_WALLPAPER_FROST, секция настроек, живой предпросмотр
+# через MainActivity.updateWallpaperFrostLive без recreate(), поле glass_wallpaper_frost в
+# бэкапе) и фикс зависшего статуса «Активен»: stopTunnel() гасит isRunning/isReady ДО
+# публикации TunnelState.stopped(), а главная перерисовывается сразу после «Стоп».
 
 import os
 import re
@@ -3707,6 +3712,92 @@ assert "private fun isGlassUiEnabled()" in home_code and \
     "В режиме «Выкл» блики подключаться не должны"
 assert "GlassSurfaceDrawables.attachGlassHighlight(binding.radarSummaryCard)" in radar_code, \
     "Карточка сводки радара не получает матовый блик"
+
+# --- Часть 19: ползунок «Матовость обоев» + фикс зависшего статуса «Активен» ---
+for marker in ("const val DEFAULT_WALLPAPER_FROST = 55",
+               "fun clampWallpaperFrost(raw: Int): Int = raw.coerceIn(0, 100)",
+               "fun wallpaperBlurRadiusDp(frostPercent: Int): Float",
+               "fun wallpaperScrimAlpha(frostPercent: Int, blurActive: Boolean): Int",
+               "fun withAlpha(color: Int, alpha: Int): Int"):
+    assert marker in fx_math_code, f"GlassFxMath: нет {marker}"
+assert "if (p <= 5) return 0f" in fx_math_code and \
+    "2f + (38f - 2f) * t" in fx_math_code, \
+    "Радиус блюра: 0 dp до 5 % и линейный рост до 38 dp"
+assert "24f + (218f - 24f) * t" in fx_math_code and \
+    "32f + (230f - 32f) * t" in fx_math_code, \
+    "Альфа scrim: разные диапазоны с блюром и без"
+
+assert 'const val KEY_WALLPAPER_FROST = "glass_wallpaper_frost"' in prefs_code, \
+    "В Prefs нет KEY_WALLPAPER_FROST"
+assert "fun getWallpaperFrost(context: Context): Int = GlassFxMath.clampWallpaperFrost(" \
+    in prefs_code, "Prefs не отдаёт матовость через GlassFxMath.clampWallpaperFrost"
+assert "fun setWallpaperFrost(context: Context, percent: Int)" in prefs_code, \
+    "Prefs не сохраняет матовость обоев"
+
+for view_id in ("wallpaperFrostContainer", "wallpaperFrostValue", "wallpaperFrostSlider"):
+    assert f"@+id/{view_id}" in settings_layout, f"В fragment_settings.xml нет {view_id}"
+assert "com.google.android.material.slider.Slider" in settings_layout, \
+    "Матовость обоев настраивается Material Slider"
+for slider_attr in ('android:valueFrom="0"', 'android:valueTo="100"',
+                    'android:stepSize="1"', 'app:labelBehavior="gone"'):
+    assert slider_attr in settings_layout, f"У ползунка матовости нет {slider_attr}"
+for frost_string in ("glass_frost_title", "glass_frost_less", "glass_frost_more",
+                     "glass_frost_value_percent", "glass_frost_value_clear",
+                     "glass_frost_value_matte"):
+    assert f'name="{frost_string}"' in glass_strings, f"В strings.xml нет {frost_string}"
+assert "Матовость обоев" in glass_strings and "Прозрачнее" in glass_strings and \
+    "Матовее" in glass_strings, "Нет подписей ползунка матовости"
+
+assert "private fun setupWallpaperFrost()" in settings_code and \
+    "setupWallpaperFrost()" in settings_code, "Ползунок матовости не подключён"
+assert "private fun syncWallpaperFrost()" in settings_code and \
+    "private fun updateWallpaperFrostValue(" in settings_code, \
+    "Нет синхронизации и подписи значения ползунка"
+assert "binding.wallpaperFrostContainer.isVisible = wallpaper" in settings_code, \
+    "Секция матовости обязана быть видна только в режиме «Обои»"
+assert "(activity as? MainActivity)?.updateWallpaperFrostLive(frost)" in settings_code, \
+    "Живой предпросмотр при перетаскивании не подключён"
+assert "Slider.OnSliderTouchListener" in settings_code and \
+    "onStopTrackingTouch" in settings_code, "Нет сохранения значения при отпускании"
+assert 'put("glass_wallpaper_frost", Prefs.getWallpaperFrost(requireContext()))' in settings_code, \
+    "Экспорт JSON должен сохранять glass_wallpaper_frost"
+assert 'obj.has("glass_wallpaper_frost")' in settings_code, \
+    "Импорт JSON должен читать glass_wallpaper_frost"
+
+assert "fun updateWallpaperFrostLive(frostPercent: Int)" in main_code, \
+    "MainActivity не умеет обновлять матовость живьём"
+assert "private fun resolveWallpaperScrimColor(frostPercent: Int, blurActive: Boolean): Int" \
+    in main_code, "Нет расчёта цвета scrim по матовости"
+assert "private fun enableWallpaperBlur(" in main_code and "radiusDp: Float" in main_code, \
+    "enableWallpaperBlur должен принимать радиус в dp"
+assert "if (radiusDp <= 0f) return disableWallpaperBlur()" in main_code, \
+    "Нулевая матовость обязана снимать системный блюр"
+assert "GlassFxMath.wallpaperScrimAlpha(frostPercent, blurActive)" in main_code, \
+    "Scrim не учитывает матовость"
+assert "GlassFxMath.withAlpha(" in main_code, "Альфа scrim должна подставляться через withAlpha"
+
+# Остановка туннеля: флаги сервиса гасятся до публикации снимка.
+stop_body = service.split("private fun stopTunnel(")[1]
+assert "val wasActive" in stop_body, \
+    "stopTunnel должен запоминать активность до сброса флагов"
+assert stop_body.index("isRunning = false") < stop_body.index("TunnelState.stopped()"), \
+    "isRunning обязан сбрасываться ДО TunnelState.stopped(), иначе UI замирает на «Активен»"
+assert stop_body.index("isReady = false") < stop_body.index("TunnelState.stopped()"), \
+    "isReady обязан сбрасываться ДО TunnelState.stopped()"
+assert "val root = view ?: return" in home_code and \
+    "render(TunnelState.snapshot())" in home_code, \
+    "Главная должна перерисовываться сразу после нажатия «Стоп»"
+
+for test_name in ("fun clampWallpaperFrost_limitsRangeAndKeepsDefault(",
+                  "fun wallpaperBlurRadiusDp_isZeroUntilFiveAndGrowsTo38(",
+                  "fun wallpaperScrimAlpha_isMonotonicForBothBlurStates(",
+                  "fun withAlpha_replacesOnlyAlphaChannel("):
+    assert test_name in fx_test_code, f"GlassFxMathTest: нет {test_name}"
+tunnel_state_test = read_text(
+    "app/src/test/java/com/example/googleautotunnel/TunnelStateTest.kt"
+)
+assert "fun stoppedSnapshotNeedsClearedServiceFlagsToWinOverRunningState(" in tunnel_state_test, \
+    "Нет теста на порядок обновления при остановке туннеля"
 
 print("OK: вкладки (главная/серверы/радар/настройки), список серверов, режимы, шторка, "
       "Edge-to-Edge, ночная палитра, M3-диалоги, сегментированные настройки, хаптика, "

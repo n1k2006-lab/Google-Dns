@@ -175,6 +175,35 @@ class TunnelStateTest {
         )
     }
 
+    /**
+     * Порядок обновления при остановке туннеля (фикс зависшего «Активен»).
+     *
+     * [TunnelState.effectivePhase] доверяет флагам сервиса больше самого снимка. Если
+     * `stopTunnel()` публикует `stopped()` раньше, чем сбрасывает `isRunning`/`isReady`,
+     * UI получает RUNNING и замирает: последующий сброс флагов StateFlow уже не будит.
+     * Поэтому сервис сначала гасит флаги, а снимок публикует вторым.
+     */
+    @Test
+    fun stoppedSnapshotNeedsClearedServiceFlagsToWinOverRunningState() {
+        val stopped = TunnelState.Snapshot()
+
+        assertEquals(
+            "старый порядок: флаги ещё true — карточка главной осталась бы «Активен»",
+            TunnelState.Phase.RUNNING,
+            TunnelState.effectivePhase(stopped, serviceRunning = true, serviceReady = true)
+        )
+        assertEquals(
+            "новый порядок stopTunnel(): флаги сброшены до публикации снимка",
+            TunnelState.Phase.STOPPED,
+            TunnelState.effectivePhase(stopped, serviceRunning = false, serviceReady = false)
+        )
+        assertEquals(
+            "пока isReady не сброшен, UI всё ещё считает туннель живым",
+            TunnelState.Phase.RUNNING,
+            TunnelState.effectivePhase(stopped, serviceRunning = false, serviceReady = true)
+        )
+    }
+
     @Test
     fun tileSubtitleShowsStateCountryAndPing() {
         assertEquals("Выкл", TunnelState.tileSubtitle(TunnelState.snapshot()))

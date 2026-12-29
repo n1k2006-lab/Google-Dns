@@ -67,6 +67,12 @@ object Prefs {
      */
     const val KEY_GLASS_MODE = "glass_mode"
 
+    /**
+     * Матовость обоев для режима `GlassMode.WALLPAPER`, проценты `0..100`
+     * (см. [GlassFxMath.clampWallpaperFrost]). Меняется ползунком в настройках.
+     */
+    const val KEY_WALLPAPER_FROST = "glass_wallpaper_frost"
+
     /** Пресеты задержки автоотключения VPN после ухода из целевого приложения. */
     val MONITOR_STOP_DELAY_SEC_PRESETS = intArrayOf(5, 15, 30, 60)
 
@@ -267,6 +273,22 @@ object Prefs {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         if (prefs.getString(KEY_GLASS_MODE, null) == normalized) return
         prefs.edit().putString(KEY_GLASS_MODE, normalized).apply()
+    }
+
+    /**
+     * Матовость обоев в процентах; вне диапазона приводится к `0..100`, отсутствие
+     * значения — к прежнему балансу [GlassFxMath.DEFAULT_WALLPAPER_FROST].
+     */
+    fun getWallpaperFrost(context: Context): Int = GlassFxMath.clampWallpaperFrost(
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getInt(KEY_WALLPAPER_FROST, GlassFxMath.DEFAULT_WALLPAPER_FROST)
+    )
+
+    fun setWallpaperFrost(context: Context, percent: Int) {
+        val normalized = GlassFxMath.clampWallpaperFrost(percent)
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        if (prefs.getInt(KEY_WALLPAPER_FROST, GlassFxMath.DEFAULT_WALLPAPER_FROST) == normalized) return
+        prefs.edit().putInt(KEY_WALLPAPER_FROST, normalized).apply()
     }
 
     /** Ближайший допустимый пресет задержки (5/15/30/60 секунд). */

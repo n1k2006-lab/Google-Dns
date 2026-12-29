@@ -42,9 +42,6 @@ class MainActivity : AppCompatActivity() {
 
     private companion object {
         private const val TAG = "MainActivity"
-
-        /** Радиус системного размытия обоев в режиме «Обои», dp (Android 12+). */
-        private const val BLUR_RADIUS_DP = 26f
     }
 
     private lateinit var binding: ActivityMainBinding
@@ -394,35 +391,35 @@ class MainActivity : AppCompatActivity() {
                 return
             }
         }
-        wallpaperBlurActive = enableWallpaperBlur()
-        applyWallpaperScrim(wallpaperBlurActive)
+        val frost = Prefs.getWallpaperFrost(this)
+        wallpaperBlurActive = enableWallpaperBlur(GlassFxMath.wallpaperBlurRadiusDp(frost))
+        applyWallpaperScrim(wallpaperBlurActive, frost)
         // Android 12+: системный блюр могут включить/выключить на ходу (экономия
         // батареи, настройки) — плотность scrim подстраивается без перезапуска экрана.
         glassBlurLiveSync.attach(this) { systemBlurEnabled ->
-            val active = if (systemBlurEnabled) enableWallpaperBlur() else disableWallpaperBlur()
-            val nextScrim = ContextCompat.getColor(
-                this,
-                if (active) R.color.glass_scrim_blur else R.color.glass_scrim_solid
+            val liveFrost = Prefs.getWallpaperFrost(this)
+            val active = if (systemBlurEnabled) {
+                enableWallpaperBlur(GlassFxMath.wallpaperBlurRadiusDp(liveFrost))
+            } else {
+                disableWallpaperBlur()
+            }
+            wallpaperScrimDrawable?.setScrimColor(
+                resolveWallpaperScrimColor(liveFrost, active)
             )
-            wallpaperScrimDrawable?.setScrimColor(nextScrim)
         }
     }
 
     /**
-     * Мягкий scrim поверх обоев: плотность зависит от доступности системного блюра,
-     * верхняя кромка подсвечивается цветом фазы туннеля (тонировка, не отдельный View).
+     * Мягкий scrim поверх обоев: плотность зависит от ползунка «Матовость обоев» и
+     * доступности системного блюра, верхняя кромка подсвечивается цветом фазы туннеля.
      */
-    private fun applyWallpaperScrim(blurActive: Boolean) {
-        val scrimColor = ContextCompat.getColor(
-            this,
-            if (blurActive) R.color.glass_scrim_blur else R.color.glass_scrim_solid
-        )
+    private fun applyWallpaperScrim(blurActive: Boolean, frostPercent: Int) {
         val initialPhase = TunnelState.effectivePhase(
             TunnelState.state.value,
             serviceRunning = TunnelVpnService.isRunning
         )
         val scrimDrawable = GlassWallpaperScrimDrawable(
-            initialScrimColor = scrimColor,
+            initialScrimColor = resolveWallpaperScrimColor(frostPercent, blurActive),
             initialTintColor = wallpaperTintForPhase(initialPhase)
         ).apply {
             setBreathing(initialPhase == TunnelState.Phase.STARTING)
@@ -433,14 +430,18 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * Системный blur обоев: Android 12+ и только если пользователь не отключил
-     * размытие в настройках системы. Ошибка прошивки не должна ронять запуск.
+     * размытие в настройках системы. Радиус приходит из ползунка «Матовость обоев»:
+     * `<= 0 dp` означает «обои без блюра». Ошибка прошивки не должна ронять запуск.
      */
     @Suppress("DEPRECATION")
-    private fun enableWallpaperBlur(): Boolean {
+    private fun enableWallpaperBlur(
+        radiusDp: Float = GlassFxMath.wallpaperBlurRadiusDp(Prefs.getWallpaperFrost(this))
+    ): Boolean {
+        if (radiusDp <= 0f) return disableWallpaperBlur()
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
         return try {
-            if (!windowManager.isCrossWindowBlurEnabled) return false
-            val blurPx = (BLUR_RADIUS_DP * resources.displayMetrics.density).roundToInt()
+            if (!windowManager.isCrossWindowBlurEnabled) return disableWallpaperBlur()
+            val blurPx = dpToPx(radiusDp).coerceIn(1, 150)
             window.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
             window.attributes = window.attributes.apply { blurBehindRadius = blurPx }
             // На части прошивок обои сквозь прозрачный windowBackground размывает
@@ -463,6 +464,38 @@ class MainActivity : AppCompatActivity() {
             }
         }
         return false
+    }
+
+    /** dp → px: радиусы блюра задаются в dp из ползунка матовости. */
+    private fun dpToPx(dp: Float): Int = (dp * resources.displayMetrics.density).roundToInt()
+
+    /**
+     * Цвет scrim обоев: RGB берётся из `glass_scrim_blur` / `glass_scrim_solid`, а альфа —
+     * из ползунка «Матовость обоев» (0 % — почти прозрачно, 100 % — плотное стекло).
+     */
+    private fun resolveWallpaperScrimColor(frostPercent: Int, blurActive: Boolean): Int {
+        val base = ContextCompat.getColor(
+            this,
+            if (blurActive) R.color.glass_scrim_blur else R.color.glass_scrim_solid
+        )
+        return GlassFxMath.withAlpha(
+            base,
+            GlassFxMath.wallpaperScrimAlpha(frostPercent, blurActive)
+        )
+    }
+
+    /**
+     * Живой предпросмотр ползунка «Матовость обоев»: блюр и scrim текущего окна
+     * пересобираются сразу, без `recreate()`. Работает только в режиме «Обои» и только
+     * если окно реально прозрачное (не было отката на градиент).
+     */
+    fun updateWallpaperFrostLive(frostPercent: Int) {
+        if (!GlassMode.isWallpaper(Prefs.getGlassMode(this))) return
+        if (wallpaperScrimDrawable == null) return
+        val frost = GlassFxMath.clampWallpaperFrost(frostPercent)
+        val blurActive = enableWallpaperBlur(GlassFxMath.wallpaperBlurRadiusDp(frost))
+        wallpaperBlurActive = blurActive
+        wallpaperScrimDrawable?.setScrimColor(resolveWallpaperScrimColor(frost, blurActive))
     }
 
     /**
