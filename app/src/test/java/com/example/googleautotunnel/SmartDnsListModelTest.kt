@@ -128,30 +128,47 @@ class SmartDnsListModelTest {
     }
 
     @Test
-    fun filtersAndCountsSplitGeminiAndFast() {
+    fun fastFilterUsesDnsLatencyNotFullHttpsTime() {
         val cache = mapOf(
-            xboxDoh.address to cached(GeminiProbe.Verdict.OK, httpMs = 90),
-            xboxIpv4.address to cached(GeminiProbe.Verdict.OK, httpMs = 200),
-            xboxDot.address to cached(GeminiProbe.Verdict.BLOCKED, httpMs = 40)
+            // HTTPS до Gemini медленный, но сам DNS быстрый — сервер «быстрый».
+            xboxDoh.address to cached(GeminiProbe.Verdict.OK, dnsMs = 20, httpMs = 480),
+            // Обратный случай: DNS медленный, HTTPS быстрый — в «быстрые» не попадает.
+            xboxIpv4.address to cached(GeminiProbe.Verdict.OK, dnsMs = 300, httpMs = 90),
+            xboxDot.address to cached(GeminiProbe.Verdict.BLOCKED, dnsMs = 30, httpMs = 40)
         )
         val rows = SmartDnsListModel.rows(all, null, null, cache, "", now)
         val counts = SmartDnsListModel.filterCounts(rows)
 
         assertEquals(4, counts.all)
         assertEquals("рабочих для Gemini — два", 2, counts.gemini)
-        assertEquals("быстрых (1..149 мс) — два", 2, counts.fast)
+        assertEquals("быстрых по DNS (1..149 мс) — два", 2, counts.fast)
 
-        assertEquals(4, SmartDnsListModel.filterRows(rows, SmartDnsListModel.Filter.ALL).size)
-        assertEquals(
-            setOf(xboxDoh.address, xboxIpv4.address),
-            SmartDnsListModel.filterRows(rows, SmartDnsListModel.Filter.GEMINI)
-                .map { it.address }.toSet()
-        )
         assertEquals(
             setOf(xboxDoh.address, xboxDot.address),
             SmartDnsListModel.filterRows(rows, SmartDnsListModel.Filter.FAST)
                 .map { it.address }.toSet()
         )
+
+        // Показ не изменился: в строке по-прежнему полная задержка (HTTPS важнее DNS).
+        val doh = rows.first { it.address == xboxDoh.address }
+        assertEquals(480, doh.latencyMs)
+        assertEquals(20, doh.dnsLatencyMs)
+    }
+
+    @Test
+    fun fastFilterFallsBackToTotalLatencyWhenDnsIsUnknown() {
+        val cache = mapOf(
+            // DNS-задержка не измерена (`-1`): решает полная, как раньше.
+            xboxDoh.address to cached(GeminiProbe.Verdict.OK, dnsMs = -1, httpMs = 60)
+        )
+        val rows = SmartDnsListModel.rows(all, null, null, cache, "", now)
+
+        assertEquals(
+            listOf(xboxDoh.address),
+            SmartDnsListModel.filterRows(rows, SmartDnsListModel.Filter.FAST)
+                .map { it.address }
+        )
+        assertEquals(1, SmartDnsListModel.filterCounts(rows).fast)
     }
 
     @Test

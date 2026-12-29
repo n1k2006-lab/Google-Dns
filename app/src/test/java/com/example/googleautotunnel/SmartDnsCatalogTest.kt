@@ -63,6 +63,35 @@ class SmartDnsCatalogTest {
     }
 
     @Test
+    fun dohWithoutPathNormalizesToDnsQuery() {
+        // Пользователь копирует и `https://xbox-dns.ru`, и `https://xbox-dns.ru/dns-query`:
+        // это один и тот же сервер, запись должна быть одна.
+        for (raw in listOf("https://xbox-dns.ru", "https://xbox-dns.ru/")) {
+            val parsed = SmartDnsCatalog.parseAddress(raw)
+            assertEquals(doh, parsed?.protocol)
+            assertEquals("https://xbox-dns.ru/dns-query", parsed?.normalizedAddress)
+            assertEquals("https://xbox-dns.ru/dns-query", parsed?.singBoxAddress)
+        }
+
+        // Нестандартный путь и query задаёт владелец сервера — их не трогаем.
+        assertEquals(
+            "https://dns.example.com/resolve",
+            SmartDnsCatalog.parseAddress("https://dns.example.com/resolve")?.normalizedAddress
+        )
+        assertEquals(
+            "https://dns.example.com/dns-query?foo=1",
+            SmartDnsCatalog.parseAddress("https://dns.example.com/dns-query?foo=1")
+                ?.normalizedAddress
+        )
+
+        // `addEntry` считает такие адреса дублем одного сервера, а не второй записью.
+        val base = listOf(SmartDnsCatalog.SmartDnsEntry("https://xbox-dns.ru/dns-query", "Xbox"))
+        val duplicate = SmartDnsCatalog.addEntry(base, "https://xbox-dns.ru", null)
+        assertEquals(1, duplicate!!.first.size)
+        assertEquals("https://xbox-dns.ru/dns-query", duplicate.second.address)
+    }
+
+    @Test
     fun parsesDotAddressesIncludingBareHosts() {
         val tls = SmartDnsCatalog.parseAddress("tls://xbox-dns.ru")
         assertEquals(dot, tls?.protocol)

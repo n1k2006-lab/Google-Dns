@@ -13,7 +13,8 @@ import java.net.URI
  * приводится к одному виду: [ParsedSmartDns.normalizedAddress] — идентификатор записи
  * (ключ кэша проверок), а [ParsedSmartDns.singBoxAddress] — строка, которую понимает
  * `dns.servers[].address` в `sing-box v1.10.7`:
- *  - DoH: `https://host[:port]/path` (сам sing-box добавляет `/dns-query`, если пути нет);
+ *  - DoH: `https://host[:port]/path` (пустой путь или `/` достраивается до `/dns-query`,
+ *    иначе `https://xbox-dns.ru` и `https://xbox-dns.ru/dns-query` были бы двумя записями);
  *  - DoT: `tls://host[:port]`;
  *  - plain UDP: `ip` (порт 53) или `udp://ip:port`.
  *
@@ -56,6 +57,9 @@ object SmartDnsCatalog {
     private const val DOH_SCHEME = "https://"
     private const val DOT_SCHEME = "tls://"
     private const val UDP_SCHEME = "udp://"
+
+    /** Стандартный путь DoH: сервер без пути отвечает 404, sing-box его не добавляет. */
+    private const val DEFAULT_DOH_PATH = "/dns-query"
 
     /** Стартовые серверы: показываются в списке до того, как пользователь что-то добавил. */
     val DEFAULT_ENTRIES: List<SmartDnsEntry> = listOf(
@@ -107,15 +111,21 @@ object SmartDnsCatalog {
             explicitPort in 1..65535 -> explicitPort
             else -> return null
         }
-        // Путь и query сохраняются как есть: путь DoH-сервера задаёт владелец
-        // (`/dns-query`, `/resolve`, …), подменять его нельзя.
+        // Пустой путь — это тот же DoH-сервер: `https://xbox-dns.ru` и
+        // `https://xbox-dns.ru/dns-query` должны давать одну запись, иначе сервер
+        // висел бы в списке дважды и проверялся дважды. Нестандартные пути
+        // (`/resolve`) и query (`?foo=1`) сохраняем как есть: их задаёт владелец.
+        val rawPath = uri.rawPath
+        val path = if (uri.rawQuery == null && (rawPath.isNullOrEmpty() || rawPath == "/")) {
+            DEFAULT_DOH_PATH
+        } else {
+            rawPath.orEmpty()
+        }
         val address = buildString {
             append(DOH_SCHEME).append(host)
             if (explicitPort != -1) append(':').append(port)
-            val path = uri.rawPath
-            if (path != null) append(path)
-            val query = uri.rawQuery
-            if (query != null) append('?').append(query)
+            append(path)
+            uri.rawQuery?.let { query -> append('?').append(query) }
         }
         return ParsedSmartDns(
             protocol = SmartDnsProtocol.DOH,

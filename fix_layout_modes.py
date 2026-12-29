@@ -2440,19 +2440,23 @@ assert "fun isFresh(entry: Entry?, now: Long): Boolean" in result_cache_code, \
     "Нет проверки свежести записи"
 
 # Сборщик конфига sing-box v1.10.7.
-assert 'const val BOOTSTRAP_DNS_ADDRESS = "1.1.1.1"' in smart_config_code, \
-    "Нет bootstrap-резолвера для доменов DoH/DoT"
+# Bootstrap ходит по TCP: провайдерский перехват UDP/53 иначе ломает резолв DoH/DoT.
+assert 'const val BOOTSTRAP_DNS_ADDRESS = "tcp://1.1.1.1"' in smart_config_code, \
+    "Bootstrap-резолвер должен ходить по TCP (tcp://1.1.1.1): UDP/53 перехватывает провайдер"
 # DNS VPN-интерфейса в Smart DNS — виртуальный адрес TUN, а не 1.1.1.1: у Cloudflare
 # есть DoT (порт 853), и Android в режиме «Частный DNS: Авто» уводил запросы мимо.
 assert 'const val TUN_DNS_ADDRESS = "172.19.0.2"' in smart_config_code, \
     "Нет TUN_DNS_ADDRESS (172.19.0.2): Android видел DoT у 1.1.1.1 и обходил Smart DNS"
-assert 'put("port", 53).put("outbound", DNS_OUT_TAG)' in smart_config_code, \
+assert '.put("port", 53)' in smart_config_code and \
+    '.put("outbound", DNS_OUT_TAG)' in smart_config_code, \
     "Нет резервного перехвата порта 53 (sniff может не пометить пакет как dns)"
-dot_rule_block = smart_config_code.split(
-    '.put("inbound", JSONArray().put(TUN_INBOUND_TAG))', 1
-)[-1][:400]
-assert '.put("port", 853)' in dot_rule_block and '.put("outbound", BLOCK_TAG)' in dot_rule_block, \
+dot_rule_block = smart_config_code.split('.put("port", 853)', 1)[-1][:200]
+assert '.put("outbound", BLOCK_TAG)' in dot_rule_block, \
     "Входящий DoT из tun-in на порт 853 должен блокироваться (иначе обход Smart DNS)"
+assert 'put("ip_version", 6)' in smart_config_code, \
+    "Прямой IPv6 из TUN должен блокироваться (иначе обход IPv4 SNI-прокси)"
+assert 'DOH_BLOCKED_DOMAINS' in smart_config_code and 'DOH_BLOCKED_IPS' in smart_config_code, \
+    "Браузерный DoH (dns.google, cloudflare-dns.com) должен блокироваться из TUN"
 assert 'const val BOOTSTRAP_DNS_ADDRESS' in smart_config_code and \
     'put("detour", DIRECT_TAG)' in smart_config_code, \
     "bootstrap-резолвер обязан идти через direct, иначе DNS-петля"
@@ -2520,6 +2524,7 @@ smart_dns_test_names = {
     "SmartDnsCatalogTest.kt": (
         "fun parsesUdpIpv4Addresses(",
         "fun parsesDohAddressesAndResolverFlag(",
+        "fun dohWithoutPathNormalizesToDnsQuery(",
         "fun parsesDotAddressesIncludingBareHosts(",
         "fun rejectsGarbageAddresses(",
         "fun entriesRoundTripThroughJson(",
@@ -2542,6 +2547,9 @@ smart_dns_test_names = {
         "fun quicRuleCanBeDisabled(",
         "fun dotOnPort853FromTunIsBlocked(",
         "fun port53IsCapturedEvenWithoutDnsSniffing(",
+        "fun bootstrapResolverUsesTcpDns(",
+        "fun browserDohOn443FromTunIsBlocked(",
+        "fun ipv6TrafficFromTunIsBlocked(",
         "fun tunDnsAddressIsVirtualAndNotCloudflare(",
         "fun secretIsWrittenIntoClashApi(",
         "fun invalidAddressThrows(",
@@ -2910,7 +2918,8 @@ for smart_test in (
     "fun rowsBuildStatusLatencyAndProtocolLabels(",
     "fun rowsShowShortErrorBadgeForFreshFailure(",
     "fun rowsSearchMatchesNameAddressProtocolAndResolvedIp(",
-    "fun filtersAndCountsSplitGeminiAndFast(",
+    "fun fastFilterUsesDnsLatencyNotFullHttpsTime(",
+    "fun fastFilterFallsBackToTotalLatencyWhenDnsIsUnknown(",
     "fun summaryCountsStatusesAndAveragesMeasuredLatency(",
 ):
     assert smart_test in smart_test_code, f"SmartDnsListModelTest: нет {smart_test}"

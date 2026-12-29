@@ -29,11 +29,15 @@ object SmartDnsListModel {
     /**
      * Готовая строка списка.
      *
-     * @param latencyMs измеренная задержка, мс; `-1` — проверки не было или кэш просрочен
+     * @param latencyMs измеренная задержка для показа (HTTPS-проба, иначе DNS), мс;
+     *   `-1` — проверки не было или кэш просрочен
      * @param resolvedIp адрес, который вернул DNS (только у свежей проверки)
      * @param reason причина ошибки/блокировки (только у свежей проверки)
      * @param isCurrent сервер, на котором сейчас работает туннель
      * @param isSelected сохранённый выбор (подсвечивается, когда туннель выключен)
+     * @param dnsLatencyMs только DNS-задержка, мс; `-1` — не измерена. Фильтр [Filter.FAST]
+     *   сравнивает порог именно с ней: в [latencyMs] входит ещё HTTPS-handshake до Gemini,
+     *   и порог 150 мс по нему почти никогда не проходил.
      */
     data class Row(
         val address: String,
@@ -46,7 +50,8 @@ object SmartDnsListModel {
         val resolvedIp: String?,
         val reason: String?,
         val isCurrent: Boolean,
-        val isSelected: Boolean
+        val isSelected: Boolean,
+        val dnsLatencyMs: Int = -1
     )
 
     /** Счётчики для подписей чипов (до применения выбранного фильтра). */
@@ -104,7 +109,8 @@ object SmartDnsListModel {
                 resolvedIp = if (fresh) cached?.resolvedIp else null,
                 reason = if (fresh) cached?.reason else null,
                 isCurrent = currentKey.isNotEmpty() && key == currentKey,
-                isSelected = selectedKey.isNotEmpty() && key == selectedKey
+                isSelected = selectedKey.isNotEmpty() && key == selectedKey,
+                dnsLatencyMs = if (fresh) cached?.dnsLatencyMs ?: -1 else -1
             )
             if (needle.isNotEmpty() && !matches(row, needle)) continue
             result.add(row)
@@ -116,15 +122,28 @@ object SmartDnsListModel {
     fun filterRows(rows: List<Row>, filter: Filter): List<Row> = when (filter) {
         Filter.ALL -> rows
         Filter.GEMINI -> rows.filter { it.status == GeminiRegions.Status.OK }
-        Filter.FAST -> rows.filter { it.latencyMs in 1 until FAST_LATENCY_LIMIT_MS }
+        Filter.FAST -> rows.filter { it.isFast() }
     }
 
     /** Счётчики чипов: считаются по всем строкам, поэтому видны сразу все категории. */
     fun filterCounts(rows: List<Row>): FilterCounts = FilterCounts(
         all = rows.size,
         gemini = rows.count { it.status == GeminiRegions.Status.OK },
-        fast = rows.count { it.latencyMs in 1 until FAST_LATENCY_LIMIT_MS }
+        fast = rows.count { it.isFast() }
     )
+
+    /**
+     * «Быстрый» сервер: порог сравнивается с DNS-задержкой, а не с полной.
+     *
+     * В [Row.latencyMs] (и в `totalLatencyMs`) входит ещё HTTPS-проба страницы Gemini:
+     * она одна занимает сотни миллисекунд, и фильтр `<150 мс` по ней почти всегда был
+     * пустым. Если DNS-задержка не измерена (`<= 0`), откатываемся на полную.
+     */
+    private fun Row.isFast(): Boolean {
+        val dns = dnsLatencyMs
+        val value = if (dns > 0) dns else latencyMs
+        return value in 1 until FAST_LATENCY_LIMIT_MS
+    }
 
     /**
      * Сводка под списком. Средняя задержка считается только по измеренным серверам:

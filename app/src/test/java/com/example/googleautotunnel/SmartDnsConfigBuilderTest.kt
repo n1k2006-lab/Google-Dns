@@ -79,19 +79,30 @@ class SmartDnsConfigBuilderTest {
         val routeRules = routeRuleList(root)
         // 1. Основной перехват DNS по sniff-метке.
         assertEquals("dns-out", routeRules[0].getString("outbound"))
-        // 2. Резерв: порт 53 уходит в dns-out, даже если sniff не пометил пакет.
+        // 2. Резерв: порт 53 из TUN уходит в dns-out, даже если sniff не пометил пакет.
         assertEquals(53, routeRules[1].getInt("port"))
         assertEquals("dns-out", routeRules[1].getString("outbound"))
         assertFalse("резервное правило не должно требовать sniff", routeRules[1].has("protocol"))
+        // Свои запросы sing-box (bootstrap, DoH/DoT) приходят не из TUN: без inbound
+        // правило заворачивало бы их в dns-out и получилась бы петля.
+        assertEquals(listOf("tun-in"), strings(routeRules[1].getJSONArray("inbound")))
         // 3. Входящий DoT из TUN блокируется: иначе Android/приложение ходит на :853
         // мимо правил DNS, и Smart DNS обходится.
         assertEquals(853, routeRules[2].getInt("port"))
         assertEquals(listOf("tun-in"), strings(routeRules[2].getJSONArray("inbound")))
         assertEquals("block", routeRules[2].getString("outbound"))
-        // 4. QUIC (HTTP/3) блокируется, чтобы браузеры не обходили Smart DNS.
-        assertEquals("quic", routeRules[3].getString("protocol"))
+        // 4-5. Браузерный DoH на :443 из TUN: по именам резолверов и по их адресам.
         assertEquals("block", routeRules[3].getString("outbound"))
-        assertEquals(4, routeRules.size)
+        assertTrue(routeRules[3].has("domain"))
+        assertEquals("block", routeRules[4].getString("outbound"))
+        assertTrue(routeRules[4].has("ip_cidr"))
+        // 6. Прямой IPv6 из TUN блокируется.
+        assertEquals(6, routeRules[5].getInt("ip_version"))
+        assertEquals("block", routeRules[5].getString("outbound"))
+        // 7. QUIC (HTTP/3) блокируется, чтобы браузеры не обходили Smart DNS.
+        assertEquals("quic", routeRules[6].getString("protocol"))
+        assertEquals("block", routeRules[6].getString("outbound"))
+        assertEquals(7, routeRules.size)
 
         // В этом режиме не должно быть ни узлов, ни селекторов, ни локального прокси.
         for (forbidden in listOf("proxy", "urltest", "http-in", "probe")) {
@@ -132,8 +143,9 @@ class SmartDnsConfigBuilderTest {
         val root = JSONObject(SmartDnsConfigBuilder.buildConfig("111.88.96.54", blockQuic = false))
         assertEquals(listOf("dns"), routeProtocols(root))
         val rules = routeRuleList(root)
-        // Без QUIC остаются перехват по sniff, резерв по порту 53 и блок DoT из TUN.
-        assertEquals(3, rules.size)
+        // Без QUIC остаются перехват по sniff, резерв порта 53, DoT, два DoH-правила
+        // и блок IPv6.
+        assertEquals(6, rules.size)
         assertEquals("dns-out", rules[1].getString("outbound"))
         assertEquals("block", rules[2].getString("outbound"))
         assertEquals(853, rules[2].getInt("port"))
@@ -165,7 +177,63 @@ class SmartDnsConfigBuilderTest {
         val fallback = routeRuleList(root).single { it.optInt("port", -1) == 53 }
         assertEquals("dns-out", fallback.getString("outbound"))
         assertFalse("правило по порту не должно зависеть от sniff", fallback.has("protocol"))
-        assertFalse(fallback.has("inbound"))
+        // Только tun-in: собственные запросы sing-box к bootstrap и DoH/DoT-серверам
+        // идут не из TUN, и заворот их в dns-out замкнул бы петлю.
+        assertEquals(listOf("tun-in"), strings(fallback.getJSONArray("inbound")))
+    }
+
+    /** Bootstrap ходит по TCP: перехват UDP/53 провайдером иначе ломает резолв DoH/DoT. */
+    @Test
+    fun bootstrapResolverUsesTcpDns() {
+        assertEquals("tcp://1.1.1.1", SmartDnsConfigBuilder.BOOTSTRAP_DNS_ADDRESS)
+
+        val root = JSONObject(SmartDnsConfigBuilder.buildConfig("tls://xbox-dns.ru"))
+        val bootstrap = root.getJSONObject("dns").getJSONArray("servers").getJSONObject(1)
+        assertEquals("tcp://1.1.1.1", bootstrap.getString("address"))
+        assertEquals("direct", bootstrap.getString("detour"))
+    }
+
+    /** Браузерный DoH на :443 из TUN блокируется по именам резолверов и по их адресам. */
+    @Test
+    fun browserDohOn443FromTunIsBlocked() {
+        val rules = routeRuleList(JSONObject(SmartDnsConfigBuilder.buildConfig("111.88.96.54")))
+
+        val byDomain = rules.single { it.has("domain") }
+        assertEquals(443, byDomain.getInt("port"))
+        assertEquals("block", byDomain.getString("outbound"))
+        assertEquals(listOf("tun-in"), strings(byDomain.getJSONArray("inbound")))
+        val domains = strings(byDomain.getJSONArray("domain"))
+        for (domain in listOf(
+            "dns.google",
+            "cloudflare-dns.com",
+            "one.one.one.one",
+            "mozilla.cloudflare-dns.com",
+            "dns.quad9.net",
+            "dns.adguard-dns.com"
+        )) {
+            assertTrue("в блок-лист DoH должен входить $domain", domain in domains)
+        }
+
+        val byIp = rules.single { it.has("ip_cidr") }
+        assertEquals(443, byIp.getInt("port"))
+        assertEquals("block", byIp.getString("outbound"))
+        assertEquals(listOf("tun-in"), strings(byIp.getJSONArray("inbound")))
+        assertEquals(
+            listOf("8.8.8.8/32", "8.8.4.4/32", "1.1.1.1/32", "1.0.0.1/32"),
+            strings(byIp.getJSONArray("ip_cidr"))
+        )
+    }
+
+    /** Прямой IPv6 из TUN блокируется: захардкоженные адреса Google шли бы мимо прокси. */
+    @Test
+    fun ipv6TrafficFromTunIsBlocked() {
+        val rule = routeRuleList(JSONObject(SmartDnsConfigBuilder.buildConfig("111.88.96.54")))
+            .single { it.has("ip_version") }
+
+        assertEquals(6, rule.getInt("ip_version"))
+        assertEquals("block", rule.getString("outbound"))
+        assertEquals(listOf("tun-in"), strings(rule.getJSONArray("inbound")))
+        assertFalse("правило не должно ограничивать порт", rule.has("port"))
     }
 
     /** DNS VPN-интерфейса — peer-адрес нашего TUN, а не Cloudflare (у него есть DoT). */
