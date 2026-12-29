@@ -34,6 +34,12 @@ class TunnelNotificationController(
     private val workers: BackgroundWorkers,
     private val isRunning: () -> Boolean,
     private val isCancelled: () -> Boolean,
+    /**
+     * Сервис уже выполняет остановку (`TunnelVpnService.stopTunnel`): уведомление
+     * снято, и ни один запоздавший тик не имеет права вернуть его в шторку.
+     * Второй, более ранний барьер — [isRunning]; вместе они закрывают оба окна гонки.
+     */
+    private val isStopping: () -> Boolean = { false },
     private val startForegroundFn: (id: Int, notification: Notification) -> Unit,
     private val loadFavorites: () -> Set<String>,
     private val loadBlacklisted: () -> Set<String>,
@@ -350,8 +356,19 @@ class TunnelNotificationController(
         manager.deleteNotificationChannel("tunnel_channel")
     }
 
+    /**
+     * Уведомление снято остановкой туннеля и воскрешать его нельзя.
+     *
+     * `isRunning == false` закрывает окно после сброса флагов, `isStopping` — окно
+     * между командой «Отключить» и сбросом флагов: `notify()`/`startForeground()`
+     * из запоздавшего тика (монитор скорости, смена узла, сборка списка серверов)
+     * вернули бы в шторку «зомби»-уведомление уже выключенного VPN.
+     */
+    private fun silenced(): Boolean = isStopping() || !isRunning()
+
     /** Первичный запуск foreground-уведомления (вызывать только на Main Thread при старте). */
     fun startForeground(text: String) {
+        if (silenced()) return
         // Новый запуск: прежние скорость/пинг/звезда относятся к прошлому туннелю.
         lastRxRate = -1L
         lastTxRate = -1L
@@ -407,7 +424,7 @@ class TunnelNotificationController(
      */
     fun onStyleChanged() {
         mainHandler.post {
-            if (!isRunning()) return@post
+            if (silenced()) return@post
             val rendered = currentRendered()
             lastRendered = rendered
             startForegroundFn(NOTIFICATION_ID, buildMainNotification(rendered))
@@ -437,6 +454,8 @@ class TunnelNotificationController(
      *    задержками / ⛔ у мёртвых.
      */
     fun showServerPicker(requestedPage: Int) {
+        // Остановка уже началась: список серверов не должен всплыть в шторке.
+        if (silenced()) return
         pickerPage = requestedPage
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
 
@@ -689,7 +708,7 @@ class TunnelNotificationController(
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
 
-        if (isCancelled()) return
+        if (isCancelled() || silenced()) return
         manager.notify(SERVERS_NOTIFICATION_ID, builder.build())
     }
 
@@ -712,7 +731,7 @@ class TunnelNotificationController(
      */
     private fun publishIfChanged(force: Boolean) {
         mainHandler.post {
-            if (!isRunning()) return@post
+            if (silenced()) return@post
             val rendered = currentRendered()
             if (!force && rendered == lastRendered) return@post
             lastRendered = rendered

@@ -1,6 +1,7 @@
 package com.example.googleautotunnel
 
 import android.app.AlarmManager
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -177,6 +178,12 @@ class TunnelVpnService : VpnService() {
         /** Шаг ожидания перед повтором: между шагами проверяем отмену работы. */
         private const val SMART_DNS_RETRY_STEP_MS = 1_000L
 
+        /**
+         * Страховка остановки: если закрытие libbox затянулось, сервис гасим по таймеру,
+         * иначе в шторке оставалась бы иконка «VPN» уже выключенного туннеля.
+         */
+        private const val STOP_SELF_WATCHDOG_MS = 1_500L
+
         @Volatile
         var isRunning: Boolean = false
             private set
@@ -198,6 +205,29 @@ class TunnelVpnService : VpnService() {
     @Volatile
     private var boxService: BoxService? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    /**
+     * Идёт остановка туннеля: уведомление уже снято, и ни один запоздавший тик
+     * (монитор скорости, смена узла, сборка списка серверов) не имеет права вернуть
+     * его в шторку. Сбрасывается в [startTunnel].
+     */
+    @Volatile
+    private var stopping = false
+
+    /**
+     * Страховка остановки: закрытие libbox идёт в [closeExecutor], но даже если движок
+     * залип, сервис обязан умереть — вместе с ним Android снимает VPN-интерфейс и
+     * остатки шторки. В нормальном сценарии `stopSelf()` приходит раньше таймера.
+     */
+    private val stopSelfWatchdog = Runnable {
+        // `stopping` здесь не проверяем: во время остановки он всегда true, а именно
+        // этот случай и страхуем. Достаточно того, что туннель выключен, ресурсы
+        // забраны и перезапуск не заказан.
+        if (!isRunning && boxService == null && !restartPending) {
+            AppLog.w(TAG, "Закрытие libbox затянулось — гасим сервис по таймауту")
+            stopSelf()
+        }
+    }
 
     /**
      * Туннель поднят в режиме «Только Smart DNS»: подписок, группы `proxy` и сканера
@@ -277,6 +307,8 @@ class TunnelVpnService : VpnService() {
             workers = workers,
             isRunning = { isRunning },
             isCancelled = ::isCancelled,
+            // Остановка уже началась: снятое уведомление нельзя «воскресить» тиком.
+            isStopping = { stopping },
             startForegroundFn = { id, notification -> startForeground(id, notification) },
             loadFavorites = { favoriteNodes(getSharedPreferences(PREFS_NAME, MODE_PRIVATE)) },
             loadBlacklisted = ::getBlacklistedNodes,
@@ -604,6 +636,10 @@ class TunnelVpnService : VpnService() {
         startedByMonitor = fromMonitor
         isRunning = true
         isReady = false
+        // Новый запуск: остановка больше не идёт, «зомби»-защита шторки снимается,
+        // а страховочный таймер прошлой остановки отменяется.
+        stopping = false
+        mainHandler.removeCallbacks(stopSelfWatchdog)
         ignoredNodes.clear()
         // Режим «Только Smart DNS» решает всё остальное: подписок нет, узлов нет,
         // стартовый сервер выбирает [SmartDnsSelector].
@@ -1894,14 +1930,35 @@ class TunnelVpnService : VpnService() {
         // порядке `stopped()` уходил в UI, пока флаги ещё были true, и карточка главной
         // замирала на «Активен» — последующий сброс флагов StateFlow уже не будил.
         val wasActive = isRunning || boxService != null || platformAdapter.hasTun()
+        // `stopping` закрывает второе окно «воскрешения»: тик монитора или смена узла,
+        // поставленные в очередь до сброса флагов, уже не публикуют уведомление
+        // (см. TunnelNotificationController.silenced()).
+        stopping = true
         isRunning = false
         isReady = false
         // Снимок сбрасываем сразу: плитка, виджет и ярлык Gemini не должны показывать
         // страну и пинг уже выключенного туннеля.
         TunnelState.stopped()
+        // Уведомление и иконка «VPN» — первое действие после сброса флагов, до любых
+        // binder-вызовов и сетевых таймаутов. Раньше `stopForeground` стоял ниже
+        // снятия вотчеров, отмены будильника и остановки монитора, а второй ID шторки
+        // (список серверов) не гасился вообще.
+        if (!restart) hideTunnelNotifications()
+        // Дескриптор TUN держит системную иконку «VpnService»: забираем его под общим
+        // замком сразу, не дожидаясь снятия вотчеров и остановки монитора, и отдаём
+        // на закрытие в отдельный поток.
+        val serviceToClose: BoxService?
+        val tunToClose: ParcelFileDescriptor?
+        synchronized(resourceLock) {
+            serviceToClose = boxService
+            boxService = null
+            tunToClose = platformAdapter.detachTunLocked()
+        }
         // Прерываем фоновые потоки до всех проверок: переключение сервера (switchThread),
         // синхронизацию страны (countrySyncThread) и действия со списком узлов. Иначе
         // после выключения VPN они продолжали сетевые пробы и показывали тосты.
+        // Ни один поток не дожидаемся: `cancelAll()` только прерывает, поэтому
+        // HTTP-таймауты Clash API и проб не тормозят остановку.
         workers.cancelAll()
         if (!wasActive) {
             startedByMonitor = false
@@ -1921,58 +1978,93 @@ class TunnelVpnService : VpnService() {
         unregisterSystemWatchers()
         platformAdapter.stopDefaultInterfaceMonitor()
         stopProMonitor()
-        if (!restart) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        }
         requestTileAndWidget()
         // Остановка: виджет обязан погасить «Активен» и метрики немедленно.
         requestWidgetForce()
 
-        // Забираем ресурсы под тем же замком, под которым их публикует запуск:
-        // либо здесь уже лежит готовый boxService, либо запуск увидит, что устарел.
-        val serviceToClose: BoxService?
-        val tunToClose: ParcelFileDescriptor?
-        synchronized(resourceLock) {
-            serviceToClose = boxService
-            boxService = null
-            tunToClose = platformAdapter.detachTunLocked()
-        }
-
         // Закрытие идёт в отдельном последовательном потоке: следующий запуск
         // дождётся его через lastCloseFuture и не займёт порты 9090/2080 дважды.
         submitCloseTask {
-            try {
-                serviceToClose?.close()
-            } catch (e: Exception) {
-                AppLog.e(TAG, "Ошибка остановки boxService", e)
-            }
-            try {
-                tunToClose?.close()
-            } catch (e: Exception) {
-                AppLog.e(TAG, "Ошибка закрытия TUN", e)
-            }
-            if (lifecycle.isCurrent(stopToken)) {
-                if (restart) {
-                    AppLog.i(TAG, "Ресурсы освобождены — поднимаем туннель заново")
-                    mainHandler.post {
-                        if (!lifecycle.isCurrent(stopToken)) return@post
-                        val fromMonitor = restartPendingFromMonitor
-                        restartPending = false
-                        startTunnel(fromMonitor)
-                    }
-                } else {
-                    mainHandler.post {
-                        if (lifecycle.isCurrent(stopToken)) stopSelf()
-                    }
-                }
-            } else {
-                // Туннель запустили заново: очередь перезапуска больше не актуальна,
-                // иначе следующий ACTION_RESTART проигнорировался бы как «уже в очереди».
+            closeTunnelResources(serviceToClose, tunToClose, stopToken, restart)
+        }
+        if (!restart) {
+            // Страховка: даже если libbox залип в закрытии, сервис обязан умереть —
+            // вместе с ним Android снимает VPN-интерфейс и остатки шторки.
+            mainHandler.postDelayed(stopSelfWatchdog, STOP_SELF_WATCHDOG_MS)
+        }
+    }
+
+    /**
+     * Снимает foreground-уведомление туннеля и оба его ID из шторки.
+     *
+     * `stopForeground(STOP_FOREGROUND_REMOVE)` убирает постоянное уведомление, но на
+     * части прошивок (MagicOS/HarmonyOS) запись остаётся до уничтожения сервиса,
+     * а список серверов живёт отдельным уведомлением ([SERVERS_NOTIFICATION_ID]) и
+     * раньше снимался только выбором сервера. Поэтому оба ID гасим явно.
+     */
+    private fun hideTunnelNotifications() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            // API < 24 не знает варианта с флагом: снимаем уведомление целиком.
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+        val manager = getSystemService(NotificationManager::class.java)
+        manager?.cancel(TunnelNotificationController.NOTIFICATION_ID)
+        manager?.cancel(TunnelNotificationController.SERVERS_NOTIFICATION_ID)
+    }
+
+    /**
+     * Закрывает TUN и libbox в [closeExecutor] и завершает остановку.
+     *
+     * Порядок закрытия проверен по [LibboxPlatformAdapter.openTunInterface]: адаптер
+     * отдаёт libbox сырой `established.fd`, но `ParcelFileDescriptor` остаётся
+     * владельцем в Java. Интерфейс `tun0` — и системная иконка «VPN» — живёт, пока
+     * открыт этот дескриптор, поэтому сначала закрываем его: иконка пропадает сразу,
+     * а TUN-ридер sing-box получает EBADF и выходит точно так же, как при системном
+     * `onRevoke()`. Обратный порядок (сначала `boxService.close()`) держал бы иконку
+     * до конца shutdown libbox, а `ParcelFileDescriptor.close()` после Go закрывал бы
+     * уже, возможно, переиспользованный номер дескриптора — то самое двойное закрытие.
+     */
+    private fun closeTunnelResources(
+        serviceToClose: BoxService?,
+        tunToClose: ParcelFileDescriptor?,
+        stopToken: Int,
+        restart: Boolean
+    ) {
+        try {
+            tunToClose?.close()
+        } catch (e: Exception) {
+            AppLog.e(TAG, "Ошибка закрытия TUN", e)
+        }
+        try {
+            serviceToClose?.close()
+        } catch (e: Exception) {
+            AppLog.e(TAG, "Ошибка остановки boxService", e)
+        }
+        if (!lifecycle.isCurrent(stopToken)) {
+            // Туннель запустили заново: очередь перезапуска больше не актуальна,
+            // иначе следующий ACTION_RESTART проигнорировался бы как «уже в очереди».
+            restartPending = false
+            AppLog.i(TAG, "Туннель запустили заново — сервис не останавливаем")
+            return
+        }
+        if (restart) {
+            AppLog.i(TAG, "Ресурсы освобождены — поднимаем туннель заново")
+            mainHandler.post {
+                if (!lifecycle.isCurrent(stopToken)) return@post
+                val fromMonitor = restartPendingFromMonitor
                 restartPending = false
-                AppLog.i(TAG, "Туннель запустили заново — сервис не останавливаем")
+                startTunnel(fromMonitor)
+            }
+        } else {
+            mainHandler.post {
+                if (lifecycle.isCurrent(stopToken)) stopSelf()
             }
         }
     }
+
 
     /**
      * Закрытие libbox/TUN в [closeExecutor]. Если сервис уже уничтожен и executor
@@ -1994,6 +2086,8 @@ class TunnelVpnService : VpnService() {
 
     override fun onDestroy() {
         stopTunnel()
+        // Страховочный таймер остановки больше не нужен: сервис уже уничтожается.
+        mainHandler.removeCallbacks(stopSelfWatchdog)
         // Уже отправленная задача закрытия libbox выполнится до конца, поток освободится.
         closeExecutor.shutdown()
         super.onDestroy()

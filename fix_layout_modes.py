@@ -75,6 +75,11 @@
 # GlassLensRefraction (RuntimeShader/RenderEffect на Android 13+ и Canvas-фолбэк),
 # GlassTiltTracker строго в onResume/onPause, оптический мениск на нижней кромке
 # fragmentContainer и фаски карточек на всех четырёх вкладках со снятием в onDestroyView.
+# Часть 22: проверяем мгновенную реакцию на «Отключить» — stopForeground(REMOVE) и явный
+# cancel обоих ID шторки сразу после сброса флагов (до вотчеров, монитора и закрытия
+# libbox), защиту уведомления от «воскрешения» (флаг stopping + silenced()), освобождение
+# дескриптора TUN ДО boxService.close(), отсутствие join()/cancelAndJoin() в остановке,
+# страховочный stopSelf по таймауту и то, что ACTION_STOP везде идёт через startService.
 
 
 import os
@@ -4157,6 +4162,100 @@ for border_drawable in ("bg_widget_glass_border", "bg_widget_glass_border_compac
     assert "@color/widget_lens_rim_outer" in border_code and \
         "@color/widget_lens_caustic_bottom" in border_code, \
         f"{border_drawable}: нет внешней грани и оптического каустика"
+
+# --- Часть 22: мгновенное снятие уведомления и системной иконки «VPN» ---
+# Кнопка «Отключить» должна гасить шторку сразу, а не после снятия вотчеров,
+# остановки монитора и закрытия libbox: пользователь ждёт реакции на нажатие.
+stop_body = service.split("private fun stopTunnel(")[1].split(
+    "private fun hideTunnelNotifications("
+)[0]
+assert "stopping = true" in stop_body, \
+    "stopTunnel обязан поднимать флаг stopping до сброса флагов"
+assert stop_body.index("isRunning = false") < stop_body.index("TunnelState.stopped()"), \
+    "Прошлый фикс порядка сломан: isRunning обязан сбрасываться ДО TunnelState.stopped()"
+assert stop_body.index("isReady = false") < stop_body.index("TunnelState.stopped()"), \
+    "Прошлый фикс порядка сломан: isReady обязан сбрасываться ДО TunnelState.stopped()"
+assert stop_body.index("TunnelState.stopped()") < stop_body.index("hideTunnelNotifications()"), \
+    "Уведомление снимается только после публикации снимка STOPPED"
+for after_hide in ("workers.cancelAll()",
+                   "unregisterSystemWatchers()",
+                   "stopProMonitor()",
+                   "detachTunLocked()",
+                   "submitCloseTask"):
+    assert stop_body.index("hideTunnelNotifications()") < stop_body.index(after_hide), \
+        f"«{after_hide}» выполняется раньше снятия уведомления — это и есть задержка"
+assert stop_body.index("detachTunLocked()") < stop_body.index("unregisterSystemWatchers()"), \
+    "Дескриптор TUN обязан забираться до снятия вотчеров: он держит иконку «VPN»"
+assert stop_body.index("detachTunLocked()") < stop_body.index("submitCloseTask"), \
+    "TUN и libbox забираются под замком до постановки задачи на закрытие"
+assert "closeTunnelResources(serviceToClose, tunToClose, stopToken, restart)" in stop_body, \
+    "Закрытие ресурсов должно идти через closeTunnelResources"
+assert "join()" not in stop_body and "cancelAndJoin" not in stop_body, \
+    "Остановка не имеет права ждать потоки/корутины с сетевыми таймаутами"
+assert "mainHandler.postDelayed(stopSelfWatchdog, STOP_SELF_WATCHDOG_MS)" in stop_body, \
+    "Нет страховочного stopSelf: залипший libbox оставил бы иконку «VPN» навсегда"
+assert "hideTunnelNotifications()" in stop_body, \
+    "stopTunnel обязан снимать уведомление через hideTunnelNotifications()"
+
+hide_body = service.split("private fun hideTunnelNotifications(")[1].split(
+    "private fun closeTunnelResources("
+)[0]
+assert "stopForeground(STOP_FOREGROUND_REMOVE)" in hide_body, \
+    "Нет мгновенного снятия foreground-уведомления"
+assert "stopForeground(true)" in hide_body, \
+    "Нет фолбэка stopForeground(true) для API < 24"
+assert "cancel(TunnelNotificationController.NOTIFICATION_ID)" in hide_body, \
+    "Основное уведомление обязано гаситься и через NotificationManager.cancel"
+assert "cancel(TunnelNotificationController.SERVERS_NOTIFICATION_ID)" in hide_body, \
+    "Список серверов — отдельный ID: его тоже нужно гасить при остановке"
+
+close_body = service.split("private fun closeTunnelResources(")[1].split(
+    "private fun submitCloseTask("
+)[0]
+assert close_body.index("tunToClose?.close()") < close_body.index("serviceToClose?.close()"), \
+    "Сначала освобождаем дескриптор TUN (иконка «VPN»), потом закрываем libbox"
+assert "if (!lifecycle.isCurrent(stopToken))" in close_body and \
+    "lifecycle.isCurrent(stopToken)) stopSelf()" in close_body, \
+    "Закрытие ресурсов обязано учитывать поколение запуска и гасить сервис"
+
+# Защита от «воскрешения» уведомления: запоздавший тик не вернёт его в шторку.
+assert "private val isStopping: () -> Boolean = { false }" in notifications_code, \
+    "Контроллер шторки обязан принимать признак «идёт остановка»"
+assert "isStopping = { stopping }" in service, \
+    "Сервис не передаёт флаг stopping в контроллер уведомлений"
+assert "private fun silenced(): Boolean = isStopping() || !isRunning()" in notifications_code, \
+    "Нет общей проверки «уведомление уже снято»"
+assert notifications_code.count("if (silenced()) return") >= 2, \
+    "startForeground и список серверов обязаны молчать во время остановки"
+assert notifications_code.count("if (silenced()) return@post") >= 2, \
+    "publishIfChanged и onStyleChanged обязаны молчать во время остановки"
+assert "if (!isRunning()) return@post" not in notifications_code, \
+    "Проверка isRunning заменена на silenced(): второй барьер не должен теряться"
+start_body = service.split("private fun startTunnel(")[1][:1200]
+assert "stopping = false" in start_body and \
+    "mainHandler.removeCallbacks(stopSelfWatchdog)" in start_body, \
+    "Новый запуск обязан снимать флаг stopping и страховочный таймер остановки"
+assert "mainHandler.removeCallbacks(stopSelfWatchdog)" in service.split(
+    "override fun onDestroy()"
+)[1][:400], "onDestroy обязан снимать страховочный таймер остановки"
+
+# ACTION_STOP — обычный startService: startForegroundService на «стоп» заставил бы
+# Android требовать повторного startForeground() и подсвечивал бы сервис в шторке.
+assert "val startsService = action == TunnelVpnService.ACTION_START ||" in helper_code and \
+    "action == TunnelVpnService.ACTION_RESTART" in helper_code, \
+    "startForegroundService допустим только для START/RESTART"
+assert "context.startService(intent)" in helper_code, \
+    "ACTION_STOP (и остальные команды) обязаны идти через startService"
+tile_code = read_text(f"{BASE}/TunnelTileService.kt")
+assert "startService(stopIntent)" in tile_code, \
+    "Плитка обязана останавливать туннель через startService"
+widget_stop_branch = widget_provider_code.split("TunnelVpnService.ACTION_STOP")[0][-240:]
+assert "startService(" in widget_stop_branch and \
+    "startForegroundService(" not in widget_stop_branch, \
+    "Виджет обязан останавливать туннель через startService"
+assert "applicationContext.startService(" in launcher_code or \
+    "startService(Intent(this, TunnelVpnService::class.java)" in launcher_code, \
+    "Ярлык Gemini обязан останавливать туннель через startService"
 
 print("OK: вкладки (главная/серверы/радар/настройки), список серверов, режимы, шторка, "
       "Edge-to-Edge, ночная палитра, M3-диалоги, сегментированные настройки, хаптика, "
