@@ -3,8 +3,6 @@ package com.example.googleautotunnel
 import android.content.Context
 
 import org.json.JSONObject
-import java.net.Authenticator
-import java.net.PasswordAuthentication
 import java.net.URL
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -26,7 +24,8 @@ class GeminiScanner(
     private val nodeStatusText: (String) -> String,
     private val formatNodeLabel: (nodeTag: String, delay: Int) -> String,
     private val loadBlacklisted: () -> Set<String>,
-    private val selectNode: (String) -> Unit,
+    /** Переключение рабочего селектора; `false` — Clash API узел не принял. */
+    private val selectNode: (String) -> Boolean,
     private val clearIgnoredNodes: () -> Unit,
     private val saveLastNode: (String) -> Unit,
     private val updateNotification: (String) -> Unit,
@@ -39,13 +38,31 @@ class GeminiScanner(
     private val delayParallelism: Int
 ) {
 
+    /**
+     * Результат проверки узла.
+     *
+     * @param error причина, по которой страну/страницу определить не удалось. Поле
+     *   локальное для конкретной пробы: общий `lastProbeError` на весь сканер давал
+     *   гонку — фоновый health-watch и `afterNodeThread` перезаписывали ошибку ручного
+     *   скана, и в отчёте оказывалась причина от совсем другого узла.
+     */
     data class NodeState(
         val country: String?,
         val status: GeminiRegions.Status,
         val pageVerified: Boolean,
         val trusted: Boolean,
-        val determined: Boolean
+        val determined: Boolean,
+        val error: String? = null
     )
+
+    /** Ответ локального прокси: тело либо причина отказа. */
+    private data class ProxyFetch(val body: String?, val error: String?)
+
+    /** Вердикт страницы и причина, по которой его не удалось получить. */
+    private data class PageProbe(val verdict: GeminiProbe.Verdict, val error: String?)
+
+    /** Страна выхода и причина, по которой её не удалось определить. */
+    private data class CountryProbe(val country: String?, val error: String?)
 
     companion object {
         private const val TAG = "GeminiScanner"
@@ -75,7 +92,7 @@ class GeminiScanner(
         private const val PROBE_RETRY_DELAY_MS = 800L
 
         /** Даём sing-box время применить `selectProxy`, прежде чем идти в сеть. */
-        private const val PROBE_WARMUP_DELAY_MS = 400L
+        private const val PROBE_WARMUP_DELAY_MS = 80L
         private const val MAX_DELAY_CHECKS = 40
         private const val BROWSER_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) " +
@@ -178,9 +195,6 @@ class GeminiScanner(
     private var lastAutoGeminiScanAt = 0L
 
     @Volatile
-    private var lastProbeError: String? = null
-
-    @Volatile
     private var localProxyPassword: String = ""
 
     val isScanActive: Boolean
@@ -193,22 +207,16 @@ class GeminiScanner(
         stopHealthWatch()
     }
 
-    /** Включает Basic-авторизацию локального прокси (отдельный от Clash API пароль). */
+    /**
+     * Кэширует пароль локального прокси (`http-in`).
+     *
+     * Глобальный `Authenticator.setDefault` больше не нужен: все запросы к
+     * `127.0.0.1:2080` идут через [LocalProxyHttpClient], который ставит
+     * `Proxy-Authorization` в первом же пакете. Глобальный `Authenticator` лишь
+     * подменял поведение чужих `HttpURLConnection` во всём процессе.
+     */
     fun installLocalProxyAuth() {
         localProxyPassword = Prefs.getLocalProxyPassword(context)
-        try {
-            Authenticator.setDefault(object : Authenticator() {
-                override fun getPasswordAuthentication(): PasswordAuthentication? {
-                    if (requestorType != RequestorType.PROXY) return null
-                    return PasswordAuthentication(
-                        SubscriptionParser.LOCAL_PROXY_USER,
-                        localProxyPasswordValue().toCharArray()
-                    )
-                }
-            })
-        } catch (e: Exception) {
-            AppLog.w(TAG, "Не удалось включить авторизацию локального прокси", e)
-        }
     }
 
     /**
@@ -266,12 +274,17 @@ class GeminiScanner(
                 return@start
             }
             if (requested != null) {
-                selectNode(requested)
+                if (!selectNode(requested)) {
+                    // Clash API узел не принял: «доверять» несуществующий выбор нельзя.
+                    AppLog.w(TAG, "Не удалось выбрать узел $requested для доверия")
+                    toast("Не удалось переключиться на выбранный узел")
+                    return@start
+                }
                 if (isCancelled()) return@start
             }
             selectProbeNodeInternal(node)
             if (isCancelled()) return@start
-            val country = probeExitCountry(System.currentTimeMillis() + SINGLE_PROBE_BUDGET_MS)
+            val country = probeExitCountry(System.currentTimeMillis() + SINGLE_PROBE_BUDGET_MS).country
             if (isCancelled()) return@start
             synchronized(countryCacheLock) {
                 val entries = loadCountryCache()
@@ -351,7 +364,8 @@ class GeminiScanner(
                 }
                 selectProbeNodeInternal(node)
                 if (healthGeneration.get() != token || isCancelled()) break
-                if (fetchGeminiVerdict(GeminiProbe.PAGE_URL) != GeminiProbe.Verdict.BLOCKED) continue
+                val page = fetchGeminiVerdict(GeminiProbe.PAGE_URL)
+                if (page.verdict != GeminiProbe.Verdict.BLOCKED) continue
                 AppLog.w(TAG, "Страница Gemini перестала открываться через $node — ищем другой сервер")
                 rememberNodeState(node, null, GeminiProbe.Verdict.BLOCKED, GeminiRegions.Status.UNSUPPORTED)
                 verifyGeminiAsync(force = true)
@@ -398,7 +412,7 @@ class GeminiScanner(
     private fun fetchThroughLocalProxy(
         url: String,
         timeoutMs: Int = COUNTRY_PROBE_TIMEOUT_MS
-    ): String? {
+    ): ProxyFetch {
         return try {
             val response = LocalProxyHttpClient.get(
                 url = url,
@@ -408,57 +422,78 @@ class GeminiScanner(
                 followRedirects = true
             )
             when (response.statusCode) {
-                in 200..299 -> response.body
+                in 200..299 -> ProxyFetch(response.body, null)
                 else -> {
-                    lastProbeError = when (response.statusCode) {
+                    val error = when (response.statusCode) {
                         407 -> "локальный прокси требует авторизацию (HTTP 407)"
                         else -> "HTTP ${response.statusCode} ($url)"
                     }
-                    AppLog.w(TAG, "Запрос через $url: $lastProbeError")
-                    null
+                    AppLog.w(TAG, "Запрос через $url: $error")
+                    ProxyFetch(null, error)
                 }
             }
         } catch (e: Exception) {
-            lastProbeError = describeProxyError(e, url)
-            AppLog.w(TAG, "Запрос через $url не удался: $lastProbeError")
-            null
+            val error = describeProxyError(e, url)
+            AppLog.w(TAG, "Запрос через $url не удался: $error")
+            ProxyFetch(null, error)
         }
     }
 
-    private fun probeExitCountry(deadlineMs: Long = 0L): String? {
-        val urls = listOf(GeminiRegions.COUNTRY_API_URL) + GeminiRegions.FALLBACK_PROBE_URLS
-        lastProbeError = null
+    /**
+     * @param fastOnly один быстрый запрос к основному API. Обычный скан уже получил
+     *   `OK` от страницы Gemini: перебирать шесть гео-URL ради подписи страны
+     *   бессмысленно, пользователь ждёт рабочий узел.
+     * @return страна выхода и причина, по которой её не удалось определить
+     */
+    private fun probeExitCountry(deadlineMs: Long = 0L, fastOnly: Boolean = false): CountryProbe {
+        val urls = if (fastOnly) {
+            listOf(GeminiRegions.COUNTRY_API_URL)
+        } else {
+            listOf(GeminiRegions.COUNTRY_API_URL) + GeminiRegions.FALLBACK_PROBE_URLS
+        }
+        var error: String? = null
         for ((index, url) in urls.withIndex()) {
-            if (isCancelled()) return null
+            if (isCancelled()) return CountryProbe(null, error)
             val now = System.currentTimeMillis()
             if (!ProbeBudget.canProbe(deadlineMs, now)) {
-                lastProbeError = "закончилось время проверки региона"
+                error = "закончилось время проверки региона"
                 break
             }
             if (index >= ProbeBudget.maxUrls(deadlineMs, now, urls.size)) break
-            val attempts = ProbeBudget.attempts(deadlineMs, now)
+            val attempts = if (fastOnly) 1 else ProbeBudget.attempts(deadlineMs, now)
             for (attempt in 1..attempts) {
-                if (isCancelled()) return null
-                val body = fetchThroughLocalProxy(url)
+                if (isCancelled()) return CountryProbe(null, error)
+                val fetched = fetchThroughLocalProxy(url)
+                if (fetched.error != null) error = fetched.error
+                val body = fetched.body
                 if (body != null) {
                     val code = GeminiRegions.parseProbeResponse(url, body)
-                    if (code != null) return code
-                    lastProbeError = "непонятный ответ $url"
+                    if (code != null) return CountryProbe(code, null)
+                    error = "непонятный ответ $url"
                 }
                 if (attempt < attempts) {
                     try {
                         Thread.sleep(PROBE_RETRY_DELAY_MS)
                     } catch (_: InterruptedException) {
                         Thread.currentThread().interrupt()
-                        return null
+                        return CountryProbe(null, error)
                     }
                 }
             }
         }
-        return null
+        return CountryProbe(null, error)
     }
 
-    private fun probeNodeState(node: String, deadlineMs: Long = 0L): NodeState {
+    /**
+     * @param fastReturnOnPageOk обычный скан: страница Gemini уже открылась, поэтому
+     *   страну берём из кэша/тега или одним быстрым гео-запросом — иначе пользователь
+     *   ждал бы до 6 секунд перебора шести гео-URL, уже имея рабочий узел
+     */
+    private fun probeNodeState(
+        node: String,
+        deadlineMs: Long = 0L,
+        fastReturnOnPageOk: Boolean = false
+    ): NodeState {
         if (isCancelled()) return cancelledNodeState()
         val entries = loadCountryCache()
         val now = System.currentTimeMillis()
@@ -476,15 +511,22 @@ class GeminiScanner(
         selectProbeNodeInternal(node)
         if (isCancelled()) return cancelledNodeState()
 
+        // Ошибка хранится локально: общий `lastProbeError` перезаписывался фоновыми
+        // пробами и подменял причину в отчёте о ручном скане.
+        var error: String? = null
         var verdict = GeminiProbe.Verdict.UNKNOWN
         if (ProbeBudget.canProbe(deadlineMs, System.currentTimeMillis())) {
-            verdict = fetchGeminiVerdict(GeminiProbe.PAGE_URL)
+            val page = fetchGeminiVerdict(GeminiProbe.PAGE_URL)
+            verdict = page.verdict
+            error = page.error
             if (verdict == GeminiProbe.Verdict.UNKNOWN &&
                 ProbeBudget.canProbe(deadlineMs, System.currentTimeMillis())
             ) {
                 for (url in GeminiProbe.SECONDARY_URLS) {
                     if (isCancelled()) return cancelledNodeState()
-                    verdict = fetchGeminiVerdict(url)
+                    val secondary = fetchGeminiVerdict(url)
+                    verdict = secondary.verdict
+                    if (secondary.error != null) error = secondary.error
                     if (verdict != GeminiProbe.Verdict.UNKNOWN) break
                 }
             }
@@ -492,12 +534,20 @@ class GeminiScanner(
 
         if (isCancelled()) return cancelledNodeState()
 
-        val country = when {
-            verdict == GeminiProbe.Verdict.BLOCKED -> null
+        val countryProbe = when {
+            verdict == GeminiProbe.Verdict.BLOCKED -> CountryProbe(null, null)
+            fastReturnOnPageOk && verdict == GeminiProbe.Verdict.OK -> {
+                // Страна из кэша или из тега узла — без сети; иначе один быстрый запрос.
+                val known = cached?.country ?: GeminiRegions.codeOfTag(node).ifEmpty { null }
+                if (known != null) CountryProbe(known, null) else probeExitCountry(deadlineMs, fastOnly = true)
+            }
             ProbeBudget.canProbe(deadlineMs, System.currentTimeMillis()) -> probeExitCountry(deadlineMs)
-            else -> null
+            else -> CountryProbe(null, null)
         }
         if (isCancelled()) return cancelledNodeState()
+        val country = countryProbe.country
+        // Ошибку страницы показываем первой: она объясняет вердикт, гео — лишь резерв.
+        if (error == null) error = countryProbe.error
         val geoStatus = if (country != null) {
             GeminiRegions.status(country)
         } else {
@@ -511,7 +561,8 @@ class GeminiScanner(
             status = status,
             pageVerified = verdict == GeminiProbe.Verdict.OK,
             trusted = false,
-            determined = country != null || verdict != GeminiProbe.Verdict.UNKNOWN
+            determined = country != null || verdict != GeminiProbe.Verdict.UNKNOWN,
+            error = error
         )
     }
 
@@ -544,7 +595,7 @@ class GeminiScanner(
         AppLog.i(TAG, "Узел $node: страна=${country ?: "?"}, страница=$verdict, статус=$status")
     }
 
-    private fun fetchGeminiVerdict(url: String): GeminiProbe.Verdict {
+    private fun fetchGeminiVerdict(url: String): PageProbe {
         return try {
             val response = LocalProxyHttpClient.get(
                 url = url,
@@ -565,16 +616,17 @@ class GeminiScanner(
             val redirect = if (location.isNullOrBlank()) "" else " → $location"
             if (code in 200..399) {
                 AppLog.i(TAG, "Gemini-страница $url: HTTP $code$redirect = $verdict")
+                PageProbe(verdict, null)
             } else {
                 // 403/429/5xx раньше терялись: узел оставался «непроверенным» без причины.
-                lastProbeError = "Gemini HTTP $code"
-                AppLog.w(TAG, "Gemini-страница $url: HTTP $code$redirect = $verdict ($lastProbeError)")
+                val error = "Gemini HTTP $code"
+                AppLog.w(TAG, "Gemini-страница $url: HTTP $code$redirect = $verdict ($error)")
+                PageProbe(verdict, error)
             }
-            verdict
         } catch (e: Exception) {
-            lastProbeError = describeProxyError(e, url)
-            AppLog.w(TAG, "Проверка Gemini через $url не удалась: $lastProbeError")
-            GeminiProbe.Verdict.UNKNOWN
+            val error = describeProxyError(e, url)
+            AppLog.w(TAG, "Проверка Gemini через $url не удалась: $error")
+            PageProbe(GeminiProbe.Verdict.UNKNOWN, error)
         }
     }
 
@@ -657,14 +709,17 @@ class GeminiScanner(
             ordered.firstOrNull { it.status == GeminiRegions.Status.OK }
                 ?.let { known ->
                     val entry = cache[known.name]
-                    if (!known.current) selectNode(known.name)
-                    finishGeminiPick(
-                        node = known.name,
-                        country = entry?.country,
-                        delay = known.delay,
-                        pageVerified = entry?.pageOk == true || entry?.trusted == true
-                    )
-                    return
+                    if (known.current || selectNode(known.name)) {
+                        finishGeminiPick(
+                            node = known.name,
+                            country = entry?.country,
+                            delay = known.delay,
+                            pageVerified = entry?.pageOk == true || entry?.trusted == true
+                        )
+                        return
+                    }
+                    // Clash API узел не принял: не выдаём его за выбранный, проверяем дальше.
+                    AppLog.w(TAG, "Не удалось выбрать узел ${known.name} из кэша — продолжаем скан")
                 }
         }
 
@@ -728,6 +783,9 @@ class GeminiScanner(
         var unknownCount = 0
         var bestOk: Triple<String, String?, Int>? = null
         var bestOkPageVerified = false
+        // Причина последней неудачи — локальная переменная скана: общий lastProbeError
+        // перезаписывался health-watch и подменял текст отчёта.
+        var lastError: String? = null
         // Обычный скан не должен «сдаться» после нескольких мёртвых узлов подряд.
         // Полный проход (`sweepAll`) не обрывается вовсе: его ограничивают бюджет
         // GEMINI_SWEEP_BUDGET_MS и лимит MAX_GEMINI_SWEEP, иначе часть живых серверов
@@ -740,15 +798,21 @@ class GeminiScanner(
             if (!ProbeBudget.canProbe(deadlineMs, System.currentTimeMillis())) break
 
             checked++
-            val state = probeNodeState(candidate.name, deadlineMs)
+            // Обычный скан: страница уже открылась — не тратим время на перебор гео-URL.
+            val state = probeNodeState(
+                candidate.name,
+                deadlineMs,
+                fastReturnOnPageOk = !sweepAll
+            )
             if (isCancelled()) return
             if (!state.determined) {
                 probeFailures++
                 unknownCount++
+                lastError = state.error ?: lastError
                 AppLog.w(
                     TAG,
                     "Узел ${candidate.name}: ни страну, ни страницу Gemini определить не удалось" +
-                        (lastProbeError?.let { " ($it)" } ?: "")
+                        (state.error?.let { " ($it)" } ?: "")
                 )
                 if (probeFailures >= failureLimit) break
                 TunnelState.scanProgress(checked, scanTotal, okCount)
@@ -764,8 +828,17 @@ class GeminiScanner(
                         bestOkPageVerified = state.pageVerified
                     }
                     if (!sweepAll) {
-                        if (clashApi.currentSelectedNode() != candidate.name) {
-                            selectNode(candidate.name)
+                        if (clashApi.currentSelectedNode() != candidate.name &&
+                            !selectNode(candidate.name)
+                        ) {
+                            // Clash API не принял узел: успешный выбор не показываем,
+                            // last_node не трогаем и продолжаем искать дальше.
+                            AppLog.w(
+                                TAG,
+                                "Не удалось переключиться на ${candidate.name} — пробуем следующий"
+                            )
+                            TunnelState.scanProgress(checked, scanTotal, okCount)
+                            continue
                         }
                         finishGeminiPick(candidate.name, state.country, delay, state.pageVerified)
                         return
@@ -785,8 +858,14 @@ class GeminiScanner(
         if (isCancelled()) return
         val best = bestOk
         if (best != null) {
-            if (clashApi.currentSelectedNode() != best.first) selectNode(best.first)
-            finishGeminiPick(best.first, best.second, best.third, pageVerified = bestOkPageVerified)
+            val switched = clashApi.currentSelectedNode() == best.first || selectNode(best.first)
+            if (switched) {
+                finishGeminiPick(best.first, best.second, best.third, pageVerified = bestOkPageVerified)
+            } else {
+                // Узел рабочий, но Clash API его не принял: last_node не пишем и успех
+                // не показываем — иначе шторка и следующий запуск указывали бы на него.
+                AppLog.w(TAG, "Не удалось выбрать узел ${best.first}: Clash API отказал")
+            }
             if (sweepAll) {
                 val message = "✅ Gemini работает: $okCount из $checked · 🚫 $blockedCount · ❔ $unknownCount"
                 updateNotification(nodeStatusText(message))
@@ -800,7 +879,8 @@ class GeminiScanner(
             checked = checked,
             closedCountries = closedCountries,
             probeBlocked = probeFailures >= MAX_PROBE_FAILURES || (checked > 0 && probeFailures == checked),
-            nothingToCheck = false
+            nothingToCheck = false,
+            probeError = lastError
         )
     }
 
@@ -823,7 +903,8 @@ class GeminiScanner(
         checked: Int,
         closedCountries: Set<String>,
         probeBlocked: Boolean,
-        nothingToCheck: Boolean
+        nothingToCheck: Boolean,
+        probeError: String? = null
     ) {
         val message = formatFailureMessage(
             aliveCount = aliveCount,
@@ -831,7 +912,7 @@ class GeminiScanner(
             closedCountries = closedCountries,
             probeBlocked = probeBlocked,
             nothingToCheck = nothingToCheck,
-            lastProbeError = lastProbeError
+            lastProbeError = probeError
         )
         if (isRunning()) updateNotification(nodeStatusText(message))
         toast(message)

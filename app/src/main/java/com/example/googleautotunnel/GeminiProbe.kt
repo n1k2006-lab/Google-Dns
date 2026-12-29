@@ -65,11 +65,16 @@ object GeminiProbe {
         "www.google.com"
     )
 
-    /** Признаки нормальной страницы Gemini. */
+    /**
+     * Признаки нормальной страницы Gemini.
+     *
+     * Подстроки `gemini.google.com` здесь нет намеренно: она есть и в заглушках, и в
+     * капче (canonical-ссылки, скрипты), из-за чего любой ответ Google давал ложный OK.
+     * Оставляем только то, что встречается именно в интерфейсе Gemini.
+     */
     private val okBodyMarkers = listOf(
         "google gemini",
-        "bardchatui",
-        "gemini.google.com"
+        "bardchatui"
     )
 
     fun verdict(statusCode: Int, location: String?, body: String): Verdict {

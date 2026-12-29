@@ -23,9 +23,22 @@ class GeminiProbeTest {
         )
     }
 
+    /**
+     * `gemini.google.com` в теле — ещё не успех: подстрока есть и в капче, и в заглушке
+     * (canonical-ссылки, скрипты). Маркер из [GeminiProbe] убран, ответ уходит в UNKNOWN
+     * и решает гео-IP.
+     */
+    @Test
+    fun hostnameAloneDoesNotMeanOk() {
+        val captcha = "<html><head><link rel=\"canonical\" href=\"https://gemini.google.com/\">" +
+            "</head><body>Our systems have detected unusual traffic</body></html>"
+        assertEquals(GeminiProbe.Verdict.UNKNOWN, GeminiProbe.verdict(200, null, captcha))
+    }
+
     @Test
     fun regionStubTextMeansBlocked() {
-        val stub = "<html><body>Gemini isn't currently supported in your country. Stay tuned!</body></html>"
+        val stub =
+            "<html><body>Gemini isn't currently supported in your country. Stay tuned!</body></html>"
         assertEquals(GeminiProbe.Verdict.BLOCKED, GeminiProbe.verdict(200, null, stub))
 
         assertEquals(

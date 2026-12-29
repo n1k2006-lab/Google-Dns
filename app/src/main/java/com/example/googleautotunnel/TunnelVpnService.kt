@@ -1501,17 +1501,22 @@ class TunnelVpnService : VpnService() {
         requestTileAndWidget()
     }
 
-    /** Переключает selector и сбрасывает старые соединения. */
-    private fun selectNodeInternal(node: String) {
+    /**
+     * Переключает selector и сбрасывает старые соединения.
+     *
+     * @return `false` — туннель уже выключают или Clash API узел не принял: вызывающий
+     *   код не должен считать узел выбранным (и писать его в `last_node`)
+     */
+    private fun selectNodeInternal(node: String): Boolean {
         // VPN уже выключили — переключать нечего, Clash API вот-вот станет недоступен.
-        if (isCancelled()) return
+        if (isCancelled()) return false
         val ok = clashApi.selectProxy("proxy", node)
         if (!ok) {
             // Clash API узел не принял: записывать его в last_node нельзя — шторка,
             // плитка и следующий запуск показывали бы узел, через который трафик не шёл.
             // Тёплая пауза тоже не нужна: selector остался на прежнем сервере.
             AppLog.w(TAG, "Не удалось переключить узел на $node: Clash API отказал")
-            return
+            return false
         }
         clashApi.closeAllConnections()
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
@@ -1530,6 +1535,7 @@ class TunnelVpnService : VpnService() {
             // Остановка VPN: прерывание нужно сохранить, иначе цикл скана пойдёт дальше.
             Thread.currentThread().interrupt()
         }
+        return true
     }
 
     private fun formatNodeLabel(nodeTag: String, delay: Int): String {

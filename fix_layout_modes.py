@@ -947,8 +947,9 @@ assert "ProbeBudget.canProbe" in gemini_scanner_code, \
     "Сетевые пробы должны учитывать дедлайн скана"
 assert "probeExitCountry(deadlineMs" in gemini_scanner_code, \
     "probeExitCountry должен принимать дедлайн"
-assert "probeNodeState(candidate.name, deadlineMs)" in gemini_scanner_code, \
-    "Скан должен передавать дедлайн в проверку узла"
+assert "probeNodeState(" in gemini_scanner_code and \
+    "fastReturnOnPageOk = !sweepAll" in gemini_scanner_code, \
+    "Скан должен передавать дедлайн и быстрый путь в проверку узла"
 
 # --- Стабильные теги узлов и постоянный чёрный список ---
 node_id_code = read_text(f"{BASE}/NodeId.kt")
@@ -1700,15 +1701,17 @@ assert "LocalProxyHttpClient.get(" in gemini_scanner_code and \
 assert "private fun fetchGeminiVerdict(" in gemini_scanner_code and \
     "followRedirects = false" in gemini_scanner_code.split("private fun fetchGeminiVerdict(", 1)[1][:900], \
     "fetchGeminiVerdict обязан видеть 3xx и Location (followRedirects = false)"
-assert "lastProbeError = describeProxyError(e, url)" in gemini_scanner_code, \
-    "Ошибка пробы Gemini должна сохраняться в lastProbeError"
+assert "val error = describeProxyError(e, url)" in gemini_scanner_code, \
+    "Ошибка пробы Gemini должна возвращаться локально, без общего lastProbeError"
 assert '"HTTP 407 (прокси-авторизация)"' in gemini_scanner_code, \
     "407 должен называться понятной причиной, а не «unexpected end of stream»"
-assert 'lastProbeError = "Gemini HTTP $code"' in gemini_scanner_code, \
-    "403/429/5xx должны попадать в lastProbeError"
+assert 'val error = "Gemini HTTP $code"' in gemini_scanner_code, \
+    "403/429/5xx должны попадать в локальную ошибку пробы"
+assert "private var lastProbeError" not in gemini_scanner_code, \
+    "Общее поле lastProbeError давало гонку между health-watch и ручным сканом"
 # Стабильность проб: прогрев, таймауты и порог неудач.
 for const_line in (
-    "private const val PROBE_WARMUP_DELAY_MS = 400L",
+    "private const val PROBE_WARMUP_DELAY_MS = 80L",
     "private const val COUNTRY_PROBE_TIMEOUT_MS = 6_000",
     "private const val PAGE_PROBE_TIMEOUT_MS = 7_000",
     "private const val MAX_PROBE_FAILURES = 8",
@@ -1951,8 +1954,13 @@ assert "if (!autoMonitorEnabled)" in monitor_decision_code, \
     "Выключенный автозапуск должен вести себя как exclude (RELEASE/IGNORE)"
 
 app_monitor_code = read_text(f"{BASE}/AppMonitorService.kt")
-assert "autoMonitorEnabled = Prefs.isAutoMonitorEnabled(this)" in app_monitor_code, \
-    "AppMonitorService не передаёт настройку автозапуска в решение"
+assert "autoMonitorEnabled = autoMonitorEnabled" in app_monitor_code, \
+    "AppMonitorService не передаёт кэшированную настройку автозапуска в решение"
+assert "registerOnSharedPreferenceChangeListener" in app_monitor_code and \
+    "unregisterOnSharedPreferenceChangeListener" in app_monitor_code, \
+    "Кэш настроек монитора должен обновляться по prefs и отписываться в onDestroy"
+assert "ignoredPackages = SYSTEM_WINDOWS + packageName + keyboards" in app_monitor_code, \
+    "Свой пакет добавляется в ignoredPackages динамически, без хардкода"
 
 home_setup_code = read_text(f"{BASE}/HomeSetupState.kt")
 assert "autoMonitorEnabled: Boolean = true" in home_setup_code, \

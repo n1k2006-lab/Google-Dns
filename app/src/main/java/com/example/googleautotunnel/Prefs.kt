@@ -1,6 +1,7 @@
 package com.example.googleautotunnel
 
 import android.content.Context
+import android.content.SharedPreferences
 import java.util.UUID
 import kotlin.math.abs
 
@@ -99,6 +100,13 @@ object Prefs {
         "com.google.android.googlequicksearchbox",
         "com.google.android.apps.bard"
     )
+
+    /**
+     * Сами prefs: нужны слушателям изменений (например, монитору приложений), чтобы
+     * не дублировать имя файла и режим доступа в других классах.
+     */
+    fun sharedPreferences(context: Context): SharedPreferences =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
 
     fun getMode(context: Context): String {
         return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)

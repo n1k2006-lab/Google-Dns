@@ -333,6 +333,7 @@ class MonitorDecisionTest {
     }
 
     private companion object {
+        /** Системные окна, которые не считаются уходом из приложения. */
         val SYSTEM_WINDOWS = setOf(
             "com.android.systemui",
             "com.google.android.permissioncontroller",
@@ -340,7 +341,11 @@ class MonitorDecisionTest {
             "com.android.documentsui",
             "com.google.android.documentsui",
             "com.android.intentresolver",
+            // Диалог подтверждения VPN и окно выбора Google-аккаунта поверх Gemini.
+            "com.android.vpndialogs",
+            "com.google.android.gms",
             "android",
+            // Свой UI монитор добавляет динамически по packageName.
             "com.example.googleautotunnel"
         )
     }

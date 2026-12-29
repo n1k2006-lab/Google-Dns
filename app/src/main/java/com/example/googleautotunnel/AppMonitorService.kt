@@ -2,6 +2,7 @@ package com.example.googleautotunnel
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
+import android.content.SharedPreferences
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -27,7 +28,11 @@ class AppMonitorService : AccessibilityService() {
 
         /**
          * Системные окна, которые не означают «пользователь ушёл из приложения»:
-         * шторка/навигация, запросы разрешений, выбор файлов, интенты и собственный UI.
+         * шторка/навигация, запросы разрешений, выбор файлов, интенты, диалог
+         * подтверждения VPN и окно выбора Google-аккаунта поверх Gemini.
+         *
+         * Своего пакета здесь нет: он добавляется динамически по [packageName] при
+         * построении [ignoredPackages], иначе имя приложения пришлось бы хардкодить.
          */
         private val SYSTEM_WINDOWS = setOf(
             "com.android.systemui",
@@ -36,16 +41,39 @@ class AppMonitorService : AccessibilityService() {
             "com.android.documentsui",
             "com.google.android.documentsui",
             "com.android.intentresolver",
-            "android",
-            "com.example.googleautotunnel"
+            // Диалог «Разрешить подключение VPN?» поверх любого приложения.
+            "com.android.vpndialogs",
+            // Выбор Google-аккаунта (Google Play services) поверх Gemini.
+            "com.google.android.gms",
+            "android"
         )
     }
 
     private val handler = Handler(Looper.getMainLooper())
 
-    /** Системные окна + пакеты включённых клавиатур (обновляется в [refreshIgnoredPackages]). */
+    /** Системные окна + сам VPN + пакеты включённых клавиатур (см. [refreshIgnoredPackages]). */
     @Volatile
     private var ignoredPackages: Set<String> = SYSTEM_WINDOWS
+
+    /**
+     * Кэш настроек: `TYPE_WINDOW_STATE_CHANGED` приходит на каждое окно, а разбор
+     * `target_packages` (строка с переводами строк) на каждое событие — лишняя работа.
+     * Обновляется в [onServiceConnected] и по [prefsListener].
+     */
+    @Volatile
+    private var targetPackages: Set<String> = emptySet()
+
+    @Volatile
+    private var splitMode: String = SplitMode.DEFAULT
+
+    @Volatile
+    private var autoMonitorEnabled: Boolean = true
+
+    private var prefsListenerRegistered = false
+
+    /** Настройки меняются на экранах приложения: слушаем prefs, а не перечитываем их. */
+    private val prefsListener =
+        SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> refreshSettingsCache() }
 
     /** Монитор сам поднял туннель и пока считает его своим. */
     private var isTunnelActive = false
@@ -75,6 +103,8 @@ class AppMonitorService : AccessibilityService() {
         super.onServiceConnected()
         // Клавиатура могла быть включена/обновлена до старта сервиса.
         refreshIgnoredPackages()
+        refreshSettingsCache()
+        registerPrefsListener()
         handler.removeCallbacks(keyboardRefreshRunnable)
         handler.postDelayed(keyboardRefreshRunnable, KEYBOARD_REFRESH_MS)
     }
@@ -85,17 +115,18 @@ class AppMonitorService : AccessibilityService() {
 
         val action = MonitorDecision.decide(
             eventPackage = pkg,
-            targetPackages = Prefs.getTargetPackages(this),
+            // Значения из кэша: prefs не разбираются на каждое событие доступности.
+            targetPackages = targetPackages,
             ignoredPackages = ignoredPackages,
             monitorActive = isTunnelActive,
             tunnelRunning = vpnRunningForDecision(),
             startedByMonitor = vpnStartedByMonitorForDecision(),
             // В режиме EXCLUDE список приложений — исключения, а не триггер:
             // монитор не должен включать/выключать туннель при входе в них.
-            splitMode = Prefs.getSplitMode(this),
+            splitMode = splitMode,
             // «Автозапуск при открытии приложений» можно выключить: тогда Спецвозможности
             // не нужны, а VPN поднимают вручную / плиткой / ярлыком Gemini.
-            autoMonitorEnabled = Prefs.isAutoMonitorEnabled(this)
+            autoMonitorEnabled = autoMonitorEnabled
         )
 
         when (action) {
@@ -119,9 +150,9 @@ class AppMonitorService : AccessibilityService() {
     }
 
     /**
-     * Обновляет кэш игнорируемых пакетов: системные окна + все включённые клавиатуры.
-     * Вызывается при старте сервиса и раз в минуту; при ошибке остаётся прежний кэш,
-     * поэтому туннель не начнёт рваться из-за сбоя InputMethodManager.
+     * Обновляет кэш игнорируемых пакетов: системные окна + собственный пакет + все
+     * включённые клавиатуры. Вызывается при старте сервиса и раз в минуту; при ошибке
+     * остаётся прежний кэш, поэтому туннель не начнёт рваться из-за сбоя InputMethodManager.
      */
     private fun refreshIgnoredPackages() {
         val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
@@ -131,7 +162,28 @@ class AppMonitorService : AccessibilityService() {
             AppLog.w(TAG, "Не удалось прочитать список клавиатур", e)
             return
         }
-        ignoredPackages = SYSTEM_WINDOWS + keyboards
+        // Свой UI исключается всегда: открытие настроек/списка серверов не означает
+        // «пользователь ушёл из Gemini». Пакет берём динамически, без хардкода.
+        ignoredPackages = SYSTEM_WINDOWS + packageName + keyboards
+    }
+
+    /** Перечитывает настройки в кэш: старт сервиса и любое изменение prefs. */
+    private fun refreshSettingsCache() {
+        targetPackages = Prefs.getTargetPackages(this)
+        splitMode = Prefs.getSplitMode(this)
+        autoMonitorEnabled = Prefs.isAutoMonitorEnabled(this)
+    }
+
+    private fun registerPrefsListener() {
+        if (prefsListenerRegistered) return
+        Prefs.sharedPreferences(this).registerOnSharedPreferenceChangeListener(prefsListener)
+        prefsListenerRegistered = true
+    }
+
+    private fun unregisterPrefsListener() {
+        if (!prefsListenerRegistered) return
+        Prefs.sharedPreferences(this).unregisterOnSharedPreferenceChangeListener(prefsListener)
+        prefsListenerRegistered = false
     }
 
     /**
@@ -199,6 +251,7 @@ class AppMonitorService : AccessibilityService() {
     override fun onDestroy() {
         handler.removeCallbacks(stopRunnable)
         handler.removeCallbacks(keyboardRefreshRunnable)
+        unregisterPrefsListener()
         super.onDestroy()
     }
 }
