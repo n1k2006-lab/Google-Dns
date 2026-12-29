@@ -4,7 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Минимальный конфиг `sing-box v1.10.7` для режима «Только Smart DNS»: весь DNS
+ * Минимальный конфиг `sing-box v1.11.15` для режима «Только Smart DNS»: весь DNS
  * уходит в выбранный Smart DNS, а трафик — напрямую (никаких `proxy`/`urltest`).
  *
  * Зачем отдельный бандл, а не полный конфиг подписок: режим должен работать без
@@ -18,12 +18,13 @@ import org.json.JSONObject
  *    DNS-сервера разрешает отдельный IP-сервер, поэтому DNS-петли нет.
  *  - `dns.rules = [{"outbound": "any", "server": "bootstrap"}]`: запросы, пришедшие
  *    от sing-box (резолв адресов серверов), идут в bootstrap, клиентские — в `final`.
- *  - `route.rules` заворачивают DNS (по `protocol: dns` и резервно по порту 53 из
- *    `tun-in`) в `dns-out`, блокируют входящий DoT из `tun-in` на порт 853 (иначе
- *    «Частный DNS» Android ходил бы мимо Smart DNS), браузерный DoH на `:443`
- *    (по именам и адресам публичных резолверов) и прямой IPv6 из TUN, а QUIC при
- *    `blockQuic` — в `block`: браузеры иначе ходят в Google по HTTP/3 в обход
- *    и блокировка возвращается сама собой.
+ *  - `route.rules` начинаются с `{"action": "sniff"}` (в v1.11 поля `sniff` у
+ *    входящего нет), заворачивают DNS (по `protocol: dns` и резервно по порту 53 из
+ *    `tun-in`) в `{"action": "hijack-dns"}` и отбивают `{"action": "reject"}`:
+ *    входящий DoT из `tun-in` на порт 853 (иначе «Частный DNS» Android ходил бы мимо
+ *    Smart DNS), браузерный DoH на `:443` (по именам и адресам публичных резолверов),
+ *    прямой IPv6 из TUN и QUIC при `blockQuic` — браузеры иначе ходят в Google по
+ *    HTTP/3 в обход, и блокировка возвращается сама собой.
  *  - DNS VPN-интерфейса — [TUN_DNS_ADDRESS] (`172.19.0.2`), а не `1.1.1.1`: адрес
  *    Cloudflare система распознаёт как DoT-сервер и уводит запросы на `:853`.
  *
@@ -54,9 +55,16 @@ object SmartDnsConfigBuilder {
     private const val SMART_DNS_TAG = "smart"
     private const val BOOTSTRAP_TAG = "bootstrap"
     private const val DIRECT_TAG = "direct"
-    private const val BLOCK_TAG = "block"
-    private const val DNS_OUT_TAG = "dns-out"
     private const val TUN_INBOUND_TAG = "tun-in"
+
+    /**
+     * Действия правил `v1.11.x` вместо удалённых специальных outbound'ов:
+     * `{"type":"dns"}` → `hijack-dns`, `{"type":"block"}` → `reject`, а распознавание
+     * протоколов переехало из `inbound.sniff` в правило `{"action":"sniff"}`.
+     */
+    private const val ACTION_SNIFF = "sniff"
+    private const val ACTION_HIJACK_DNS = "hijack-dns"
+    private const val ACTION_REJECT = "reject"
 
     /** Порт DoH: браузеры и приложения с зашитым DoH ходят на него мимо DNS-перехвата. */
     private const val DOH_PORT = 443
@@ -152,11 +160,9 @@ object SmartDnsConfigBuilder {
             .put("inbounds", JSONArray().put(tunInbound()))
             .put(
                 "outbounds",
-                JSONArray().apply {
-                    put(JSONObject().put("type", "direct").put("tag", DIRECT_TAG))
-                    put(JSONObject().put("type", "block").put("tag", BLOCK_TAG))
-                    put(JSONObject().put("type", "dns").put("tag", DNS_OUT_TAG))
-                }
+                // v1.11.x: специальные outbound'ы `block` и `dns` удалены — их заменили
+                // действия правил (`reject`, `hijack-dns`), поэтому остаётся только `direct`.
+                JSONArray().put(JSONObject().put("type", "direct").put("tag", DIRECT_TAG))
             )
             .put(
                 "route",
@@ -164,21 +170,29 @@ object SmartDnsConfigBuilder {
                     put(
                         "rules",
                         JSONArray().apply {
+                            // v1.11.x: `sniff` у входящего убран (option/inbound.go —
+                            // "Deprecated: Use rule action instead"). Без первого правила
+                            // `action: sniff` не работали бы `protocol: dns` и `protocol: quic`.
+                            put(JSONObject().put("action", ACTION_SNIFF))
                             // Основной перехват: sniff помечает UDP/TCP-53 как `dns`,
                             // и запрос уходит во внутренний DNS sing-box (→ Smart DNS).
-                            put(JSONObject().put("protocol", "dns").put("outbound", DNS_OUT_TAG))
+                            put(
+                                JSONObject()
+                                    .put("protocol", "dns")
+                                    .put("action", ACTION_HIJACK_DNS)
+                            )
                             // Резерв, если пакет пришёл без sniff-метки (например, после
-                            // пересоздания TUN): порт 53 из TUN всё равно уходит в `dns-out`.
-                            // Ограничение `tun-in` обязательно: собственные исходящие запросы
-                            // sing-box (bootstrap `tcp://1.1.1.1`, DoH/DoT-серверы) идут не из
-                            // TUN, и заворот их в `dns-out` замкнул бы петлю.
+                            // пересоздания TUN): порт 53 из TUN всё равно уходит во внутренний
+                            // DNS. Ограничение `tun-in` обязательно: собственные исходящие
+                            // запросы sing-box (bootstrap `tcp://1.1.1.1`, DoH/DoT-серверы)
+                            // идут не из TUN, и их перехват замкнул бы петлю.
                             put(
                                 JSONObject()
                                     .put("inbound", JSONArray().put(TUN_INBOUND_TAG))
                                     .put("port", 53)
-                                    .put("outbound", DNS_OUT_TAG)
+                                    .put("action", ACTION_HIJACK_DNS)
                             )
-                            // Входящий DoT из TUN — блокируем: иначе приложение (или Android
+                            // Входящий DoT из TUN — режем: иначе приложение (или Android
                             // с «Частный DNS») ходит на `:853` мимо правил DNS, и Smart DNS
                             // обходится. `inbound: tun-in` важен: собственные DoT-запросы
                             // sing-box к `tls://…` идут не из TUN и должны остаться живыми.
@@ -186,7 +200,7 @@ object SmartDnsConfigBuilder {
                                 JSONObject()
                                     .put("inbound", JSONArray().put(TUN_INBOUND_TAG))
                                     .put("port", 853)
-                                    .put("outbound", BLOCK_TAG)
+                                    .put("action", ACTION_REJECT)
                             )
                             // Браузерный DoH по именам: Chrome, Firefox и приложения с зашитым
                             // DoH резолвят через `dns.google`/`cloudflare-dns.com` по HTTPS на
@@ -196,7 +210,7 @@ object SmartDnsConfigBuilder {
                                     .put("inbound", JSONArray().put(TUN_INBOUND_TAG))
                                     .put("port", DOH_PORT)
                                     .put("domain", stringArray(DOH_BLOCKED_DOMAINS))
-                                    .put("outbound", BLOCK_TAG)
+                                    .put("action", ACTION_REJECT)
                             )
                             // Тот же DoH по IP: правило по домену такой запрос не поймает,
                             // а адреса резолверов известны заранее.
@@ -205,7 +219,7 @@ object SmartDnsConfigBuilder {
                                     .put("inbound", JSONArray().put(TUN_INBOUND_TAG))
                                     .put("port", DOH_PORT)
                                     .put("ip_cidr", stringArray(DOH_BLOCKED_IPS))
-                                    .put("outbound", BLOCK_TAG)
+                                    .put("action", ACTION_REJECT)
                             )
                             // Прямой IPv6 из TUN: приложения с захардкоженными адресами Google
                             // ходили бы мимо IPv4 SNI-прокси, и блокировка возвращалась бы.
@@ -213,10 +227,14 @@ object SmartDnsConfigBuilder {
                                 JSONObject()
                                     .put("inbound", JSONArray().put(TUN_INBOUND_TAG))
                                     .put("ip_version", 6)
-                                    .put("outbound", BLOCK_TAG)
+                                    .put("action", ACTION_REJECT)
                             )
                             if (blockQuic) {
-                                put(JSONObject().put("protocol", "quic").put("outbound", BLOCK_TAG))
+                                put(
+                                    JSONObject()
+                                        .put("protocol", "quic")
+                                        .put("action", ACTION_REJECT)
+                                )
                             }
                         }
                     )
@@ -235,11 +253,11 @@ object SmartDnsConfigBuilder {
     private fun tunInbound(): JSONObject = JSONObject().apply {
         put("type", "tun")
         put("tag", TUN_INBOUND_TAG)
-        put("inet4_address", TUN_INET4_ADDRESS)
-        put("inet6_address", TUN_INET6_ADDRESS)
+        // v1.11.x: адреса одним массивом `address` вместо Deprecated
+        // `inet4_address`/`inet6_address` (option/tun.go — "merged to Address").
+        put("address", JSONArray().put(TUN_INET4_ADDRESS).put(TUN_INET6_ADDRESS))
         put("mtu", TUN_MTU)
         put("auto_route", true)
         put("stack", "gvisor")
-        put("sniff", true)
     }
 }

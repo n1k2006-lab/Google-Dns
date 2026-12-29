@@ -17,6 +17,10 @@ import org.junit.Test
  */
 class ConfigRoutePatcherTest {
 
+    /**
+     * Конфиг в формате sing-box v1.11: `sniff` и DNS-перехват — правила-действия,
+     * а не поля входящего и не outbound `dns-out`. Патч обязан их не трогать.
+     */
     private fun config(): String = JSONObject().apply {
         put("log", JSONObject().put("level", "warn"))
         put(
@@ -50,7 +54,8 @@ class ConfigRoutePatcherTest {
                 put(
                     "rules",
                     JSONArray().apply {
-                        put(JSONObject().put("protocol", "dns").put("outbound", "dns-out"))
+                        put(JSONObject().put("action", "sniff"))
+                        put(JSONObject().put("protocol", "dns").put("action", "hijack-dns"))
                         put(
                             JSONObject()
                                 .put("inbound", JSONArray().put("http-in"))
@@ -126,10 +131,34 @@ class ConfigRoutePatcherTest {
 
         assertTrue(localDomainRules(disabled).isEmpty())
         val list = rules(disabled)
-        assertEquals(3, list.length())
-        assertEquals("dns", list.getJSONObject(0).getString("protocol"))
-        assertEquals("http-in", list.getJSONObject(1).getJSONArray("inbound").getString(0))
-        assertTrue(list.getJSONObject(2).getBoolean("ip_is_private"))
+        // v1.11: sniff и hijack-dns остаются первыми, дальше слот пробы и приватные IP.
+        assertEquals(4, list.length())
+        assertEquals("sniff", list.getJSONObject(0).getString("action"))
+        assertEquals("dns", list.getJSONObject(1).getString("protocol"))
+        assertEquals("hijack-dns", list.getJSONObject(1).getString("action"))
+        assertEquals("http-in", list.getJSONObject(2).getJSONArray("inbound").getString(0))
+        assertTrue(list.getJSONObject(3).getBoolean("ip_is_private"))
+    }
+
+    /**
+     * Правила-действия v1.11 (`sniff`, `hijack-dns`) не имеют поля `outbound`, поэтому
+     * патч обязан их сохранять, а своё правило вставлять перед `ip_is_private`.
+     */
+    @Test
+    fun keepsActionRulesWhileAddingLocalDomainRule() {
+        val patched = ConfigRoutePatcher.patchLocalDomains(config(), bypassLocalDomains = true)
+
+        val list = rules(patched)
+        assertEquals("sniff", list.getJSONObject(0).getString("action"))
+        assertEquals("hijack-dns", list.getJSONObject(1).getString("action"))
+        val localIndex = (0 until list.length()).first {
+            list.getJSONObject(it).optJSONArray("domain_suffix") != null
+        }
+        val privateIndex = (0 until list.length()).first {
+            list.getJSONObject(it).optBoolean("ip_is_private", false)
+        }
+        assertEquals("локальное правило идёт прямо перед приватными IP", privateIndex - 1, localIndex)
+        assertFalse("у локального правила outbound — direct", list.getJSONObject(localIndex).has("action"))
     }
 
     @Test

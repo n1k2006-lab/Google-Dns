@@ -12,7 +12,7 @@ import java.net.URI
  * (`https://xbox-dns.ru/dns-query`) или обычный IPv4 (`111.88.96.54`). Здесь это
  * приводится к одному виду: [ParsedSmartDns.normalizedAddress] — идентификатор записи
  * (ключ кэша проверок), а [ParsedSmartDns.singBoxAddress] — строка, которую понимает
- * `dns.servers[].address` в `sing-box v1.10.7`:
+ * `dns.servers[].address` в `sing-box v1.11.15`:
  *  - DoH: `https://host[:port]/path` (пустой путь или `/` достраивается до `/dns-query`,
  *    иначе `https://xbox-dns.ru` и `https://xbox-dns.ru/dns-query` были бы двумя записями);
  *  - DoT: `tls://host[:port]`;
@@ -32,7 +32,7 @@ object SmartDnsCatalog {
         val protocol: SmartDnsProtocol,
         /** Стабильный идентификатор записи: ключ кэша и сравнение дублей. */
         val normalizedAddress: String,
-        /** Адрес в формате `dns.servers[].address` для sing-box v1.10.7. */
+        /** Адрес в формате `dns.servers[].address` для sing-box v1.11.15. */
         val singBoxAddress: String,
         val host: String,
         val port: Int,

@@ -77,6 +77,32 @@ class LibboxPlatformAdapter(
             }
             return score
         }
+
+        /**
+         * Аргументы `updateDefaultInterface` под конкретную сборку libbox.
+         *
+         * В sing-box v1.10.x сигнатура была `(interfaceName, interfaceIndex)`, в v1.11.x
+         * в `experimental/libbox/platform.go` добавились `isExpensive` и `isConstrained`
+         * (`UpdateDefaultInterface(interfaceName string, interfaceIndex int32, isExpensive
+         * bool, isConstrained bool)`). Поэтому метод вызывается рефлексией по реальному
+         * числу параметров, а 4-аргументная форма имеет приоритет.
+         *
+         * @param metered сеть тарифицируется; `null` (возможности сети неизвестны) —
+         *   считаем нелимитной, то есть `isExpensive = false`
+         * @return готовый список аргументов или `null`, если такая сигнатура не поддержана
+         */
+        fun defaultInterfaceArguments(
+            parameterCount: Int,
+            interfaceName: String,
+            interfaceIndex: Int,
+            metered: Boolean?
+        ): List<Any>? = when (parameterCount) {
+            // v1.11.x: isExpensive = сеть лимитная, isConstrained нам неизвестен.
+            4 -> listOf(interfaceName, interfaceIndex, metered ?: false, false)
+            // v1.10.x: прежняя пара аргументов.
+            2 -> listOf(interfaceName, interfaceIndex)
+            else -> null
+        }
     }
 
     @Volatile
@@ -86,8 +112,9 @@ class LibboxPlatformAdapter(
     private var platformInterfaceListener: Any? = null
 
     /**
-     * Кэш метода `updateDefaultInterface(String, Int)`: рефлексия на каждый колбэк сети —
-     * лишняя работа в горячем пути смены Wi-Fi ↔ 4G.
+     * Кэш метода `updateDefaultInterface`: рефлексия на каждый колбэк сети — лишняя
+     * работа в горячем пути смены Wi-Fi ↔ 4G. Метод ищется по имени, потому что
+     * сигнатура зависит от сборки libbox (v1.10 — 2 аргумента, v1.11 — 4).
      */
     @Volatile
     private var cachedUpdateInterfaceMethod: Method? = null
@@ -263,17 +290,33 @@ class LibboxPlatformAdapter(
                 // Ниже методы с примитивными возвратами: вернуть из прокси null нельзя,
                 // это даст NPE внутри JNI-вызова libbox.
                 "findConnectionOwner" -> -1
+                // Пустая строка, а не null: gomobile-мост ждёт непустую строку, а
+                // sing-box просто не сопоставит правило `package_name`.
                 "packageNameByUid" ->
-                    packageNameForUid((args?.getOrNull(0) as? Number)?.toInt() ?: -1)
+                    packageNameForUid((args?.getOrNull(0) as? Number)?.toInt() ?: -1) ?: ""
                 "uidByPackageName" -> uidForPackage(args?.getOrNull(0) as? String)
                 "writeLog" -> {
                     AppLog.i(TunnelVpnService.TAG, "libbox: ${args?.getOrNull(0) ?: ""}")
                     null
                 }
+                // Объектные возвраты: null здесь безопасен. В v1.11.x `Interfaces()`
+                // разбирает nil-итератор (`iteratorToArray` возвращает nil), а
+                // `ReadWIFIState` явно проверяет nil; default interface приходит
+                // отдельным колбэком updateDefaultInterface.
+                "getInterfaces", "readWIFIState", "sendNotification" -> null
+                // Прочие методы (в том числе новые в свежих сборках libbox): безопасный
+                // дефолт строго по типу возврата — null допустим только для объектов.
                 else -> when (method.returnType) {
                     Boolean::class.javaPrimitiveType -> false
                     Int::class.javaPrimitiveType -> 0
                     Long::class.javaPrimitiveType -> 0L
+                    Short::class.javaPrimitiveType -> 0.toShort()
+                    Byte::class.javaPrimitiveType -> 0.toByte()
+                    Char::class.javaPrimitiveType -> '\u0000'
+                    Float::class.javaPrimitiveType -> 0f
+                    Double::class.javaPrimitiveType -> 0.0
+                    // Строка не может быть null: JNI-мост libbox её разыменовывает.
+                    String::class.java -> ""
                     else -> null
                 }
             }
@@ -289,15 +332,32 @@ class LibboxPlatformAdapter(
         if (listener == null) return
         platformInterfaceListener = listener
         // Метод ищем один раз: рефлексия на каждый колбэк сети — лишняя работа.
-        cachedUpdateInterfaceMethod = listener.javaClass.methods
-            .firstOrNull { it.name == "updateDefaultInterface" && it.parameterTypes.size == 2 }
+        cachedUpdateInterfaceMethod = findUpdateInterfaceMethod(listener)
         if (cachedUpdateInterfaceMethod == null) {
             // Молчать нельзя: при смене API в libbox sing-box перестал бы видеть сеть.
-            AppLog.w(TAG, "Метод updateDefaultInterface(String, Int) не найден в libbox")
+            AppLog.w(TAG, "Метод updateDefaultInterface(...) не найден в libbox")
+        } else {
+            AppLog.i(
+                TAG,
+                "Монитор сетей libbox: updateDefaultInterface с " +
+                    "${cachedUpdateInterfaceMethod?.parameterTypes?.size} аргументами"
+            )
         }
         // Сразу отдаём текущую лучшую сеть: libbox не должен ждать следующего колбэка.
         bestPhysicalNetwork()?.let { notifyDefaultInterface(it) }
     }
+
+    /**
+     * `updateDefaultInterface` из сгенерированного gomobile интерфейса
+     * `InterfaceUpdateListener`: 4 аргумента в v1.11.x, 2 — в v1.10.x.
+     * Предпочитаем 4-аргументную форму, чтобы `isExpensive`/`isConstrained` доходили
+     * до ядра, но на старой сборке AAR корректно работаем и с прежней парой.
+     */
+    private fun findUpdateInterfaceMethod(listener: Any): Method? =
+        listener.javaClass.methods
+            .filter { it.name == "updateDefaultInterface" }
+            .sortedByDescending { it.parameterTypes.size }
+            .firstOrNull { it.parameterTypes.size == 4 || it.parameterTypes.size == 2 }
 
     /**
      * Лучшая физическая сеть: VALIDATED важнее транспорта, Ethernet/Wi-Fi важнее мобильной.
@@ -358,18 +418,38 @@ class LibboxPlatformAdapter(
         } catch (_: Exception) {
             0
         }
+        // isExpensive в v1.11 — это «сеть лимитная». Возможности сети могут быть
+        // неизвестны (колбэк onAvailable до onCapabilitiesChanged): тогда считаем
+        // сеть нелимитной, как и раньше вёл себя libbox без этого флага.
+        val capabilities = physicalNetworks[network] ?: networkCapabilitiesOf(network)
+        val metered = capabilities?.let {
+            !it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        }
         try {
             // InterfaceUpdateListener генерируется gomobile: вызываем по имени,
-            // чтобы не зависеть от точного класса в конкретной сборке AAR.
-            val method = cachedUpdateInterfaceMethod ?: listener.javaClass.methods
-                .firstOrNull { it.name == "updateDefaultInterface" && it.parameterTypes.size == 2 }
-                    ?.also { cachedUpdateInterfaceMethod = it }
+            // чтобы не зависеть от точного класса и сигнатуры в конкретной сборке AAR.
+            val method = cachedUpdateInterfaceMethod
+                ?: findUpdateInterfaceMethod(listener)?.also { cachedUpdateInterfaceMethod = it }
             if (method == null) {
                 // Молчать нельзя: при смене API в libbox sing-box перестал бы видеть сеть.
-                AppLog.w(TAG, "Метод updateDefaultInterface(String, Int) не найден в libbox")
-            } else {
-                method.invoke(listener, name, index)
+                AppLog.w(TAG, "Метод updateDefaultInterface(...) не найден в libbox")
+                return
             }
+            val arguments = defaultInterfaceArguments(
+                parameterCount = method.parameterTypes.size,
+                interfaceName = name,
+                interfaceIndex = index,
+                metered = metered
+            )
+            if (arguments == null) {
+                AppLog.w(
+                    TAG,
+                    "Неизвестная сигнатура updateDefaultInterface: " +
+                        "${method.parameterTypes.size} аргументов"
+                )
+                return
+            }
+            method.invoke(listener, *arguments.toTypedArray())
         } catch (e: Exception) {
             AppLog.w(TAG, "Не удалось передать default interface в libbox", e)
         }

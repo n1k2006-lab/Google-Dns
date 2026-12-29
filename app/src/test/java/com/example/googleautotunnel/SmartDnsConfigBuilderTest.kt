@@ -66,48 +66,85 @@ class SmartDnsConfigBuilderTest {
         val tun = root.getJSONArray("inbounds").getJSONObject(0)
         assertEquals("tun", tun.getString("type"))
         assertEquals("tun-in", tun.getString("tag"))
-        assertEquals("172.19.0.1/30", tun.getString("inet4_address"))
-        assertEquals("fdfe:dcba:9876::1/126", tun.getString("inet6_address"))
+        // v1.11: адреса TUN — один массив `address`, поля inet4/inet6 устарели.
+        assertEquals(
+            listOf("172.19.0.1/30", "fdfe:dcba:9876::1/126"),
+            strings(tun.getJSONArray("address"))
+        )
+        assertFalse(tun.has("inet4_address"))
+        assertFalse(tun.has("inet6_address"))
         assertEquals(1500, tun.getInt("mtu"))
         assertTrue(tun.getBoolean("auto_route"))
         assertEquals("gvisor", tun.getString("stack"))
-        assertTrue(tun.getBoolean("sniff"))
+        // v1.11: sniff у входящего нет — протоколы распознаёт правило-действие.
+        assertFalse("sniff у tun-in удалён", tun.has("sniff"))
 
-        assertEquals(setOf("direct", "block", "dns-out"), outboundTags(root))
+        // Специальные outbound'ы `block`/`dns` в v1.11 удалены: остаётся только direct.
+        assertEquals(setOf("direct"), outboundTags(root))
         assertEquals(listOf("dns", "quic"), routeProtocols(root))
         assertEquals("direct", root.getJSONObject("route").getString("final"))
         val routeRules = routeRuleList(root)
-        // 1. Основной перехват DNS по sniff-метке.
-        assertEquals("dns-out", routeRules[0].getString("outbound"))
-        // 2. Резерв: порт 53 из TUN уходит в dns-out, даже если sniff не пометил пакет.
-        assertEquals(53, routeRules[1].getInt("port"))
-        assertEquals("dns-out", routeRules[1].getString("outbound"))
-        assertFalse("резервное правило не должно требовать sniff", routeRules[1].has("protocol"))
+        // 1. Распознавание протоколов: раньше это делал inbound.sniff.
+        assertEquals("sniff", routeRules[0].getString("action"))
+        assertFalse(routeRules[0].has("outbound"))
+        // 2. Основной перехват DNS по sniff-метке — действием, а не outbound'ом dns-out.
+        assertEquals("dns", routeRules[1].getString("protocol"))
+        assertEquals("hijack-dns", routeRules[1].getString("action"))
+        // 3. Резерв: порт 53 из TUN тоже уходит во внутренний DNS.
+        assertEquals(53, routeRules[2].getInt("port"))
+        assertEquals("hijack-dns", routeRules[2].getString("action"))
+        assertFalse("резервное правило не должно требовать sniff", routeRules[2].has("protocol"))
         // Свои запросы sing-box (bootstrap, DoH/DoT) приходят не из TUN: без inbound
-        // правило заворачивало бы их в dns-out и получилась бы петля.
-        assertEquals(listOf("tun-in"), strings(routeRules[1].getJSONArray("inbound")))
-        // 3. Входящий DoT из TUN блокируется: иначе Android/приложение ходит на :853
-        // мимо правил DNS, и Smart DNS обходится.
-        assertEquals(853, routeRules[2].getInt("port"))
+        // правило перехватывало бы их и получилась бы петля.
         assertEquals(listOf("tun-in"), strings(routeRules[2].getJSONArray("inbound")))
-        assertEquals("block", routeRules[2].getString("outbound"))
-        // 4-5. Браузерный DoH на :443 из TUN: по именам резолверов и по их адресам.
-        assertEquals("block", routeRules[3].getString("outbound"))
-        assertTrue(routeRules[3].has("domain"))
-        assertEquals("block", routeRules[4].getString("outbound"))
-        assertTrue(routeRules[4].has("ip_cidr"))
-        // 6. Прямой IPv6 из TUN блокируется.
-        assertEquals(6, routeRules[5].getInt("ip_version"))
-        assertEquals("block", routeRules[5].getString("outbound"))
-        // 7. QUIC (HTTP/3) блокируется, чтобы браузеры не обходили Smart DNS.
-        assertEquals("quic", routeRules[6].getString("protocol"))
-        assertEquals("block", routeRules[6].getString("outbound"))
-        assertEquals(7, routeRules.size)
+        // 4. Входящий DoT из TUN режется: иначе Android/приложение ходит на :853
+        // мимо правил DNS, и Smart DNS обходится.
+        assertEquals(853, routeRules[3].getInt("port"))
+        assertEquals(listOf("tun-in"), strings(routeRules[3].getJSONArray("inbound")))
+        assertEquals("reject", routeRules[3].getString("action"))
+        // 5-6. Браузерный DoH на :443 из TUN: по именам резолверов и по их адресам.
+        assertEquals("reject", routeRules[4].getString("action"))
+        assertTrue(routeRules[4].has("domain"))
+        assertEquals("reject", routeRules[5].getString("action"))
+        assertTrue(routeRules[5].has("ip_cidr"))
+        // 7. Прямой IPv6 из TUN режется.
+        assertEquals(6, routeRules[6].getInt("ip_version"))
+        assertEquals("reject", routeRules[6].getString("action"))
+        // 8. QUIC (HTTP/3) режется, чтобы браузеры не обходили Smart DNS.
+        assertEquals("quic", routeRules[7].getString("protocol"))
+        assertEquals("reject", routeRules[7].getString("action"))
+        assertEquals(8, routeRules.size)
+        // Ни одно правило не должно опираться на удалённые теги outbound'ов.
+        assertTrue(
+            "правила v1.11 работают действиями, без outbound",
+            routeRules.none { it.has("outbound") }
+        )
 
         // В этом режиме не должно быть ни узлов, ни селекторов, ни локального прокси.
         for (forbidden in listOf("proxy", "urltest", "http-in", "probe")) {
             assertFalse("конфиг не должен содержать $forbidden", text.contains(forbidden))
         }
+    }
+
+    /**
+     * v1.11: конфиг не должен содержать ни полей, ни специальных outbound'ов, которые
+     * ядро пометило устаревшими — иначе sing-box ругается, а поверхность ошибок растёт.
+     */
+    @Test
+    fun configUsesOnlyRuleActionsAndUnifiedTunAddress() {
+        val text = SmartDnsConfigBuilder.buildConfig("111.88.96.54")
+        for (legacy in listOf(
+            "\"inet4_address\"",
+            "\"inet6_address\"",
+            "\"sniff\":",
+            "\"dns-out\"",
+            "\"block\""
+        )) {
+            assertFalse("устаревшее поле $legacy осталось в конфиге", text.contains(legacy))
+        }
+        val root = JSONObject(text)
+        assertEquals("sniff", routeRuleList(root).first().getString("action"))
+        assertEquals(setOf("direct"), outboundTags(root))
     }
 
     @Test
@@ -143,12 +180,14 @@ class SmartDnsConfigBuilderTest {
         val root = JSONObject(SmartDnsConfigBuilder.buildConfig("111.88.96.54", blockQuic = false))
         assertEquals(listOf("dns"), routeProtocols(root))
         val rules = routeRuleList(root)
-        // Без QUIC остаются перехват по sniff, резерв порта 53, DoT, два DoH-правила
-        // и блок IPv6.
-        assertEquals(6, rules.size)
-        assertEquals("dns-out", rules[1].getString("outbound"))
-        assertEquals("block", rules[2].getString("outbound"))
-        assertEquals(853, rules[2].getInt("port"))
+        // Без QUIC остаются sniff, перехват по protocol/hijack-dns, резерв порта 53,
+        // DoT, два DoH-правила и reject IPv6.
+        assertEquals(7, rules.size)
+        assertEquals("sniff", rules[0].getString("action"))
+        assertEquals("hijack-dns", rules[2].getString("action"))
+        assertEquals(53, rules[2].getInt("port"))
+        assertEquals("reject", rules[3].getString("action"))
+        assertEquals(853, rules[3].getInt("port"))
     }
 
     /**
@@ -160,7 +199,7 @@ class SmartDnsConfigBuilderTest {
         val root = JSONObject(SmartDnsConfigBuilder.buildConfig("111.88.96.54"))
 
         val dotRule = routeRuleList(root).single { it.optInt("port", -1) == 853 }
-        assertEquals("block", dotRule.getString("outbound"))
+        assertEquals("reject", dotRule.getString("action"))
         // Ограничение только tun-in: собственные DoT-запросы sing-box (`tls://…`
         // через `detour: direct`) приходят не из TUN, их блокировать нельзя.
         assertEquals(listOf("tun-in"), strings(dotRule.getJSONArray("inbound")))
@@ -175,10 +214,10 @@ class SmartDnsConfigBuilderTest {
         val root = JSONObject(SmartDnsConfigBuilder.buildConfig("111.88.96.54"))
 
         val fallback = routeRuleList(root).single { it.optInt("port", -1) == 53 }
-        assertEquals("dns-out", fallback.getString("outbound"))
+        assertEquals("hijack-dns", fallback.getString("action"))
         assertFalse("правило по порту не должно зависеть от sniff", fallback.has("protocol"))
         // Только tun-in: собственные запросы sing-box к bootstrap и DoH/DoT-серверам
-        // идут не из TUN, и заворот их в dns-out замкнул бы петлю.
+        // идут не из TUN, и перехват их замкнул бы петлю.
         assertEquals(listOf("tun-in"), strings(fallback.getJSONArray("inbound")))
     }
 
@@ -200,7 +239,7 @@ class SmartDnsConfigBuilderTest {
 
         val byDomain = rules.single { it.has("domain") }
         assertEquals(443, byDomain.getInt("port"))
-        assertEquals("block", byDomain.getString("outbound"))
+        assertEquals("reject", byDomain.getString("action"))
         assertEquals(listOf("tun-in"), strings(byDomain.getJSONArray("inbound")))
         val domains = strings(byDomain.getJSONArray("domain"))
         for (domain in listOf(
@@ -216,7 +255,7 @@ class SmartDnsConfigBuilderTest {
 
         val byIp = rules.single { it.has("ip_cidr") }
         assertEquals(443, byIp.getInt("port"))
-        assertEquals("block", byIp.getString("outbound"))
+        assertEquals("reject", byIp.getString("action"))
         assertEquals(listOf("tun-in"), strings(byIp.getJSONArray("inbound")))
         assertEquals(
             listOf("8.8.8.8/32", "8.8.4.4/32", "1.1.1.1/32", "1.0.0.1/32"),
@@ -231,7 +270,7 @@ class SmartDnsConfigBuilderTest {
             .single { it.has("ip_version") }
 
         assertEquals(6, rule.getInt("ip_version"))
-        assertEquals("block", rule.getString("outbound"))
+        assertEquals("reject", rule.getString("action"))
         assertEquals(listOf("tun-in"), strings(rule.getJSONArray("inbound")))
         assertFalse("правило не должно ограничивать порт", rule.has("port"))
     }

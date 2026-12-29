@@ -20,7 +20,7 @@
 # ClashApiClient и кнопку «Скрыть мёртвые» с откатом на экране серверов.
 # Часть 9: проверяем чистое ядро режима «Только Smart DNS» — разбор адресов и каталог
 # серверов (SmartDnsCatalog), кэш проверок с TTL (SmartDnsResultCache), минимальный
-# конфиг sing-box v1.10.7 с bootstrap-резолвером (SmartDnsConfigBuilder), RFC 1035
+# конфиг sing-box v1.11.15 с bootstrap-резолвером (SmartDnsConfigBuilder), RFC 1035
 # кодек (DnsWireCodec) и честную DNS+HTTPS-пробу Gemini (SmartDnsProbe) вместе с их
 # JVM-тестами; сам сервис и экраны подключаются в Частях 10–11 и здесь не меняются.
 # Часть 10: проверяем интеграцию режима «Только Smart DNS» — чистый выбор сервера
@@ -1805,7 +1805,7 @@ assert "Локальные сайты напрямую" in settings_layout, \
 # --- Часть 5: батарея, watchdog связности, автообновление и опциональные Спецвозможности ---
 # urltest больше не пингует узлы каждые 3 минуты: при выбранном сервере группа `auto`
 # не используется, поэтому интервал 10 минут и сон после 30 минут простоя.
-# idle_timeout МЕНЬШЕ interval (было 5m < 10m) — это ошибка sing-box v1.10.7
+# idle_timeout МЕНЬШЕ interval (было 5m < 10m) — это ошибка sing-box v1.11.15
 # `initialize outbound`: туннель не поднимался вообще.
 assert 'put("interval", "10m")' in parser_code, \
     "urltest должен пинговать узлы раз в 10 минут (экономия батареи)"
@@ -1836,7 +1836,7 @@ assert "fun urltestIdleTimeoutIsNotShorterThanInterval(" in parser_test_code and
     "Нет теста на соотношение idle_timeout >= interval"
 
 # --- Строгая валидация узлов: мусорный ключ из подписки не должен ронять конфиг ---
-# Ошибка `initialize outbound` в sing-box v1.10.7 появляется уже после разбора JSON,
+# Ошибка `initialize outbound` в sing-box v1.11.15 появляется уже после разбора JSON,
 # поэтому невалидные узлы отбрасываются на этапе парсинга, а не сборки конфига.
 assert "private val UUID_REGEX = Regex(" in parser_code and \
     "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}" \
@@ -1872,7 +1872,7 @@ assert 'put("reality", JSONObject()' in trojan_builder_body and \
 assert 'uri.flow in validFlows && tlsEnabled && uri.type == "tcp"' in parser_code, \
     "flow (vision) должен переноситься только на tcp + tls/reality"
 assert "private val supportedTuicAlpns = setOf(\"h3\", \"h2\", \"http/1.1\")" in parser_code, \
-    "ALPN TUIC должен быть ограничен значениями sing-box v1.10.7"
+    "ALPN TUIC должен быть ограничен значениями sing-box v1.11.15"
 tuic_parse_body = parser_code.split("private fun parseTuicUri(", 1)[1] \
     .split("private fun alpnOf(", 1)[0]
 assert "password.isBlank()" in tuic_parse_body, \
@@ -2008,7 +2008,7 @@ assert "autoMonitorEnabled = false" in home_setup_test_code, \
     "HomeSetupStateTest не проверяет выключенный автозапуск"
 
 # --- Часть 6: транспорт httpupgrade и протоколы vmess:// / tuic:// ---
-# Ядро остаётся sing-box v1.10.7 (build-apk.yml не трогаем): httpupgrade в нём есть
+# Ядро — sing-box v1.11.15 (build-apk.yml клонирует этот тег): httpupgrade в нём есть
 # нативно, TUIC — из-за with_quic, а vmess собирается обычным outbound.
 assert 'private const val TRANSPORT_HTTPUPGRADE = "httpupgrade"' in parser_code, \
     "Нет константы транспорта httpupgrade"
@@ -2447,7 +2447,7 @@ assert "fun totalLatencyMs(entry: Entry?): Int" in result_cache_code, \
 assert "fun isFresh(entry: Entry?, now: Long): Boolean" in result_cache_code, \
     "Нет проверки свежести записи"
 
-# Сборщик конфига sing-box v1.10.7.
+# Сборщик конфига sing-box v1.11.15.
 # Bootstrap ходит по TCP: провайдерский перехват UDP/53 иначе ломает резолв DoH/DoT.
 assert 'const val BOOTSTRAP_DNS_ADDRESS = "tcp://1.1.1.1"' in smart_config_code, \
     "Bootstrap-резолвер должен ходить по TCP (tcp://1.1.1.1): UDP/53 перехватывает провайдер"
@@ -2456,11 +2456,11 @@ assert 'const val BOOTSTRAP_DNS_ADDRESS = "tcp://1.1.1.1"' in smart_config_code,
 assert 'const val TUN_DNS_ADDRESS = "172.19.0.2"' in smart_config_code, \
     "Нет TUN_DNS_ADDRESS (172.19.0.2): Android видел DoT у 1.1.1.1 и обходил Smart DNS"
 assert '.put("port", 53)' in smart_config_code and \
-    '.put("outbound", DNS_OUT_TAG)' in smart_config_code, \
+    'put("action", ACTION_HIJACK_DNS)' in smart_config_code, \
     "Нет резервного перехвата порта 53 (sniff может не пометить пакет как dns)"
 dot_rule_block = smart_config_code.split('.put("port", 853)', 1)[-1][:200]
-assert '.put("outbound", BLOCK_TAG)' in dot_rule_block, \
-    "Входящий DoT из tun-in на порт 853 должен блокироваться (иначе обход Smart DNS)"
+assert '.put("action", ACTION_REJECT)' in dot_rule_block, \
+    "Входящий DoT из tun-in на порт 853 должен резаться (иначе обход Smart DNS)"
 assert 'put("ip_version", 6)' in smart_config_code, \
     "Прямой IPv6 из TUN должен блокироваться (иначе обход IPv4 SNI-прокси)"
 assert 'DOH_BLOCKED_DOMAINS' in smart_config_code and 'DOH_BLOCKED_IPS' in smart_config_code, \
@@ -2479,10 +2479,17 @@ assert 'put("strategy", "ipv4_only")' in smart_config_code, \
     "DNS-стратегия обязана быть ipv4_only (иначе IPv6 обходит SNI-прокси)"
 assert 'put("address_resolver", BOOTSTRAP_TAG)' in smart_config_code, \
     "DoH/DoT-домены должны разрешаться bootstrap-сервером"
-assert 'put("protocol", "quic")' in smart_config_code and "blockQuic" in smart_config_code, \
-    "QUIC должен блокироваться, чтобы HTTP/3 не обходил Smart DNS"
-for tag in ('"direct"', '"block"', '"dns-out"', '"tun-in"', '"gvisor"'):
+assert 'put("protocol", "quic")' in smart_config_code and "blockQuic" in smart_config_code and \
+    '.put("action", ACTION_REJECT)' in smart_config_code, \
+    "QUIC должен резаться, чтобы HTTP/3 не обходил Smart DNS"
+for tag in ('"direct"', '"tun-in"', '"gvisor"',
+            "ACTION_SNIFF", "ACTION_HIJACK_DNS", "ACTION_REJECT"):
     assert tag in smart_config_code, f"В конфиге Smart DNS нет {tag}"
+# v1.11: специальные outbound'ы dns/block удалены — вместо них действия правил.
+assert "DNS_OUT_TAG" not in smart_config_code and "BLOCK_TAG" not in smart_config_code, \
+    "Удалённые outbound'ы dns/block обязаны быть заменены действиями правил"
+assert 'put("sniff", true)' not in smart_config_code, \
+    "sniff у tun-in удалён: протоколы распознаёт первое правило {\"action\":\"sniff\"}"
 assert "Некорректный адрес Smart DNS" in smart_config_code, \
     "Невалидный адрес должен давать понятную ошибку"
 
@@ -3003,23 +3010,29 @@ assert "private fun applyLocalProxyPassword(" in parser_code and \
     "return if (changed) root.toString() else configJson" in parser_code, \
     "ensureLocalProxyPassword обязан править все http-входы и не пересобирать конфиг зря"
 
-# Кэш конфига обязан пересобраться: в старом файле один слот и один порт.
-assert 'const val CACHE_FILE_NAME = "singbox_config_v14.json"' in service, \
-    "Кэш конфига должен быть пересобран под четыре слота (v14)"
-legacy_cache_name = "singbox_config_" + "v13.json"
-assert f'private const val LEGACY_CACHE_FILE_NAME = "{legacy_cache_name}"' in service, \
-    "Нет константы старого имени кэша — его нечем удалять"
-assert service.count(legacy_cache_name) == 1, \
-    "Старое имя кэша должно встречаться только в константе для удаления"
+# Кэш конфига обязан пересобраться: в старых файлах остался формат sing-box v1.10.
+assert 'const val CACHE_FILE_NAME = "singbox_config_v15.json"' in service, \
+    "Кэш конфига должен быть пересобран под четыре слота и формат v1.11 (v15)"
+assert "private val LEGACY_CACHE_FILE_NAMES = listOf(" in service, \
+    "Нет списка старых имён кэша — их нечем удалять"
+legacy_cache_v13 = "singbox_config_" + "v13.json"
+legacy_cache_v14 = "singbox_config_" + "v14.json"
+for legacy_cache_name in (legacy_cache_v13, legacy_cache_v14):
+    assert f'"{legacy_cache_name}"' in service, \
+        f"Старый кэш {legacy_cache_name} не удаляется"
+    assert service.count(legacy_cache_name) == 1, \
+        f"Имя {legacy_cache_name} должно встречаться только в списке для удаления"
 assert service.count("deleteLegacyCacheFile()") >= 2, \
-    "Старый кэш удаляется при старте и при записи нового"
+    "Старые кэши удаляются при старте и при записи нового"
 for checked_path in (
     "app/src/main/java/com/example/googleautotunnel/SubscriptionParser.kt",
     "app/src/test/java/com/example/googleautotunnel/SubscriptionParserTest.kt",
     "app/src/test/java/com/example/googleautotunnel/GeminiScannerTest.kt",
 ):
-    assert legacy_cache_name not in read_text(checked_path), \
-        f"Старое имя кэша осталось в {checked_path}"
+    checked_text = read_text(checked_path)
+    for legacy_cache_name in (legacy_cache_v13, legacy_cache_v14):
+        assert legacy_cache_name not in checked_text, \
+            f"Старое имя кэша осталось в {checked_path}"
 
 # Сканер: слот протаскивается в пробу, параллельный проход держит поток за слотом.
 assert "data class ProbeSlot(val outboundTag: String, val proxyPort: Int)" in \
@@ -3071,6 +3084,98 @@ for expected in (
     "fun availableProbeSlots_returnsEmptyWithoutProbeGroup(",
 ):
     assert expected in scanner_test_code, f"GeminiScannerTest: нет {expected}"
+
+# --- Часть 15: ядро sing-box v1.11.15 и формат конфигов v1.11 ---
+# v1.11 пометил устаревшими `inet4_address`/`inet6_address`, `inbound.sniff` и
+# специальные outbound'ы `dns`/`block`: их заменили массив `tun.address` и действия
+# правил `sniff` / `hijack-dns` / `reject`. Ядро собирается из тега v1.11.15.
+workflow = read_text(".github/workflows/build-apk.yml")
+assert "libbox-v1.11.15-arm64-clash-v1" in workflow, \
+    "Кэш libbox.aar должен быть собран из sing-box v1.11.15"
+assert "go-version: '1.24'" in workflow, \
+    "sing-box v1.11.x собирается на Go ^1.24"
+assert "gomobile@v0.1.4" in workflow and "gobind@v0.1.4" in workflow, \
+    "gomobile/gobind обязаны быть v0.1.4 (Makefile lib_install sing-box v1.11.15)"
+assert "--branch v1.11.15" in workflow, "Ядро должно клонироваться из тега v1.11.15"
+for build_tag in ("with_gvisor", "with_quic", "with_wireguard", "with_ech",
+                  "with_utls", "with_clash_api"):
+    assert build_tag in workflow, f"Тег сборки {build_tag} потерян"
+
+# Массив адресов TUN вместо Deprecated inet4_address/inet6_address.
+assert 'put("address", JSONArray().put("172.19.0.1/30").put("fdfe:dcba:9876::1/126"))' in \
+    parser_code, "tun-in в парсере обязан использовать массив address (v1.11)"
+assert 'put("inet4_address"' not in parser_code and 'put("inet6_address"' not in parser_code, \
+    "inet4_address/inet6_address должны быть удалены из парсера"
+assert 'put("address", JSONArray().put(TUN_INET4_ADDRESS).put(TUN_INET6_ADDRESS))' in \
+    smart_config_code, "tun-in Smart DNS обязан использовать массив address (v1.11)"
+assert 'put("sniff", true)' not in parser_code, \
+    "sniff у tun-in парсера удалён: протоколы распознаёт правило-действие"
+
+# Правила-действия вместо outbound'ов dns/block.
+assert 'put(JSONObject().put("action", "sniff"))' in parser_code, \
+    "Первым правилом route.rules должен идти {\"action\":\"sniff\"}"
+assert 'put(JSONObject().put("protocol", "dns").put("action", "hijack-dns"))' in parser_code, \
+    "DNS-перехват в парсере обязан использовать действие hijack-dns"
+assert 'put(JSONObject().put("type", "dns").put("tag", "dns-out"))' not in parser_code, \
+    "Outbound dns-out удалён в v1.11"
+assert 'put("type", "block")' not in smart_config_code and \
+    'put("type", "dns")' not in smart_config_code, \
+    "Специальные outbound'ы block/dns удалены в v1.11"
+assert 'private const val ACTION_SNIFF = "sniff"' in smart_config_code and \
+    'private const val ACTION_HIJACK_DNS = "hijack-dns"' in smart_config_code and \
+    'private const val ACTION_REJECT = "reject"' in smart_config_code, \
+    "Smart DNS обязан собирать правила на действиях v1.11"
+# Порядок важен: без sniff правило `protocol: dns` в Smart DNS не сработает.
+smart_rules_block = smart_config_code.split('"rules",', 1)[1]
+assert smart_rules_block.index("ACTION_SNIFF") < smart_rules_block.index("ACTION_HIJACK_DNS"), \
+    "В Smart DNS правило sniff обязано идти перед hijack-dns"
+
+# Обновление default interface: v1.11 добавил isExpensive/isConstrained.
+assert "fun defaultInterfaceArguments(" in platform_adapter_code, \
+    "Нет хелпера аргументов updateDefaultInterface"
+assert "metered ?: false, false" in platform_adapter_code, \
+    "4-аргументная форма: isExpensive из лимитности, isConstrained = false"
+assert "it.parameterTypes.size == 4 || it.parameterTypes.size == 2" in platform_adapter_code, \
+    "updateDefaultInterface ищется под обе сигнатуры (v1.11 и v1.10)"
+assert "NET_CAPABILITY_NOT_METERED" in platform_adapter_code, \
+    "isExpensive вычисляется через NET_CAPABILITY_NOT_METERED"
+assert 'String::class.java -> ""' in platform_adapter_code, \
+    "Прокси не должен возвращать null там, где JNI ждёт строку"
+
+# Нигде не должно остаться старого тега ядра.
+old_kernel_tag = "v1." + "10.7"
+assert old_kernel_tag not in workflow, "В workflow остался старый тег ядра"
+stale_kernel_mentions = []
+for walk_root, _walk_dirs, walk_files in os.walk("app/src"):
+    for walk_name in walk_files:
+        if not walk_name.endswith((".kt", ".xml", ".json")):
+            continue
+        walk_path = os.path.join(walk_root, walk_name)
+        if old_kernel_tag in read_text(walk_path):
+            stale_kernel_mentions.append(walk_path)
+assert not stale_kernel_mentions, \
+    f"Упоминания старого ядра остались: {stale_kernel_mentions}"
+
+# Тесты формата v1.11 и обеих сигнатур libbox.
+platform_adapter_test_code = read_text(
+    "app/src/test/java/com/example/googleautotunnel/LibboxPlatformAdapterTest.kt"
+)
+for expected in (
+    "fun defaultInterfaceArguments_supportsBothLibrarySignatures(",
+    "fun defaultInterfaceArguments_treatsUnknownMeteredAsNotExpensive(",
+):
+    assert expected in platform_adapter_test_code, \
+        f"LibboxPlatformAdapterTest: нет {expected}"
+smart_config_test_code = read_text(
+    "app/src/test/java/com/example/googleautotunnel/SmartDnsConfigBuilderTest.kt"
+)
+assert "fun configUsesOnlyRuleActionsAndUnifiedTunAddress(" in smart_config_test_code, \
+    "SmartDnsConfigBuilderTest: нет проверки формата v1.11"
+route_patcher_test_code = read_text(
+    "app/src/test/java/com/example/googleautotunnel/ConfigRoutePatcherTest.kt"
+)
+assert "fun keepsActionRulesWhileAddingLocalDomainRule(" in route_patcher_test_code, \
+    "ConfigRoutePatcherTest: нет проверки правил-действий v1.11"
 
 print("OK: вкладки (главная/серверы/настройки), список серверов, режимы, шторка, "
       "Edge-to-Edge, ночная палитра, M3-диалоги, сегментированные настройки, хаптика "

@@ -119,16 +119,20 @@ class TunnelVpnService : VpnService() {
         const val EXTRA_PAGE = "page"
         /**
          * Кэш собранного конфига. Имя версионируется: при смене схемы (4 слота проб,
-         * отдельные порты 2080..2083) старый кэш обязан быть пересобран, иначе скан
-         * ходил бы в закрытые порты и в единственный `probe`-селектор.
+         * отдельные порты 2080..2083, формат sing-box v1.11) старый кэш обязан быть
+         * пересобран, иначе ядро получило бы устаревшие поля (`inet4_address`,
+         * `sniff`, `dns-out`).
          */
-        const val CACHE_FILE_NAME = "singbox_config_v14.json"
+        const val CACHE_FILE_NAME = "singbox_config_v15.json"
 
         /**
-         * Кэш предыдущей версии схемы. Удаляется при старте и при записи нового кэша:
-         * кроме пересборки конфига он ещё и занимал место в `filesDir`.
+         * Кэши предыдущих версий схемы. Удаляются при старте и при записи нового кэша:
+         * кроме устаревшего формата они ещё и занимали место в `filesDir`.
          */
-        private const val LEGACY_CACHE_FILE_NAME = "singbox_config_v13.json"
+        private val LEGACY_CACHE_FILE_NAMES = listOf(
+            "singbox_config_v13.json",
+            "singbox_config_v14.json"
+        )
         private const val REFRESH_INTERVAL_MS = 30 * 60 * 1000L
         private const val SCREEN_OFF_TIMEOUT_MS = 60_000L
         private const val IDLE_TIMEOUT_MS = 180_000L
@@ -661,9 +665,9 @@ class TunnelVpnService : VpnService() {
                         }
                     )
                 }
-                // Кэш прошлой схемы конфига (один probe-слот) больше не нужен: файл
-                // удаляем до чтения, иначе он занимал бы место в filesDir у всех,
-                // кто обновился с предыдущей версии.
+                // Кэши прошлых схем конфига (v13 — один probe-слот, v14 — 4 слота, но
+                // формат sing-box v1.10) больше не нужны: файлы удаляем до чтения, иначе
+                // они занимали бы место в filesDir у всех, кто обновился.
                 deleteLegacyCacheFile()
                 val cacheFile = File(filesDir, CACHE_FILE_NAME)
                 var configJson: String
@@ -1561,18 +1565,20 @@ class TunnelVpnService : VpnService() {
     }
 
     /**
-     * Удаляет кэш предыдущей версии схемы конфига ([LEGACY_CACHE_FILE_NAME]).
+     * Удаляет кэши предыдущих версий схемы конфига ([LEGACY_CACHE_FILE_NAMES]).
      *
      * Вызывается при старте туннеля и при записи нового кэша: имя [CACHE_FILE_NAME]
-     * уже другое, поэтому файл прошлой версии только занимал бы место в `filesDir`.
+     * уже другое, поэтому файлы прошлых версий только занимали бы место в `filesDir`.
      */
     private fun deleteLegacyCacheFile() {
-        val legacyFile = File(filesDir, LEGACY_CACHE_FILE_NAME)
-        if (!legacyFile.exists()) return
-        if (legacyFile.delete()) {
-            AppLog.i(TAG, "Удалён устаревший кэш конфига $LEGACY_CACHE_FILE_NAME")
-        } else {
-            AppLog.w(TAG, "Не удалось удалить устаревший кэш конфига $LEGACY_CACHE_FILE_NAME")
+        for (name in LEGACY_CACHE_FILE_NAMES) {
+            val legacyFile = File(filesDir, name)
+            if (!legacyFile.exists()) continue
+            if (legacyFile.delete()) {
+                AppLog.i(TAG, "Удалён устаревший кэш конфига $name")
+            } else {
+                AppLog.w(TAG, "Не удалось удалить устаревший кэш конфига $name")
+            }
         }
     }
 

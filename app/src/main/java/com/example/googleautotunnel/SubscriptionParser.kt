@@ -138,9 +138,9 @@ object SubscriptionParser {
     private const val REALITY_SECURITY = "reality"
 
     /**
-     * Транспорты, которые собирает этот парсер. `httpupgrade` в sing-box v1.10.7 есть
+     * Транспорты, которые собирает этот парсер. `httpupgrade` в sing-box v1.11.15 есть
      * нативно, поэтому он переносится в `transport` как отдельный объект. Всё остальное
-     * (`xhttp`, `splithttp`, `kcp`, `quic`, `h2`, …) в v1.10.7 не поддержано: такой узел
+     * (`xhttp`, `splithttp`, `kcp`, `quic`, `h2`, …) в v1.11.15 не поддержано: такой узел
      * молча ходил бы обычным TCP и выглядел живым, но не работал — его отбрасываем
      * на разборе.
      */
@@ -152,7 +152,7 @@ object SubscriptionParser {
     )
 
     /**
-     * Методы шифрования VMess, которые понимает sing-box v1.10.7 (`vmess.Security`).
+     * Методы шифрования VMess, которые понимает sing-box v1.11.15 (`vmess.Security`).
      * Неизвестное значение из `scy` не переносим: `auto` — безопасный дефолт.
      */
     private val supportedVmessSecurities = setOf(
@@ -163,13 +163,13 @@ object SubscriptionParser {
         "chacha20-poly1305"
     )
 
-    /** Управление перегрузкой TUIC (sing-box v1.10.7, `tuic.CongestionControl`). */
+    /** Управление перегрузкой TUIC (sing-box v1.11.15, `tuic.CongestionControl`). */
     private val supportedCongestionControls = setOf("cubic", "new_reno", "bbr")
 
     /** Режимы доставки UDP в TUIC v5: sing-box понимает только `native` и `quic`. */
     private val supportedUdpRelayModes = setOf("native", "quic")
 
-    /** obfs, который понимает sing-box v1.10.7 (`hysteria2.ObfsTypeSalamander`). */
+    /** obfs, который понимает sing-box v1.11.15 (`hysteria2.ObfsTypeSalamander`). */
     private const val OBFS_SALAMANDER = "salamander"
 
     /** Значения `insecure`/`allowInsecure`, которые панели пишут в ссылках. */
@@ -187,7 +187,7 @@ object SubscriptionParser {
     )
 
     /**
-     * ALPN, которые понимает TUIC v5 в sing-box v1.10.7. Протокол работает только
+     * ALPN, которые понимает TUIC v5 в sing-box v1.11.15. Протокол работает только
      * поверх HTTP/3, поэтому `h3` обязан быть в списке: с одним `h2` ядро отклонит
      * outbound целиком.
      */
@@ -197,7 +197,7 @@ object SubscriptionParser {
     private fun isValidUuid(raw: String): Boolean = UUID_REGEX.matches(raw.trim())
 
     /**
-     * Методы Shadowsocks, которые есть в sing-box v1.10.7 (`shadowsocks.Method`).
+     * Методы Shadowsocks, которые есть в sing-box v1.11.15 (`shadowsocks.Method`).
      * Неизвестный метод sing-box отверг бы вместе со всем конфигом, поэтому
      * такие узлы отбрасываются на этапе разбора.
      */
@@ -460,7 +460,6 @@ object SubscriptionParser {
                 put(outbounds.getJSONObject(i))
             }
             put(JSONObject().put("type", "direct").put("tag", "direct"))
-            put(JSONObject().put("type", "dns").put("tag", "dns-out"))
         }
 
         val root = JSONObject().apply {
@@ -526,18 +525,18 @@ object SubscriptionParser {
                 })
             })
             put("inbounds", JSONArray().apply {
+                // Адреса TUN — один массив `address`: в sing-box v1.11 поля
+                // `inet4_address`/`inet6_address` помечены Deprecated (option/tun.go,
+                // "merged to Address"). MTU совпадает с TUN в LibboxPlatformAdapter.
                 put(JSONObject().apply {
                     put("type", "tun")
                     put("tag", "tun-in")
-                    put("inet4_address", "172.19.0.1/30")
-                    // Без IPv6-адреса целевые приложения уходили бы в обход туннеля по IPv6
-                    put("inet6_address", "fdfe:dcba:9876::1/126")
+                    put("address", JSONArray().put("172.19.0.1/30").put("fdfe:dcba:9876::1/126"))
                     // MTU = 1500, как у Ethernet/Wi-Fi: при 1280 крупные пакеты дробились
-                    // и скорость проседала. Значение совпадает с TUN в LibboxPlatformAdapter.
+                    // и скорость проседала.
                     put("mtu", 1500)
                     put("auto_route", true)
                     put("stack", "gvisor")
-                    put("sniff", true)
                 })
                 // Локальные HTTP-входы слотов проб: каждый на своём порту (2080..2083),
                 // чтобы параллельные пробы скана не стояли в очереди друг за другом.
@@ -561,7 +560,14 @@ object SubscriptionParser {
             put("outbounds", finalOutbounds)
             put("route", JSONObject().apply {
                 put("rules", JSONArray().apply {
-                    put(JSONObject().put("protocol", "dns").put("outbound", "dns-out"))
+                    // v1.11.x: поля `sniff` у входящих больше нет (option/inbound.go —
+                    // "Deprecated: Use rule action instead"), поэтому протоколы
+                    // распознаём первым правилом-действием.
+                    put(JSONObject().put("action", "sniff"))
+                    // DNS (в том числе от локальных `http-in*`, через которые сканер
+                    // пробует узел в селекторах `probe*`) уходит во внутренний DNS
+                    // sing-box. Раньше это делал outbound `{"type":"dns","tag":"dns-out"}`.
+                    put(JSONObject().put("protocol", "dns").put("action", "hijack-dns"))
                     // Локальный прокси слота (пробы скана) ходит строго через свой probe-
                     // селектор: рабочий `proxy` при этом не меняется и соединения не рвутся,
                     // а два воркера не переключают один селектор друг у друга.
@@ -1396,7 +1402,7 @@ object SubscriptionParser {
     private fun parseTrojanUri(uriStr: String): TrojanUri? {
         val link = parseLink(uriStr, TROJAN_SCHEME, 443) ?: return null
         val params = link.params
-        // Как и у VLESS: xhttp/splithttp/kcp/quic/h2 в sing-box v1.10.7 нет.
+        // Как и у VLESS: xhttp/splithttp/kcp/quic/h2 в sing-box v1.11.15 нет.
         val transport = transportOf(params)
         if (transport !in SUPPORTED_TRANSPORTS) return null
         val tlsName = tlsServerName(params, link.host)
@@ -1446,7 +1452,7 @@ object SubscriptionParser {
      * уронил бы сборку всего конфига libbox.
      *
      * Узел с плагином (`?plugin=obfs-local…`, `v2ray-plugin`) отбрасывается целиком:
-     * sing-box v1.10.7 плагины Shadowsocks не поддерживает, и без них такой сервер
+     * sing-box v1.11.15 плагины Shadowsocks не поддерживает, и без них такой сервер
      * просто не пустит — в списке он выглядел бы живым, но не работал.
      */
     private fun parseShadowsocksUri(uriStr: String): ShadowsocksUri? {
@@ -1489,7 +1495,7 @@ object SubscriptionParser {
 
     /**
      * `?plugin=obfs-local;obfs=http` или `?plugin=v2ray-plugin`: плагины Shadowsocks
-     * sing-box v1.10.7 не умеет. Пустое значение (`?plugin=`) плагином не считаем —
+     * sing-box v1.11.15 не умеет. Пустое значение (`?plugin=`) плагином не считаем —
      * такой узел работает обычным Shadowsocks.
      */
     private fun hasShadowsocksPlugin(query: String): Boolean =
@@ -1587,7 +1593,7 @@ object SubscriptionParser {
      * Стандартный формат v2rayN: `vmess://base64({"v":"2","ps":…,"add":…,"port":…})`.
      * Base64 принимаем и обычный, и URL-safe, с пробелами/переносами и без `=`.
      * Битый JSON, пустой `add`/`id`, неверный порт и неподдерживаемый транспорт
-     * (`kcp`, `quic`, `h2`, …) отбрасывают узел: sing-box v1.10.7 собрал бы из него
+     * (`kcp`, `quic`, `h2`, …) отбрасывают узел: sing-box v1.11.15 собрал бы из него
      * мёртвое TCP-соединение.
      */
     private fun parseVmessUri(uriStr: String): VmessUri? {
@@ -1693,7 +1699,7 @@ object SubscriptionParser {
      * congestion_control падает в `bbr`, а неизвестный udp_relay_mode просто
      * не переносится в конфиг.
      *
-     * Жёсткие проверки (без них sing-box v1.10.7 падает на `initialize outbound`):
+     * Жёсткие проверки (без них sing-box v1.11.15 падает на `initialize outbound`):
      * UUID по формату, непустой пароль, непустой `tls.server_name` и ALPN из
      * поддерживаемого набора с обязательным `h3`.
      */
@@ -1726,7 +1732,7 @@ object SubscriptionParser {
 
     /**
      * `alpn=h3,h2` — список через запятую. Оставляем только значения, которые понимает
-     * sing-box v1.10.7; без параметра (или если после фильтра осталось только `h2`/мусор)
+     * sing-box v1.11.15; без параметра (или если после фильтра осталось только `h2`/мусор)
      * QUIC-узлу нужен `h3`: TUIC работает исключительно поверх HTTP/3.
      */
     private fun alpnOf(params: Map<String, String>): List<String> {
@@ -1811,7 +1817,7 @@ object SubscriptionParser {
      * Trojan всегда ходит по TLS (без него сервер просто не ответит), поэтому `tls`
      * включён безусловно: `enabled`, `server_name` и `utls` — ровно как у vless.
      * С `security=reality` добавляется блок `reality` с проверенным public_key:
-     * остальные поля (pbk/sid) sing-box v1.10.7 просто не знает.
+     * остальные поля (pbk/sid) sing-box v1.11.15 просто не знает.
      */
     private fun buildTrojanOutbound(uri: TrojanUri, tag: String): JSONObject? {
         val obj = JSONObject().apply {
@@ -1844,7 +1850,7 @@ object SubscriptionParser {
         return obj
     }
 
-    /** Shadowsocks: sing-box v1.10.7 понимает только `method`, `password` и плагины. */
+    /** Shadowsocks: sing-box v1.11.15 понимает здесь только `method` и `password`. */
     private fun buildShadowsocksOutbound(uri: ShadowsocksUri, tag: String): JSONObject =
         JSONObject().apply {
             put("type", "shadowsocks")
@@ -1857,7 +1863,7 @@ object SubscriptionParser {
 
     /**
      * Hysteria2: QUIC + обязательный TLS. `alpn` h3 задаём явно — протокол работает
-     * только поверх HTTP/3; uTLS сюда не ставим: QUIC-uTLS в v1.10.7 не нужен.
+     * только поверх HTTP/3; uTLS сюда не ставим: QUIC-uTLS в v1.11.15 не нужен.
      */
     private fun buildHysteria2Outbound(uri: Hysteria2Uri, tag: String): JSONObject =
         JSONObject().apply {
@@ -1930,7 +1936,7 @@ object SubscriptionParser {
         }
 
     /**
-     * Транспорт v2ray: поля строго из sing-box v1.10.7 — `path` + `headers.Host`
+     * Транспорт v2ray: поля строго из sing-box v1.11.15 — `path` + `headers.Host`
      * для WebSocket, `service_name` (+ `permit_without_stream`) для gRPC и
      * `host` + `path` для httpupgrade.
      *
@@ -1966,7 +1972,7 @@ object SubscriptionParser {
                 // в sing-box это permit_without_stream. Режим `gun` — поведение по умолчанию.
                 if (grpcMode == GRPC_MODE_MULTI) put("permit_without_stream", true)
             })
-            // sing-box v1.10.7: `host` — заголовок Host, `path` — путь апгрейда.
+            // sing-box v1.11.15: `host` — заголовок Host, `path` — путь апгрейда.
             // host добавляем только если он известен, иначе sing-box возьмёт адрес сервера.
             TRANSPORT_HTTPUPGRADE -> obj.put("transport", JSONObject().apply {
                 put("type", "httpupgrade")

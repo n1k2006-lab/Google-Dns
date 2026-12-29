@@ -93,7 +93,16 @@ class SubscriptionParserTest {
         val inbounds = root.getJSONArray("inbounds")
         val tun = inbounds.getJSONObject(0)
         assertEquals("tun", tun.getString("type"))
-        assertEquals("fdfe:dcba:9876::1/126", tun.getString("inet6_address"))
+        // v1.11: адреса TUN — один массив `address` (inet4_address/inet6_address Deprecated).
+        val tunAddresses = tun.getJSONArray("address")
+        assertEquals(
+            listOf("172.19.0.1/30", "fdfe:dcba:9876::1/126"),
+            (0 until tunAddresses.length()).map { tunAddresses.getString(it) }
+        )
+        assertFalse("адрес IPv4 больше не отдельным полем", tun.has("inet4_address"))
+        assertFalse("адрес IPv6 больше не отдельным полем", tun.has("inet6_address"))
+        // v1.11: sniff переехал в правило-действие, у входящего его нет.
+        assertFalse("sniff у tun-in удалён", tun.has("sniff"))
         // MTU совпадает с TUN, который поднимает libbox (LibboxPlatformAdapter.TUN_MTU).
         assertEquals(1500, tun.getInt("mtu"))
 
@@ -888,7 +897,7 @@ class SubscriptionParserTest {
 
     @Test
     fun dropsShadowsocksWithUnknownCipher() {
-        // rc4-md5 в sing-box v1.10.7 нет: такой узел сломал бы весь конфиг libbox.
+        // rc4-md5 в sing-box v1.11.15 нет: такой узел сломал бы весь конфиг libbox.
         val raw = "ss://${ssBase64("rc4-md5:pass")}@bad.example.com:8388#DE-9 Berlin"
 
         try {
@@ -914,7 +923,7 @@ class SubscriptionParserTest {
 
     @Test
     fun dropsShadowsocksWithPlugin() {
-        // obfs-local и v2ray-plugin sing-box v1.10.7 не умеет: без плагина узел не
+        // obfs-local и v2ray-plugin sing-box v1.11.15 не умеет: без плагина узел не
         // подключится, поэтому он не должен попадать в конфиг вовсе.
         val obfs = "ss://${ssBase64("aes-256-gcm:pa55word")}@ss.example.com:8388" +
             "?plugin=obfs-local%3Bobfs%3Dhttp#DE-3 Berlin"
@@ -988,7 +997,7 @@ class SubscriptionParserTest {
     fun ignoresUnknownObfsAndObfsWithoutPassword() {
         val gecko = "hysteria2://pass@a.example.com:443?obfs=gecko&obfs-password=x#DE-6 Berlin"
         val geckoProxy = node(0, SubscriptionParser.fetchAndBuildConfig(gecko).configJson)
-        // sing-box v1.10.7 знает только salamander — иначе конфиг не соберётся.
+        // sing-box v1.11.15 знает только salamander — иначе конфиг не соберётся.
         assertFalse(geckoProxy.has("obfs"))
 
         val noPassword = "hysteria2://pass@b.example.com:443?obfs=salamander#DE-7 Berlin"
@@ -1083,6 +1092,17 @@ class SubscriptionParserTest {
         val privateRule = all.first { it.optBoolean("ip_is_private", false) }
         assertEquals("direct", privateRule.getString("outbound"))
         assertEquals("proxy", root.getJSONObject("route").getString("final"))
+
+        // v1.11: первым идёт правило-действие sniff, DNS забирает hijack-dns,
+        // а специального outbound'а `dns-out` больше нет (его заменило действие).
+        assertEquals("sniff", all[0].getString("action"))
+        assertFalse("у sniff-правила не должно быть outbound", all[0].has("outbound"))
+        assertEquals("dns", all[1].getString("protocol"))
+        assertEquals("hijack-dns", all[1].getString("action"))
+        val outboundTags = (0 until outbounds.length())
+            .map { outbounds.getJSONObject(it).optString("tag") }
+        assertFalse("outbound dns-out удалён в v1.11", "dns-out" in outboundTags)
+        assertFalse("outbound block удалён в v1.11", "block" in outboundTags)
     }
 
     /**
@@ -1191,7 +1211,7 @@ class SubscriptionParserTest {
 
     @Test
     fun dropsUnsupportedTransportsButKeepsHttpUpgrade() {
-        // xhttp/splithttp/kcp/quic/h2 в sing-box v1.10.7 нет: такой узел молча ходил бы
+        // xhttp/splithttp/kcp/quic/h2 в sing-box v1.11.15 нет: такой узел молча ходил бы
         // обычным TCP, поэтому в конфиг он попадать не должен.
         val xhttp = uri(
             "type=xhttp&security=tls&sni=example.com",
@@ -1223,7 +1243,7 @@ class SubscriptionParserTest {
 
     @Test
     fun buildsHttpUpgradeTransportForVless() {
-        // sing-box v1.10.7: {"type":"httpupgrade","host":…,"path":…}.
+        // sing-box v1.11.15: {"type":"httpupgrade","host":…,"path":…}.
         val raw = uri(
             "type=httpupgrade&security=tls&sni=example.com&host=cdn.example.com&path=%2Fup",
             remark = "DE-1 Berlin"
