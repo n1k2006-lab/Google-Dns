@@ -14,6 +14,11 @@
     <color name="state_blocked_container">#3B181C</color>
     <color name="state_blocked">#FCA5A5</color>
 
+    <!-- Прямое соединение в радаре: тот же сланцево-синий, но светлее —
+         на тёмной поверхности текст читается не хуже зелёного и красного. -->
+    <color name="state_direct_container">#1E2A3D</color>
+    <color name="state_direct">#A8C0E8</color>
+
     <!-- Пинг узла в списке серверов. -->
     <color name="ping_fast">#6EE7A8</color>
     <color name="ping_medium">#FBBF24</color>

@@ -37,6 +37,11 @@
 # серверов (кнопка «Добавить DNS», проверка каталога без VPN, меню ⋮ с удалением и
 # откатом), главную вкладку (флаг 🌐 и имя Smart DNS), список серверов в шторке
 # уведомлений и поля smart_dns_* в JSON-бэкапе.
+# Часть 16: проверяем четвёртую вкладку «Радар соединений» — разбор `GET /connections`
+# с вложенным metadata (ConnectionRadarModel: категории, страны, скорости по дельте,
+# фильтры), живой опрос Clash API только с видимой вкладки (pollJob + syncPolling),
+# закрытие одного соединения и всех сразу, мини-график TrafficSparklineView и тексты
+# радара в strings.xml.
 
 import os
 import re
@@ -156,7 +161,7 @@ assert "@+id/bottomNav" in main_layout, "У BottomNavigationView нет id botto
 assert "@menu/menu_main" in main_layout, "BottomNavigationView не подключён к menu_main"
 
 menu_layout = read_text("app/src/main/res/menu/menu_main.xml")
-for tab_id in ("nav_home", "nav_servers", "nav_settings"):
+for tab_id in ("nav_home", "nav_servers", "nav_radar", "nav_settings"):
     assert f"@+id/{tab_id}" in menu_layout, f"В меню вкладок нет {tab_id}"
 for tab_title in ("Главная", "Серверы", "Настройки"):
     assert tab_title in menu_layout, f"В меню вкладок нет «{tab_title}»"
@@ -3177,9 +3182,249 @@ route_patcher_test_code = read_text(
 assert "fun keepsActionRulesWhileAddingLocalDomainRule(" in route_patcher_test_code, \
     "ConfigRoutePatcherTest: нет проверки правил-действий v1.11"
 
-print("OK: вкладки (главная/серверы/настройки), список серверов, режимы, шторка, "
-      "Edge-to-Edge, ночная палитра, M3-диалоги, сегментированные настройки, хаптика "
-      "и режим «Только Smart DNS» согласованы")
+# --- Часть 16: вкладка «Радар соединений» (живые потоки sing-box) ---
+radar_path = f"{BASE}/RadarFragment.kt"
+radar_model_path = f"{BASE}/ConnectionRadarModel.kt"
+radar_adapter_path = f"{BASE}/ConnectionRadarAdapter.kt"
+radar_view_path = f"{BASE}/TrafficSparklineView.kt"
+for path in (radar_path, radar_model_path, radar_adapter_path, radar_view_path):
+    assert os.path.exists(path), f"Нет {path}"
+
+radar_code = read_text(radar_path)
+radar_model_code = read_text(radar_model_path)
+radar_adapter_code = read_text(radar_adapter_path)
+radar_view_code = read_text(radar_view_path)
+clash_code = read_text(f"{BASE}/ClashApiClient.kt")
+radar_layout = read_text("app/src/main/res/layout/fragment_radar.xml")
+radar_item_layout = read_text("app/src/main/res/layout/item_connection.xml")
+radar_sheet_layout = read_text("app/src/main/res/layout/bottom_sheet_connection_actions.xml")
+radar_strings = read_text("app/src/main/res/values/strings.xml")
+
+# Четвёртая вкладка в нижнем меню — между «Серверами» и «Настройками».
+assert "@+id/nav_radar" in menu_layout, "В меню вкладок нет nav_radar"
+assert (menu_layout.index("@+id/nav_servers") < menu_layout.index("@+id/nav_radar")
+        < menu_layout.index("@+id/nav_settings")), \
+    "«Радар» обязан стоять между «Серверами» и «Настройками»"
+assert "@drawable/ic_tab_radar" in menu_layout, "У вкладки «Радар» нет иконки ic_tab_radar"
+assert "@string/radar_tab_title" in menu_layout, "Подпись вкладки берётся из strings.xml"
+assert 'app:labelVisibilityMode="labeled"' in main_layout, \
+    "С четырьмя вкладками подписи обязаны быть видны (labelVisibilityMode=labeled)"
+assert 'R.id.nav_radar -> "tab_radar"' in main_code, "MainActivity не переключает вкладку радара"
+assert "R.id.nav_radar -> RadarFragment()" in main_code, "MainActivity не создаёт RadarFragment"
+assert "class RadarFragment : Fragment(), TabScrollable" in radar_code, \
+    "RadarFragment обязан реализовывать TabScrollable"
+assert "override fun scrollToTop()" in radar_code, "Радар не умеет прокручиваться к началу"
+
+# Разбор `GET /connections`: модели и парсер — в companion object, без Android API.
+for model in ("data class RawConnection(",
+              "data class ConnectionsSnapshot(",
+              "fun parseConnectionsSnapshot(json: String?)"):
+    assert model in clash_code, f"ClashApiClient: нет {model}"
+assert 'optJSONObject("metadata")' in clash_code, "metadata обязана читаться вложенным объектом"
+assert 'optString("destinationIP", "")' in clash_code, "IP берётся из metadata.destinationIP"
+assert 'optString("host", "")' in clash_code and 'optString("network", "")' in clash_code and \
+    'optString("type", "")' in clash_code, "host/network/type читаются из metadata"
+assert 'is Number -> port.toInt()' in clash_code and \
+    'is String -> port.trim().toIntOrNull() ?: 0' in clash_code, \
+    "destinationPort приходит и строкой, и числом"
+assert "fun fetchConnectionsSnapshot(" in clash_code, "Нет fetchConnectionsSnapshot"
+assert "fun closeConnection(id: String): Boolean" in clash_code, "Нет closeConnection"
+assert "ClashApiPath.encodeSegment(id)" in clash_code, "id обязан кодироваться как сегмент пути"
+assert 'fun parseTrafficTotals(json: String?): Pair<Long, Long>?' in clash_code and \
+    'fun trafficTotals(): Pair<Long, Long>? = parseTrafficTotals(get("/connections"))' in clash_code, \
+    "trafficTotals/parseTrafficTotals должны остаться прежними"
+
+# Чистая модель радара: категории, страны, адреса, размеры, скорости и фильтры.
+for api in ('enum class Category { PROXY, DIRECT, REJECT }',
+            'enum class Filter { ALL, PROXY, DIRECT, REJECT }',
+            "fun classifyCategory(chains: List<String>, rule: String = \"\"): Category",
+            "fun extractCountryCode(chains: List<String>): String?",
+            "fun formatEndpoint(",
+            "fun formatBytes(bytes: Long): String",
+            "fun buildRows(",
+            "fun filterCounts(rows: List<ConnectionRow>): FilterCounts",
+            "fun filterRows("):
+    assert api in radar_model_code, f"ConnectionRadarModel: нет {api}"
+assert "GeminiRegions.codeOfTag(tag)" in radar_model_code and 'code != "EU"' in radar_model_code, \
+    "Страна берётся из любого звена цепочки, обобщённый EU пропускается"
+assert 'it.startsWith("probe-")' in radar_model_code, \
+    "probe-звенья обязаны считаться прокси-звеном, а не direct"
+assert "rxBytesPerSec" in radar_model_code and "txBytesPerSec" in radar_model_code and \
+    "elapsedMs > 0L" in radar_model_code, \
+    "Скорость считается по дельте счётчиков и времени между снимками"
+
+# Вёрстка: шапка с live-точкой, карточка сводки, поиск, чипы и список.
+for view_id in ("radarLiveDot", "radarPauseButton", "radarCloseAllButton",
+                "radarSummaryCard", "radarSummaryCount", "radarSummarySpeed",
+                "radarSparkline", "radarSummaryFooter", "radarSearchLayout",
+                "radarSearch", "radarFilterChips", "radarChipAll", "radarChipProxy",
+                "radarChipDirect", "radarChipReject", "radarList",
+                "radarEmpty", "radarEmptyTitle", "radarEmptyText", "radarEmptyStartVpn"):
+    assert f"@+id/{view_id}" in radar_layout, f"В fragment_radar.xml нет {view_id}"
+for attr in ('app:cardBackgroundColor="?attr/colorSurfaceContainer"',
+             'app:strokeColor="?attr/colorOutlineVariant"',
+             'app:cardCornerRadius="20dp"',
+             'app:singleSelection="true"',
+             'app:selectionRequired="true"',
+             'android:background="?attr/selectableItemBackgroundBorderless"'):
+    assert attr in radar_layout, f"fragment_radar.xml: нет {attr}"
+assert "<com.example.googleautotunnel.TrafficSparklineView" in radar_layout, \
+    "В карточке сводки нет мини-графика"
+assert 'android:layout_height="84dp"' in radar_layout, "График должен быть высотой 84dp"
+assert 'android:fontFeatureSettings="tnum"' in radar_layout, \
+    "Скорость и счётчики сводки — табличные цифры"
+assert "?attr/colorOnSurface" in radar_layout and "?attr/colorOnSurfaceVariant" in radar_layout, \
+    "Тексты радара обязаны брать цвета из темы"
+assert "@drawable/bg_circle_badge" in radar_layout, "Live-точка рисуется на bg_circle_badge"
+
+# Карточка строки и шторка деталей: id и стиль на месте.
+for view_id in ("connectionCard", "connectionEndpoint", "connectionSubtitle",
+                "connectionCategory"):
+    assert f"@+id/{view_id}" in radar_item_layout, f"В item_connection.xml нет {view_id}"
+assert 'android:fontFeatureSettings="tnum"' in radar_item_layout, \
+    "Подзаголовок строки — табличные цифры"
+assert "@drawable/bg_pill" in radar_item_layout, "Плашка категории рисуется на bg_pill"
+assert 'app:cardCornerRadius="16dp"' in radar_item_layout and \
+    'app:cardElevation="0dp"' in radar_item_layout, \
+    "Карточка соединения: скругление 16dp и нулевая тень (как в списке серверов)"
+for view_id in ("sheetEndpoint", "sheetSubtitle", "sheetCategory", "sheetDetailIp",
+                "sheetDetailNetwork", "sheetDetailChains", "sheetDetailRule",
+                "sheetDetailTraffic", "sheetDetailStart", "sheetCopyEndpoint",
+                "sheetCloseConnection"):
+    assert f"@+id/{view_id}" in radar_sheet_layout, \
+        f"В bottom_sheet_connection_actions.xml нет {view_id}"
+assert "BottomSheetDragHandleView" in radar_sheet_layout, "У шторки нет drag handle"
+assert 'android:background="?attr/selectableItemBackground"' in radar_sheet_layout, \
+    "Строки шторки должны быть кликабельными (ripple)"
+# Ни одного литерального hex-цвета: только атрибуты темы и ресурсы state_*.
+for layout_name, layout_text in (("fragment_radar", radar_layout),
+                                 ("item_connection", radar_item_layout),
+                                 ("bottom_sheet_connection_actions", radar_sheet_layout)):
+    assert not re.search(r"#[0-9A-Fa-f]{6}", layout_text), \
+        f"{layout_name}.xml не должен содержать литеральных hex-цветов"
+
+# Адаптер: ListAdapter/DiffUtil, плашки категорий и тактильный отклик.
+assert "ListAdapter<ConnectionRadarModel.ConnectionRow" in radar_adapter_code, \
+    "Список радара должен идти через ListAdapter"
+assert "DiffUtil.ItemCallback" in radar_adapter_code, "Строки сравниваются через DiffUtil"
+assert "oldItem.id == newItem.id" in radar_adapter_code, "areItemsTheSame — по id соединения"
+assert "oldItem == newItem" in radar_adapter_code, "areContentsTheSame — по равенству строк"
+assert "TunnelUi.hapticTap(it)" in radar_adapter_code, "Тап по карточке даёт тактильный отклик"
+for color in ("R.color.state_running", "R.color.state_running_container",
+              "R.color.state_direct", "R.color.state_direct_container",
+              "R.color.state_blocked", "R.color.state_blocked_container"):
+    assert color in radar_adapter_code, f"Плашка категории не использует {color}"
+
+# Мини-график: своя View без внешних библиотек.
+assert "class TrafficSparklineView" in radar_view_code, "Нет TrafficSparklineView"
+assert "const val MAX_POINTS = 60" in radar_view_code, "Окно графика — 60 замеров"
+assert "fun submitSamples(values: List<Long>)" in radar_view_code, "Нет submitSamples"
+assert "fun clear()" in radar_view_code, "Нет clear"
+assert "LinearGradient(" in radar_view_code and "override fun onSizeChanged(" in radar_view_code, \
+    "Градиент пересобирается только при смене высоты, а не в onDraw"
+assert "quadTo(" in radar_view_code, "Кривая графика должна быть плавной"
+assert "DashPathEffect(" in radar_view_code, "Линия-ориентир должна быть пунктирной"
+assert "R.color.state_running" in radar_view_code, "График рисуется цветом state_running"
+
+# Управление опросом: только с видимой вкладки и только во встроенном движке.
+for expected in ("private var pollJob: Job? = null",
+                 "private fun syncPolling()",
+                 "override fun onStart()",
+                 "override fun onResume()",
+                 "override fun onHiddenChanged(hidden: Boolean)",
+                 "override fun onStop()",
+                 "override fun onDestroyView()"):
+    assert expected in radar_code, f"RadarFragment: нет {expected}"
+assert "pollJob?.cancel()" in radar_code, "Опрос обязан отменяться при уходе с экрана"
+assert "if (pollJob?.isActive == true) return" in radar_code, \
+    "Второй цикл опроса не должен запускаться поверх первого"
+assert "Prefs.MODE_V2RAYNG" in radar_code, "Радар обязан учитывать режим v2rayNG"
+assert "TunnelVpnService.isRunning" in radar_code, \
+    "Опрос разрешён только при работающем туннеле"
+assert "withContext(Dispatchers.IO) { clashApi.fetchConnectionsSnapshot() }" in radar_code, \
+    "Снимок Clash API читается в IO-потоке"
+assert "delay(POLL_INTERVAL_MS)" in radar_code and \
+    "const val POLL_INTERVAL_MS = 2_000L" in radar_code, "Период опроса — 2 секунды"
+for reset in ("lastSampleElapsedMs = 0L", "previousById = emptyMap()", "previousTotals = null"):
+    assert reset in radar_code, f"База скоростей не сбрасывается: {reset}"
+assert "supportsChangeAnimations = false" in radar_code, \
+    "Карточки не должны мигать при обновлении скоростей"
+assert "clashApi.closeAllConnections()" in radar_code and \
+    "clashApi.closeConnection(row.id)" in radar_code, \
+    "Соединения закрываются через Clash API"
+assert "MaterialAlertDialogBuilder" in radar_code and \
+    "R.string.radar_confirm_close_all_title" in radar_code, \
+    "Закрытие всех соединений требует подтверждения"
+assert "detailsSheet?.dismiss()" in radar_code, "Шторка деталей закрывается в onDestroyView"
+assert "binding.radarList.adapter = null" in radar_code, "Адаптер обнуляется в onDestroyView"
+assert "ActivityResultContracts.StartActivityForResult()" in radar_code and \
+    "VpnService.prepare(" in radar_code, "«Включить VPN» идёт через Activity Result API"
+assert "ConnectionRadarModel.filterRows(" in radar_code, "Фильтры применяются моделью"
+assert "ConnectionRadarModel.filterCounts(" in radar_code, "Счётчики чипов считает модель"
+assert "TunnelState.formatSpeed(" in radar_code, "Скорости форматируются через TunnelState"
+
+# Тексты радара живут в strings.xml, цвета — в colors.xml обеих тем.
+for string_name in ("radar_tab_title", "radar_title", "radar_live_desc", "radar_pause",
+                    "radar_resume", "radar_close_all", "radar_active_count", "radar_speed",
+                    "radar_footer_live", "radar_footer_paused", "radar_sparkline_desc",
+                    "radar_search_hint", "radar_chip_all", "radar_chip_proxy",
+                    "radar_chip_direct", "radar_chip_reject", "radar_chip_count",
+                    "radar_v2rayng_title", "radar_v2rayng_text", "radar_offline_title",
+                    "radar_offline_text", "radar_start_vpn", "radar_empty_title",
+                    "radar_empty_text", "radar_empty_search_title", "radar_empty_search_text",
+                    "radar_confirm_close_all_title", "radar_closed_all",
+                    "radar_connection_closed", "radar_connection_already_closed",
+                    "radar_sheet_copy", "radar_sheet_close", "radar_detail_ip",
+                    "radar_detail_network", "radar_detail_chains", "radar_detail_rule",
+                    "radar_detail_traffic", "radar_detail_start"):
+    assert f'name="{string_name}"' in radar_strings, f"В strings.xml нет {string_name}"
+for phrase in ("Радар соединений", "Недоступно в режиме v2rayNG", "Туннель выключен",
+               "Активных соединений нет", "Ничего не найдено", "Поиск домена",
+               "Включить VPN", "Копировать домен", "Закрыть соединение"):
+    assert phrase in radar_strings, f"В strings.xml нет текста «{phrase}»"
+
+values_colors = read_text("app/src/main/res/values/colors.xml")
+night_colors = read_text("app/src/main/res/values-night/colors.xml")
+for color_name in ("state_direct", "state_direct_container"):
+    assert f'name="{color_name}"' in values_colors, f"В colors.xml нет {color_name}"
+    assert f'name="{color_name}"' in night_colors, f"В values-night/colors.xml нет {color_name}"
+
+# Иконки новой вкладки: 24dp и нейтральный #FF000000 под tint.
+for icon_name in ("ic_tab_radar", "ic_pause", "ic_play_arrow", "ic_delete", "ic_search"):
+    icon_path = f"app/src/main/res/drawable/{icon_name}.xml"
+    assert os.path.exists(icon_path), f"Нет иконки {icon_name}.xml"
+    icon_code = read_text(icon_path)
+    assert 'android:width="24dp"' in icon_code and 'android:height="24dp"' in icon_code, \
+        f"{icon_name}.xml должен быть 24×24dp"
+    assert 'android:fillColor="#FF000000"' in icon_code, \
+        f"{icon_name}.xml: цвет задаётся tint'ом, внутри вектора — #FF000000"
+
+# JVM-тесты: разбор Clash API и чистая модель радара.
+clash_test_path = "app/src/test/java/com/example/googleautotunnel/ClashApiClientTest.kt"
+clash_test_code = read_text(clash_test_path)
+for expected in ("fun parseConnectionsSnapshot_readsNestedMetadataAndChains(",
+                 "fun parseConnectionsSnapshot_acceptsNumericPortAndMissingMetadata(",
+                 "fun parseConnectionsSnapshot_treatsMissingListAsEmptyAndBrokenJsonAsNull(",
+                 "fun closeConnection_deletesEncodedIdAndRejectsBlankId("):
+    assert expected in clash_test_code, f"ClashApiClientTest: нет {expected}"
+radar_test_code = read_text(
+    "app/src/test/java/com/example/googleautotunnel/ConnectionRadarModelTest.kt"
+)
+for expected in ("fun classifyCategory_prefersRejectAndIgnoresChainOrder(",
+                 "fun classifyCategory_treatsProbeChainsAsProxyLinks(",
+                 "fun extractCountryCode_findsTagAnywhereAndSkipsEu(",
+                 "fun formatEndpoint_prefersHostAndBracketsIpv6(",
+                 "fun formatBytes_formatsRussianUnitsAndClampsNegatives(",
+                 "fun buildRows_computesSpeedsFromCountersAndIgnoresRegression(",
+                 "fun buildRows_returnsZeroSpeedsWithoutElapsedTime(",
+                 "fun buildRows_ordersByVolumeThenEndpointWhenSpeedsAreEqual(",
+                 "fun buildRows_derivesLabelsCategoryAndCountry(",
+                 "fun filterCountsAndRowsSplitByCategoryAndSearch("):
+    assert expected in radar_test_code, f"ConnectionRadarModelTest: нет {expected}"
+
+print("OK: вкладки (главная/серверы/радар/настройки), список серверов, режимы, шторка, "
+      "Edge-to-Edge, ночная палитра, M3-диалоги, сегментированные настройки, хаптика, "
+      "режим «Только Smart DNS» и радар соединений согласованы")
 
 
 

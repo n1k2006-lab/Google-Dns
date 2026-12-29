@@ -95,6 +95,64 @@ class ClashApiClient(
         }
 
         /**
+         * Разбирает `GET /connections`.
+         *
+         * `null` — битый или пустой ответ (Clash API не поднялся). Валидный ответ без
+         * соединений (`connections` отсутствует или `null`) даёт пустой список, а не
+         * `null`: «ноль потоков» и «API недоступен» — разные состояния радара.
+         */
+        fun parseConnectionsSnapshot(json: String?): ConnectionsSnapshot? {
+            if (json.isNullOrBlank()) return null
+            return try {
+                val root = JSONObject(json)
+                val array = root.optJSONArray("connections")
+                val count = array?.length() ?: 0
+                val connections = ArrayList<RawConnection>(count)
+                for (index in 0 until count) {
+                    val item = array?.optJSONObject(index) ?: continue
+                    val meta = item.optJSONObject("metadata")
+                    val chainArray = item.optJSONArray("chains")
+                    val chains = ArrayList<String>(chainArray?.length() ?: 0)
+                    for (chainIndex in 0 until (chainArray?.length() ?: 0)) {
+                        val tag = chainArray?.optString(chainIndex, "").orEmpty()
+                        if (tag.isNotEmpty()) chains.add(tag)
+                    }
+                    connections.add(
+                        RawConnection(
+                            id = item.optString("id", ""),
+                            host = meta?.optString("host", "").orEmpty(),
+                            destinationIp = meta?.optString("destinationIP", "").orEmpty(),
+                            // sing-box отдаёт порт строкой ("443"), прокси-совместимые
+                            // реализации — числом: разбираем оба варианта безопасно.
+                            destinationPort = (
+                                when (val port = meta?.opt("destinationPort")) {
+                                    is Number -> port.toInt()
+                                    is String -> port.trim().toIntOrNull() ?: 0
+                                    else -> 0
+                                }
+                            ).coerceIn(0, 65535),
+                            network = meta?.optString("network", "").orEmpty(),
+                            inboundType = meta?.optString("type", "").orEmpty(),
+                            chains = chains,
+                            rule = item.optString("rule", ""),
+                            rulePayload = item.optString("rulePayload", ""),
+                            uploadBytes = item.optLong("upload", 0L),
+                            downloadBytes = item.optLong("download", 0L),
+                            start = item.optString("start", "")
+                        )
+                    )
+                }
+                ConnectionsSnapshot(
+                    uploadTotal = root.optLong("uploadTotal", 0L),
+                    downloadTotal = root.optLong("downloadTotal", 0L),
+                    connections = connections
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        /**
          * Рвёт HTTP-соединения «в полёте». `pool.shutdownNow()` прерывает потоки, но
          * блокирующее чтение в `HttpURLConnection` на interrupt не реагирует: без
          * `disconnect()` пинги висели до собственного таймаута и после «Стоп скан».
@@ -141,6 +199,39 @@ class ClashApiClient(
             return servers to current
         }
     }
+
+    /**
+     * Одно активное соединение из ответа `GET /connections` (Clash API sing-box).
+     *
+     * Все поля `metadata` (`host`, `destinationIP`, `destinationPort`, `network`,
+     * `type`) лежат во вложенном объекте, а не в корне записи: поиск их в корне
+     * оставлял радар без доменов и портов.
+     *
+     * Модель — вложенный класс самого клиента (идиома Kotlin: классы, объявленные
+     * внутри `companion object`, не резолвятся через имя класса), а разбор живёт в
+     * `companion object` рядом с остальными чистыми парсерами.
+     */
+    data class RawConnection(
+        val id: String,
+        val host: String,
+        val destinationIp: String,
+        val destinationPort: Int,
+        val network: String,
+        val inboundType: String,
+        val chains: List<String>,
+        val rule: String,
+        val rulePayload: String,
+        val uploadBytes: Long,
+        val downloadBytes: Long,
+        val start: String
+    )
+
+    /** Снимок `GET /connections`: суммарные счётчики и список живых потоков. */
+    data class ConnectionsSnapshot(
+        val uploadTotal: Long,
+        val downloadTotal: Long,
+        val connections: List<RawConnection>
+    )
 
     private fun openConnection(path: String, timeoutMs: Int): HttpURLConnection {
         return (URL("$baseUrl$path").openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
@@ -264,6 +355,24 @@ class ClashApiClient(
 
     /** Суммарный трафик (`uploadTotal` to `downloadTotal`) через `GET /connections`. */
     fun trafficTotals(): Pair<Long, Long>? = parseTrafficTotals(get("/connections"))
+
+    /**
+     * `GET /connections` целиком: суммарные счётчики и список потоков для радара.
+     * `null` — Clash API не ответил (туннель ещё поднимается или выключен).
+     */
+    fun fetchConnectionsSnapshot(timeoutMs: Int = DEFAULT_HTTP_TIMEOUT_MS): ConnectionsSnapshot? =
+        parseConnectionsSnapshot(get("/connections", timeoutMs))
+
+    /**
+     * Закрывает одно соединение (`DELETE /connections/{id}`).
+     *
+     * Пустой id сразу даёт `false`: без него запрос ушёл бы на `/connections/` и
+     * закрыл ВСЕ потоки — sing-box считает такой путь командой «закрыть всё».
+     */
+    fun closeConnection(id: String): Boolean {
+        if (id.isBlank()) return false
+        return delete("/connections/${ClashApiPath.encodeSegment(id)}")
+    }
 
     /**
      * Замеряет задержку узла [node] (мс); `-1`, если узел не ответил.

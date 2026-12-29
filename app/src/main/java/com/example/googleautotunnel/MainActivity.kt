@@ -20,12 +20,13 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
 
 /**
- * Контейнер трёх вкладок: «Главная», «Серверы», «Настройки».
+ * Контейнер четырёх вкладок: «Главная», «Серверы», «Радар», «Настройки».
  *
  * Раньше весь интерфейс был одной длинной лентой в `ScrollView`, а список серверов
  * открывался AlertDialog'ом с ручной сборкой 80 View. Теперь Activity только держит
  * `FragmentContainerView` и `BottomNavigationView`, а экраны живут во фрагментах:
- * главная карточка туннеля, полноценный список серверов и настройки.
+ * главная карточка туннеля, полноценный список серверов, живой радар соединений и
+ * настройки.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -225,12 +226,14 @@ class MainActivity : AppCompatActivity() {
     private fun showTab(tabId: Int) {
         val tag = when (tabId) {
             R.id.nav_servers -> "tab_servers"
+            R.id.nav_radar -> "tab_radar"
             R.id.nav_settings -> "tab_settings"
             else -> "tab_home"
         }
         val fm = supportFragmentManager
         val target = fm.findFragmentByTag(tag) ?: when (tabId) {
             R.id.nav_servers -> ServersFragment()
+            R.id.nav_radar -> RadarFragment()
             R.id.nav_settings -> SettingsFragment()
             else -> HomeFragment()
         }

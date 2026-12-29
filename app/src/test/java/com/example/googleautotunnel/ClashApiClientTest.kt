@@ -3,6 +3,7 @@ package com.example.googleautotunnel
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -91,6 +92,102 @@ class ClashApiClientTest {
         )
         assertNull(ClashApiClient.parseTrafficTotals("{broken"))
         assertNull(ClashApiClient.parseTrafficTotals(""))
+    }
+
+    /**
+     * Реальный ответ sing-box `GET /connections`: `host`, `destinationIP`,
+     * `destinationPort`, `network` и `type` лежат во вложенном `metadata`.
+     */
+    @Test
+    fun parseConnectionsSnapshot_readsNestedMetadataAndChains() {
+        val json = """
+            {
+              "downloadTotal": 12345,
+              "uploadTotal": 6789,
+              "connections": [
+                {
+                  "id": "uuid-1",
+                  "metadata": {
+                    "network": "tcp",
+                    "type": "tun/tun-in",
+                    "sourceIP": "172.19.0.1",
+                    "destinationIP": "142.250.185.78",
+                    "sourcePort": "54321",
+                    "destinationPort": "443",
+                    "host": "gemini.google.com"
+                  },
+                  "upload": 1024,
+                  "download": 4096,
+                  "start": "2026-12-29T12:00:00Z",
+                  "chains": ["DE-a1b2c3d4", "auto", "proxy"],
+                  "rule": "final",
+                  "rulePayload": ""
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val snapshot = ClashApiClient.parseConnectionsSnapshot(json)
+        assertNotNull("валидный ответ обязан разобраться", snapshot)
+        assertEquals(6789L, snapshot!!.uploadTotal)
+        assertEquals(12345L, snapshot.downloadTotal)
+        assertEquals(1, snapshot.connections.size)
+
+        val connection = snapshot.connections.first()
+        assertEquals("uuid-1", connection.id)
+        assertEquals("gemini.google.com", connection.host)
+        assertEquals("142.250.185.78", connection.destinationIp)
+        assertEquals(443, connection.destinationPort)
+        assertEquals("tcp", connection.network)
+        assertEquals("tun/tun-in", connection.inboundType)
+        assertEquals(listOf("DE-a1b2c3d4", "auto", "proxy"), connection.chains)
+        assertEquals("final", connection.rule)
+        assertEquals("", connection.rulePayload)
+        assertEquals(1024L, connection.uploadBytes)
+        assertEquals(4096L, connection.downloadBytes)
+        assertEquals("2026-12-29T12:00:00Z", connection.start)
+    }
+
+    /** Порт приходит и строкой, и числом; мусор и отсутствие metadata не ломают разбор. */
+    @Test
+    fun parseConnectionsSnapshot_acceptsNumericPortAndMissingMetadata() {
+        val json = """
+            {"connections":[
+              {"id":"a","metadata":{"destinationPort":8443}},
+              {"id":"b","metadata":{"destinationPort":"oops"}},
+              {"id":"c"}
+            ]}
+        """.trimIndent()
+
+        val connections = ClashApiClient.parseConnectionsSnapshot(json)!!.connections
+        assertEquals(8443, connections[0].destinationPort)
+        assertEquals(0, connections[1].destinationPort)
+        assertEquals("", connections[2].host)
+        assertEquals("", connections[2].destinationIp)
+        assertEquals(0, connections[2].destinationPort)
+        assertTrue(connections[2].chains.isEmpty())
+    }
+
+    /** `connections: null` — валидный ответ без потоков; битый JSON — null. */
+    @Test
+    fun parseConnectionsSnapshot_treatsMissingListAsEmptyAndBrokenJsonAsNull() {
+        val missing = ClashApiClient.parseConnectionsSnapshot(
+            """{"uploadTotal":1,"downloadTotal":2}"""
+        )
+        assertNotNull(missing)
+        assertTrue(missing!!.connections.isEmpty())
+        assertEquals(1L, missing.uploadTotal)
+
+        val explicitNull = ClashApiClient.parseConnectionsSnapshot(
+            """{"downloadTotal":0,"uploadTotal":0,"connections":null}"""
+        )
+        assertNotNull(explicitNull)
+        assertTrue(explicitNull!!.connections.isEmpty())
+
+        assertNull(ClashApiClient.parseConnectionsSnapshot(null))
+        assertNull(ClashApiClient.parseConnectionsSnapshot(""))
+        assertNull(ClashApiClient.parseConnectionsSnapshot("   "))
+        assertNull(ClashApiClient.parseConnectionsSnapshot("{not json"))
     }
 
     @Test
@@ -267,6 +364,58 @@ class ClashApiClientTest {
                     it.close()
                 } catch (_: Exception) {
                 }
+            }
+        }
+    }
+
+    /** `DELETE /connections/{id}`: id кодируется как сегмент пути, пустой id — без сети. */
+    @Test
+    fun closeConnection_deletesEncodedIdAndRejectsBlankId() {
+        val server = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val requestLines = CopyOnWriteArrayList<String>()
+        Thread {
+            try {
+                server.accept().use { client ->
+                    val reader = BufferedReader(
+                        InputStreamReader(client.getInputStream(), Charsets.ISO_8859_1)
+                    )
+                    requestLines.add(reader.readLine().orEmpty())
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    client.getOutputStream().apply {
+                        write(
+                            (
+                                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n" +
+                                    "Connection: close\r\n\r\n"
+                                ).toByteArray(Charsets.UTF_8)
+                        )
+                        flush()
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }.apply { isDaemon = true }.start()
+        try {
+            val api = ClashApiClient(
+                baseUrl = "http://127.0.0.1:${server.localPort}",
+                secretProvider = { "" }
+            )
+
+            assertTrue(api.closeConnection("uuid/1"))
+            assertTrue("пустой id не должен ходить в сеть", !api.closeConnection("   "))
+
+            val line = requestLines.first()
+            assertTrue("ожидался DELETE, получено: $line", line.startsWith("DELETE "))
+            assertTrue(
+                "id обязан кодироваться как сегмент пути: $line",
+                line.contains("/connections/uuid%2F1")
+            )
+        } finally {
+            try {
+                server.close()
+            } catch (_: Exception) {
             }
         }
     }
