@@ -3,21 +3,33 @@ package com.example.googleautotunnel
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.os.Build
 import android.os.Bundle
+import android.view.Gravity
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
 import androidx.fragment.app.FragmentTransaction
 import androidx.fragment.app.commit
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.example.googleautotunnel.databinding.ActivityMainBinding
 import com.google.android.material.color.DynamicColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 /**
  * Контейнер четырёх вкладок: «Главная», «Серверы», «Радар», «Настройки».
@@ -32,9 +44,21 @@ class MainActivity : AppCompatActivity() {
 
     private companion object {
         private const val TAG = "MainActivity"
+
+        /** Радиус системного размытия обоев в режиме «Обои», dp (Android 12+). */
+        private const val BLUR_RADIUS_DP = 26f
+
+        /** Толщина верхней линии нижней навигации в стеклянных режимах, dp. */
+        private const val NAV_LINE_DP = 1f
     }
 
     private lateinit var binding: ActivityMainBinding
+
+    /** Живой фон режима «Градиент»: null в остальных режимах и после onDestroy. */
+    private var glassBackground: GlassBackgroundDrawable? = null
+
+    /** Системный blur обоев реально включился: от него зависит плотность scrim. */
+    private var wallpaperBlurActive = false
 
     /**
      * Запрос разрешения на уведомления через Activity Result API: устаревший
@@ -53,10 +77,19 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Стиль прозрачности читается до setContentView: оверлей стекла и живой фон
+        // должны быть применены раньше, чем инфлейтится разметка.
+        val glassMode = Prefs.getGlassMode(this)
         // Material You: палитра из обоев. Применяется до setContentView, только если
         // пользователь включил её сам и Android 12+ умеет динамические цвета.
         if (Prefs.isDynamicColorsEnabled(this) && DynamicColors.isDynamicColorAvailable()) {
             DynamicColors.applyToActivityIfAvailable(this)
+        }
+        // Оверлей стекла — строго после Material You: полупрозрачные поверхности
+        // перекрывают плотные контейнеры динамической палитры, а акцентные цвета
+        // кнопок и индикаторов остаются динамическими.
+        if (GlassMode.isEnabled(glassMode)) {
+            theme.applyStyle(R.style.ThemeOverlay_GoogleAutoTunnel_Glass, true)
         }
         // Edge-to-Edge: контент уходит под статус-бар и полосу навигации,
         // а отступы расставляет applySystemBarInsets() по реальным инсетам.
@@ -64,6 +97,8 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
         applySystemBarInsets()
+        // В режиме «Выкл» ничего не делаем: визуал остаётся прежним.
+        applyGlassMode(glassMode)
 
         // Уведомления спрашиваем при старте, а про оптимизацию батареи — только
         // карточкой на главной (HomeFragment): два системных окна подряд на первом
@@ -253,6 +288,135 @@ class MainActivity : AppCompatActivity() {
                 add(R.id.fragmentContainer, target, tag)
             }
         }
+    }
+
+    // --- Стиль прозрачности «Стекло» ---
+
+    /**
+     * Включает выбранный стиль прозрачности.
+     *
+     * Режим «Выкл» ничего не меняет: контейнер вкладок и навигация остаются как в
+     * базовой теме. В обоих стеклянных режимах контейнер вкладок становится
+     * прозрачным, а подложку рисует корневой layout (градиент либо обои + scrim).
+     */
+    private fun applyGlassMode(mode: String) {
+        when {
+            GlassMode.isGradient(mode) -> applyGradientGlass()
+            GlassMode.isWallpaper(mode) -> applyWallpaperGlass()
+            else -> return
+        }
+        binding.fragmentContainer.setBackgroundColor(Color.TRANSPARENT)
+        applyGlassBottomNav()
+    }
+
+    /** «Градиент»: свой фон на корне и живое свечение по фазе туннеля. */
+    private fun applyGradientGlass() {
+        val background = GlassBackgroundDrawable(
+            topColor = ContextCompat.getColor(this, R.color.glass_bg_top),
+            bottomColor = ContextCompat.getColor(this, R.color.glass_bg_bottom),
+            // Первый показ — без анимации: иначе фон «мигал» бы из пустого цвета.
+            glowColor = ContextCompat.getColor(this, glowColorRes(currentPhase()))
+        )
+        glassBackground = background
+        binding.root.background = background
+        observeGlassPhase()
+    }
+
+    /**
+     * «Обои»: рабочий стол за стеклом.
+     *
+     * Вместо запрещённого `windowIsTranslucent` (ломает `adjustResize` и анимации окна)
+     * используются `FLAG_SHOW_WALLPAPER` и прозрачный `windowBackground`. На Android 12+
+     * с включённым системным размытием добавляется `FLAG_BLUR_BEHIND`; если размытие
+     * недоступно — scrim плотнее, чтобы мелкий текст читался поверх любых обоев.
+     */
+    private fun applyWallpaperGlass() {
+        window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
+        window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        wallpaperBlurActive = enableWallpaperBlur()
+        val scrim = if (wallpaperBlurActive) {
+            R.color.glass_scrim_blur
+        } else {
+            R.color.glass_scrim_solid
+        }
+        binding.root.setBackgroundColor(ContextCompat.getColor(this, scrim))
+    }
+
+    /**
+     * Системный blur обоев: Android 12+ и только если пользователь не отключил
+     * размытие в настройках системы. Ошибка прошивки не должна ронять запуск.
+     */
+    @Suppress("DEPRECATION")
+    private fun enableWallpaperBlur(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        return try {
+            if (!windowManager.isCrossWindowBlurEnabled) return false
+            val blurPx = (BLUR_RADIUS_DP * resources.displayMetrics.density).roundToInt()
+            window.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+            window.attributes = window.attributes.apply { blurBehindRadius = blurPx }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** Полупрозрачная подложка нижней навигации с тонкой верхней линией стекла. */
+    private fun applyGlassBottomNav() {
+        val navColor = ContextCompat.getColor(this, R.color.glass_nav_surface)
+        val outline = ContextCompat.getColor(this, R.color.glass_outline)
+        val lineWidth = (NAV_LINE_DP * resources.displayMetrics.density)
+            .roundToInt()
+            .coerceAtLeast(1)
+        val fill = GradientDrawable().apply { setColor(navColor) }
+        val topLine = GradientDrawable().apply {
+            setColor(outline)
+            setSize(0, lineWidth)
+        }
+        binding.bottomNav.background = LayerDrawable(arrayOf(fill, topLine)).apply {
+            // Линия стоит сверху и растягивается по всей ширине панели.
+            setLayerGravity(1, Gravity.TOP or Gravity.FILL_HORIZONTAL)
+        }
+    }
+
+    /** Фаза туннеля с учётом флагов сервиса — как на главной карточке. */
+    private fun currentPhase(): TunnelState.Phase = TunnelState.effectivePhase(
+        TunnelState.snapshot(),
+        serviceRunning = TunnelVpnService.isRunning,
+        serviceReady = TunnelVpnService.isReady
+    )
+
+    /** Цвет свечения фона под фазу: работающий / подключающийся / выключенный. */
+    private fun glowColorRes(phase: TunnelState.Phase): Int = when (phase) {
+        TunnelState.Phase.RUNNING -> R.color.glass_glow_running
+        TunnelState.Phase.STARTING -> R.color.glass_glow_starting
+        TunnelState.Phase.STOPPED -> R.color.glass_glow_stopped
+    }
+
+    /** Фон «Градиент» следует за фазой туннеля, пока экран виден. */
+    private fun observeGlassPhase() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                TunnelState.state.collect { snapshot ->
+                    val background = glassBackground ?: return@collect
+                    val phase = TunnelState.effectivePhase(
+                        snapshot,
+                        serviceRunning = TunnelVpnService.isRunning,
+                        serviceReady = TunnelVpnService.isReady
+                    )
+                    background.setGlowColor(
+                        ContextCompat.getColor(this@MainActivity, glowColorRes(phase)),
+                        animate = true
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        // Аниматор держит ссылку на Activity: без остановки он жил бы до конца анимации.
+        glassBackground?.stopAnimation()
+        glassBackground = null
+        super.onDestroy()
     }
 
     private fun requestNotificationPermissionIfNeeded() {

@@ -1,11 +1,13 @@
 package com.example.googleautotunnel
 
+import android.content.Context
 import android.content.res.ColorStateList
 import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
 import android.view.ViewGroup
 import androidx.annotation.ColorRes
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
 import androidx.core.view.isVisible
 import androidx.core.widget.ImageViewCompat
@@ -65,6 +67,20 @@ class SmartDnsAdapter(
             GeminiRegions.Status.UNKNOWN ->
                 BadgeStyle(R.color.state_stopped_container, R.color.state_stopped)
         }
+
+        /**
+         * Цвет активной/выбранной карточки: в стеклянных режимах («Стекло») зелёный
+         * контейнер становится мягко полупрозрачным, обводка `state_running` остаётся
+         * чёткой. В режиме «Выкл» — прежний плотный цвет.
+         */
+        fun activeCardColor(context: Context): Int {
+            val color = ContextCompat.getColor(context, R.color.state_running_container)
+            return if (GlassMode.isEnabled(Prefs.getGlassMode(context))) {
+                ColorUtils.setAlphaComponent(color, GlassMode.ACTIVE_CARD_ALPHA)
+            } else {
+                color
+            }
+        }
     }
 
     inner class RowHolder(val binding: ItemSmartDnsBinding) :
@@ -75,9 +91,7 @@ class SmartDnsAdapter(
             val card = binding.smartDnsCard
             // Активный (или сохранённый) сервер подсвечивает карточку целиком.
             if (row.isCurrent || row.isSelected) {
-                card.setCardBackgroundColor(
-                    ContextCompat.getColor(context, R.color.state_running_container)
-                )
+                card.setCardBackgroundColor(activeCardColor(context))
                 card.strokeWidth = dp(1.5f)
                 card.strokeColor = ContextCompat.getColor(context, R.color.state_running)
             } else {

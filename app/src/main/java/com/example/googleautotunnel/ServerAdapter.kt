@@ -1,5 +1,6 @@
 package com.example.googleautotunnel
 
+import android.content.Context
 import android.content.res.ColorStateList
 import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
@@ -7,6 +8,7 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.annotation.ColorRes
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
 import androidx.core.widget.ImageViewCompat
 import androidx.recyclerview.widget.DiffUtil
@@ -81,6 +83,20 @@ class ServerAdapter(
             return BadgeStyle(cleanBadge(row.badge), container, text)
         }
 
+        /**
+         * Цвет активной карточки: в стеклянных режимах («Стекло») зелёный контейнер
+         * остаётся, но становится мягко полупрозрачным — обводка `state_running`
+         * по-прежнему чётко выделяет выбранный узел. В режиме «Выкл» — как раньше.
+         */
+        fun activeCardColor(context: Context): Int {
+            val color = ContextCompat.getColor(context, R.color.state_running_container)
+            return if (GlassMode.isEnabled(Prefs.getGlassMode(context))) {
+                ColorUtils.setAlphaComponent(color, GlassMode.ACTIVE_CARD_ALPHA)
+            } else {
+                color
+            }
+        }
+
         /** «✅ по гео-IP» → «По гео-IP», «🚫 Gemini нет» → «Нет Gemini». */
         private fun cleanBadge(raw: String): String {
             var text = raw.trim()
@@ -104,9 +120,7 @@ class ServerAdapter(
             val card = binding.serverCard
             // Активный узел подсвечивает карточку целиком; остальные — мягкая поверхность.
             if (row.isCurrent) {
-                card.setCardBackgroundColor(
-                    ContextCompat.getColor(context, R.color.state_running_container)
-                )
+                card.setCardBackgroundColor(activeCardColor(context))
                 card.strokeWidth = dp(1.5f)
                 card.strokeColor = ContextCompat.getColor(context, R.color.state_running)
             } else {

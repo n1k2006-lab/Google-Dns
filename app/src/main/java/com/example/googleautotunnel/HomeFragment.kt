@@ -27,6 +27,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.example.googleautotunnel.databinding.FragmentHomeBinding
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 /**
  * Вкладка «Главная»: всё, что нужно чаще всего — включить туннель и увидеть, что с ним.
@@ -349,7 +350,21 @@ class HomeFragment : Fragment(), TabScrollable {
      * анимации идут сюда, поэтому текущий цвет всегда известен следующему переходу.
      */
     private fun applyHeroColors(bgColor: Int, contentColor: Int) {
-        binding.vpnToggleCard.setCardBackgroundColor(bgColor)
+        // Стеклянные режимы «Стекло»: карточка полупрозрачная и обведена тоном фазы,
+        // чтобы сквозь неё читался градиент или обои. В режиме «Выкл» — как раньше.
+        val glass = GlassMode.isEnabled(Prefs.getGlassMode(requireContext()))
+        if (glass) {
+            binding.vpnToggleCard.setCardBackgroundColor(
+                ColorUtils.setAlphaComponent(bgColor, HERO_GLASS_ALPHA)
+            )
+            val density = binding.root.resources.displayMetrics.density
+            binding.vpnToggleCard.strokeWidth =
+                (HERO_GLASS_STROKE_DP * density).roundToInt().coerceAtLeast(1)
+            binding.vpnToggleCard.strokeColor =
+                ColorUtils.setAlphaComponent(contentColor, HERO_GLASS_STROKE_ALPHA)
+        } else {
+            binding.vpnToggleCard.setCardBackgroundColor(bgColor)
+        }
         binding.vpnStateTitle.setTextColor(contentColor)
         binding.vpnStateSubtitle.setTextColor(contentColor)
         ImageViewCompat.setImageTintList(binding.vpnPowerIcon, ColorStateList.valueOf(contentColor))
@@ -599,5 +614,14 @@ class HomeFragment : Fragment(), TabScrollable {
 
         /** Прозрачность заливки круга под иконкой: 34/255 ≈ 13 % от цвета фазы. */
         const val ICON_BADGE_ALPHA = 34
+
+        /** Прозрачность Hero-карточки в стеклянных режимах: 196/255 ≈ 77 %. */
+        const val HERO_GLASS_ALPHA = 196
+
+        /** Прозрачность обводки Hero-карточки: 84/255 ≈ 33 % от цвета фазы. */
+        const val HERO_GLASS_STROKE_ALPHA = 84
+
+        /** Толщина обводки Hero-карточки в стеклянных режимах, dp. */
+        const val HERO_GLASS_STROKE_DP = 1f
     }
 }

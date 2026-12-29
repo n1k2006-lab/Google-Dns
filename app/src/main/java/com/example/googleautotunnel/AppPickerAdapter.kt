@@ -1,9 +1,11 @@
 package com.example.googleautotunnel
 
+import android.content.Context
 import android.graphics.drawable.Drawable
 import android.view.LayoutInflater
 import android.view.ViewGroup
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.ColorUtils
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
@@ -42,6 +44,20 @@ class AppPickerAdapter(
             override fun areContentsTheSame(oldItem: AppEntry, newItem: AppEntry): Boolean =
                 oldItem.label == newItem.label && oldItem.selected == newItem.selected
         }
+
+        /**
+         * Цвет выбранной карточки: в стеклянных режимах («Стекло») зелёный контейнер
+         * становится мягко полупрозрачным, обводка `state_running` остаётся чёткой.
+         * В режиме «Выкл» — прежний плотный цвет.
+         */
+        fun selectedCardColor(context: Context): Int {
+            val color = ContextCompat.getColor(context, R.color.state_running_container)
+            return if (GlassMode.isEnabled(Prefs.getGlassMode(context))) {
+                ColorUtils.setAlphaComponent(color, GlassMode.ACTIVE_CARD_ALPHA)
+            } else {
+                color
+            }
+        }
     }
 
     inner class RowHolder(val binding: ItemAppBinding) :
@@ -53,9 +69,7 @@ class AppPickerAdapter(
             // Выбранная карточка подсвечивается мягким контейнером state_running,
             // невыбранная — поверхностью и обводкой темы (как строка в ServerAdapter).
             if (entry.selected) {
-                card.setCardBackgroundColor(
-                    ContextCompat.getColor(context, R.color.state_running_container)
-                )
+                card.setCardBackgroundColor(selectedCardColor(context))
                 card.strokeWidth = dp(1f)
                 card.strokeColor = ContextCompat.getColor(context, R.color.state_running)
             } else {

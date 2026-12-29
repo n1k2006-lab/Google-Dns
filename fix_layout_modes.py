@@ -42,6 +42,12 @@
 # фильтры), живой опрос Clash API только с видимой вкладки (pollJob + syncPolling),
 # закрытие одного соединения и всех сразу, мини-график TrafficSparklineView и тексты
 # радара в strings.xml.
+# Часть 17: проверяем стиль прозрачности «Стекло» — чистую модель GlassMode, prefs
+# (KEY_GLASS_MODE), симметричные цвета glass_* в обеих палитрах, ThemeOverlay
+# полупрозрачных поверхностей, живой фон GlassBackgroundDrawable (свечение 320 мс),
+# применение режимов в MainActivity (FLAG_SHOW_WALLPAPER + scrim + blur на Android 12+,
+# без windowIsTranslucent), полупрозрачные Hero-карточку и активные строки списков,
+# чипы «Выкл / Градиент / Обои» в настройках и поле glass_mode в JSON-бэкапе.
 
 import os
 import re
@@ -3422,9 +3428,152 @@ for expected in ("fun classifyCategory_prefersRejectAndIgnoresChainOrder(",
                  "fun filterCountsAndRowsSplitByCategoryAndSearch("):
     assert expected in radar_test_code, f"ConnectionRadarModelTest: нет {expected}"
 
+# --- Часть 17: стиль прозрачности «Стекло» (Выкл / Градиент / Обои) ---
+glass_path = f"{BASE}/GlassMode.kt"
+glass_bg_path = f"{BASE}/GlassBackgroundDrawable.kt"
+glass_test_path = "app/src/test/java/com/example/googleautotunnel/GlassModeTest.kt"
+for path in (glass_path, glass_bg_path, glass_test_path):
+    assert os.path.exists(path), f"Нет {path}"
+
+glass_code = read_text(glass_path)
+glass_bg_code = read_text(glass_bg_path)
+glass_test_code = read_text(glass_test_path)
+glass_strings = read_text("app/src/main/res/values/strings.xml")
+themes_xml = read_text("app/src/main/res/values/themes.xml")
+values_colors_xml = read_text("app/src/main/res/values/colors.xml")
+night_colors_xml = read_text("app/src/main/res/values-night/colors.xml")
+
+for marker in ('const val OFF = "off"', 'const val GRADIENT = "gradient"',
+               'const val WALLPAPER = "wallpaper"', "const val DEFAULT = OFF",
+               "fun normalize(raw: String?): String",
+               "fun isEnabled(raw: String?): Boolean = normalize(raw) != OFF",
+               "fun isGradient(raw: String?): Boolean = normalize(raw) == GRADIENT",
+               "fun isWallpaper(raw: String?): Boolean = normalize(raw) == WALLPAPER"):
+    assert marker in glass_code, f"GlassMode: нет {marker}"
+
+assert 'const val KEY_GLASS_MODE = "glass_mode"' in prefs_code, "В Prefs нет KEY_GLASS_MODE"
+assert "fun getGlassMode(context: Context): String = GlassMode.normalize(" in prefs_code, \
+    "Prefs не отдаёт стиль прозрачности через GlassMode.normalize"
+assert "fun setGlassMode(context: Context, mode: String)" in prefs_code, \
+    "Prefs не сохраняет стиль прозрачности"
+assert "getString(KEY_GLASS_MODE, null) == normalized" in prefs_code, \
+    "setGlassMode не должен перезаписывать prefs тем же значением"
+
+# Цвета стекла симметричны в обеих палитрах — hex-литералов в layout нет.
+for color_name in ("glass_surface_container", "glass_surface_container_high",
+                   "glass_surface_container_low", "glass_outline", "glass_nav_surface",
+                   "glass_scrim_blur", "glass_scrim_solid", "glass_bg_top",
+                   "glass_bg_bottom", "glass_glow_running", "glass_glow_starting",
+                   "glass_glow_stopped"):
+    assert f'name="{color_name}"' in values_colors_xml, f"В colors.xml нет {color_name}"
+    assert f'name="{color_name}"' in night_colors_xml, \
+        f"В values-night/colors.xml нет {color_name}"
+
+# Оверлей стекла подменяет плотные контейнеры на полупрозрачные.
+assert 'name="ThemeOverlay.GoogleAutoTunnel.Glass"' in themes_xml, "Нет оверлея стекла"
+for attr, color in (("colorSurfaceContainer", "glass_surface_container"),
+                    ("colorSurfaceContainerHigh", "glass_surface_container_high"),
+                    ("colorSurfaceContainerLow", "glass_surface_container_low"),
+                    ("colorOutlineVariant", "glass_outline")):
+    assert f'<item name="{attr}">@color/{color}</item>' in themes_xml, \
+        f"Оверлей стекла не подменяет {attr} на @color/{color}"
+
+# Живой фон «Градиента»: шейдеры только в onBoundsChange, свечение — 320 мс.
+for marker in ("class GlassBackgroundDrawable", "LinearGradient(", "RadialGradient(",
+               "override fun onBoundsChange(",
+               "fun setGlowColor(color: Int, animate: Boolean)",
+               "fun stopAnimation()", "GLOW_ANIMATION_MS = 320L", "ArgbEvaluator()"):
+    assert marker in glass_bg_code, f"GlassBackgroundDrawable: нет {marker}"
+assert "width * GLOW_CENTER_X" in glass_bg_code and "height * GLOW_CENTER_Y" in glass_bg_code and \
+    "max(width, height) * GLOW_RADIUS_FACTOR" in glass_bg_code, \
+    "Свечение рисуется сверху по центру с радиусом от большей стороны экрана"
+assert "Color.TRANSPARENT" in glass_bg_code, "Свечение обязано растворяться в прозрачность"
+
+# MainActivity: режимы применяются до/после setContentView ровно как задумано.
+assert "val glassMode = Prefs.getGlassMode(this)" in main_code, \
+    "MainActivity не читает стиль прозрачности"
+assert "theme.applyStyle(R.style.ThemeOverlay_GoogleAutoTunnel_Glass, true)" in main_code, \
+    "Оверлей стекла не применяется к теме"
+assert main_code.index("DynamicColors.applyToActivityIfAvailable(this)") < \
+    main_code.index("theme.applyStyle(R.style.ThemeOverlay_GoogleAutoTunnel_Glass, true)"), \
+    "Оверлей стекла обязан применяться после Material You"
+assert "applyGlassMode(glassMode)" in main_code, "Выбранный режим не применяется"
+assert "private fun applyGradientGlass()" in main_code and \
+    "private fun applyWallpaperGlass()" in main_code, "Нет веток «Градиент» и «Обои»"
+assert "WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER" in main_code, \
+    "Режим «Обои» обязан показывать обои через FLAG_SHOW_WALLPAPER"
+assert "window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))" in main_code, \
+    "Фон окна в режиме «Обои» должен быть прозрачным"
+assert "android:windowIsTranslucent" not in main_code, \
+    "windowIsTranslucent ломает adjustResize — использовать FLAG_SHOW_WALLPAPER"
+assert "android:windowIsTranslucent" not in main_layout, \
+    "В activity_main.xml не должно быть windowIsTranslucent"
+assert "Build.VERSION_CODES.S" in main_code and "isCrossWindowBlurEnabled" in main_code and \
+    "FLAG_BLUR_BEHIND" in main_code, "Нет системного размытия обоев для Android 12+"
+assert "R.color.glass_scrim_blur" in main_code and "R.color.glass_scrim_solid" in main_code, \
+    "Scrim поверх обоев должен зависеть от доступности размытия"
+assert "binding.fragmentContainer.setBackgroundColor(Color.TRANSPARENT)" in main_code, \
+    "Контейнер вкладок в стеклянных режимах обязан быть прозрачным"
+assert "R.color.glass_nav_surface" in main_code and "R.color.glass_outline" in main_code and \
+    "LayerDrawable" in main_code, "Нижняя навигация должна стать полупрозрачной с линией стекла"
+assert "repeatOnLifecycle(Lifecycle.State.STARTED)" in main_code and \
+    "background.setGlowColor(" in main_code, "Свечение не следует за фазой туннеля"
+assert "glassBackground?.stopAnimation()" in main_code, \
+    "Анимация фона не останавливается в onDestroy"
+
+# Настройки: чипы «Выкл/Градиент/Обои», подсказка и JSON-бэкап.
+for view_id in ("glassModeGroup", "chipGlassOff", "chipGlassGradient", "chipGlassWallpaper",
+                "glassModeHint"):
+    assert f"@+id/{view_id}" in settings_layout, f"В fragment_settings.xml нет {view_id}"
+assert "private fun setupGlassModeSelector()" in settings_code, "Нет setupGlassModeSelector"
+assert "setupGlassModeSelector()" in settings_code, "setupGlassModeSelector не вызывается"
+assert "private fun syncGlassModeChips()" in settings_code, "Нет syncGlassModeChips"
+assert "private fun updateGlassModeHint(mode: String)" in settings_code, "Нет updateGlassModeHint"
+assert "Prefs.setGlassMode(requireContext(), mode)" in settings_code, \
+    "Чип не сохраняет режим прозрачности"
+assert "activity?.recreate()" in settings_code, "Смена режима должна пересоздавать Activity"
+assert 'put("glass_mode", Prefs.getGlassMode(requireContext()))' in settings_code, \
+    "Экспорт JSON должен сохранять glass_mode"
+assert 'obj.has("glass_mode")' in settings_code, "Импорт JSON должен читать glass_mode"
+assert "val prevGlassMode = Prefs.getGlassMode(requireContext())" in settings_code, \
+    "Импорт должен запоминать прежний режим для recreate()"
+assert "Prefs.getGlassMode(requireContext()) != prevGlassMode" in settings_code, \
+    "Смена glass_mode при импорте должна пересоздавать Activity"
+
+for glass_string in ("glass_title", "glass_off", "glass_gradient", "glass_wallpaper",
+                     "glass_hint_off", "glass_hint_gradient", "glass_hint_wallpaper"):
+    assert f'name="{glass_string}"' in glass_strings, f"В strings.xml нет {glass_string}"
+for glass_hint in ("Стандартный плотный фон Material 3",
+                   "Стеклянные карточки поверх встроенного градиента с подсветкой статуса",
+                   "Стеклянные карточки поверх обоев рабочего стола с размытием"):
+    assert glass_hint in glass_strings, f"В strings.xml нет подсказки «{glass_hint}»"
+
+# Hero-карточка и активные строки списков в стеклянных режимах полупрозрачны.
+assert "const val HERO_GLASS_ALPHA = 196" in home_code, "Нет HERO_GLASS_ALPHA"
+assert "ColorUtils.setAlphaComponent(bgColor, HERO_GLASS_ALPHA)" in home_code, \
+    "Hero-карточка не становится полупрозрачной"
+assert "HERO_GLASS_STROKE_ALPHA" in home_code and \
+    "binding.vpnToggleCard.strokeWidth" in home_code, \
+    "Hero-карточка не получает обводку тоном фазы"
+assert "GlassMode.isEnabled(Prefs.getGlassMode(" in home_code, \
+    "Hero-карточка не учитывает режим прозрачности"
+for adapter_name, adapter_source in (("ServerAdapter.kt", adapter_code),
+                                     ("SmartDnsAdapter.kt", smart_adapter_code),
+                                     ("AppPickerAdapter.kt", app_adapter_code)):
+    assert "GlassMode.ACTIVE_CARD_ALPHA" in adapter_source, \
+        f"{adapter_name}: активная карточка не учитывает прозрачность"
+    assert "GlassMode.isEnabled(Prefs.getGlassMode(context))" in adapter_source, \
+        f"{adapter_name}: нет проверки режима прозрачности"
+
+# JVM-тесты новой настройки.
+for expected in ("fun defaultIsOff(", "fun recognizesAllThreeModesCaseInsensitively(",
+                 "fun unknownValuesFallBackToOff(", "fun predicatesMatchNormalizedValue("):
+    assert expected in glass_test_code, f"GlassModeTest: нет {expected}"
+
 print("OK: вкладки (главная/серверы/радар/настройки), список серверов, режимы, шторка, "
       "Edge-to-Edge, ночная палитра, M3-диалоги, сегментированные настройки, хаптика, "
-      "режим «Только Smart DNS» и радар соединений согласованы")
+      "режим «Только Smart DNS», радар соединений и стиль прозрачности «Стекло» "
+      "согласованы")
 
 
 

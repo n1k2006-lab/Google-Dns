@@ -153,6 +153,7 @@ class SettingsFragment : Fragment(), TabScrollable {
         setupMonitorDelaySelector()
         setupNotificationStyleSelector()
         setupThemeSelector()
+        setupGlassModeSelector()
         setupBypassLocalDomainsSwitch()
         setupSmartDnsOptions()
         setupListeners()
@@ -512,6 +513,51 @@ class SettingsFragment : Fragment(), TabScrollable {
             Prefs.setDynamicColorsEnabled(requireContext(), checked)
             activity?.recreate()
         }
+    }
+
+    /**
+     * Прозрачность «Стекло»: «Выкл» / «Градиент» / «Обои».
+     *
+     * Режим применяется в `MainActivity.onCreate` (оверлей поверхностей + живой фон),
+     * поэтому после сохранения экран пересоздаётся — иначе стекло включилось бы
+     * только со следующего запуска.
+     */
+    private fun setupGlassModeSelector() {
+        syncGlassModeChips()
+        updateGlassModeHint(Prefs.getGlassMode(requireContext()))
+        binding.glassModeGroup.setOnCheckedStateChangeListener { _, checkedIds ->
+            if (suppressListeners) return@setOnCheckedStateChangeListener
+            val mode = when (checkedIds.firstOrNull()) {
+                R.id.chipGlassGradient -> GlassMode.GRADIENT
+                R.id.chipGlassWallpaper -> GlassMode.WALLPAPER
+                else -> GlassMode.OFF
+            }
+            TunnelUi.hapticTap(binding.glassModeGroup)
+            Prefs.setGlassMode(requireContext(), mode)
+            updateGlassModeHint(mode)
+            activity?.recreate()
+        }
+    }
+
+    /** Показывает в группе стиль из prefs (старт экрана и импорт бэкапа). */
+    private fun syncGlassModeChips() {
+        val id = when (GlassMode.normalize(Prefs.getGlassMode(requireContext()))) {
+            GlassMode.GRADIENT -> R.id.chipGlassGradient
+            GlassMode.WALLPAPER -> R.id.chipGlassWallpaper
+            else -> R.id.chipGlassOff
+        }
+        binding.glassModeGroup.check(id)
+    }
+
+    /** Подсказка под чипами: что именно делает выбранный режим прозрачности. */
+    private fun updateGlassModeHint(mode: String) {
+        binding.glassModeHint.text = getString(
+            when (GlassMode.normalize(mode)) {
+                GlassMode.GRADIENT -> R.string.glass_hint_gradient
+                GlassMode.WALLPAPER -> R.string.glass_hint_wallpaper
+                else -> R.string.glass_hint_off
+            }
+        )
     }
 
     /**
@@ -1300,6 +1346,8 @@ class SettingsFragment : Fragment(), TabScrollable {
             // в теме «по умолчанию», хотя пользователь её выбирал.
             put("theme_mode", Prefs.getThemeMode(requireContext()))
             put("dynamic_colors", Prefs.isDynamicColorsEnabled(requireContext()))
+            // Стиль прозрачности «Стекло»: без него после импорта вернулся бы плотный фон.
+            put("glass_mode", Prefs.getGlassMode(requireContext()))
             // Режим «Только Smart DNS»: каталог серверов, выбранный адрес и блокировка
             // QUIC. Без них после переноса настроек пользователь получил бы пустой
             // список DNS — режим включить было бы нечем.
@@ -1457,6 +1505,8 @@ class SettingsFragment : Fragment(), TabScrollable {
         // Material You пересоздаёт Activity целиком: значение до импорта запоминаем,
         // чтобы после применения бэкапа понять, нужен ли recreate().
         val prevDynamicColors = Prefs.isDynamicColorsEnabled(requireContext())
+        // То же для стиля прозрачности: оверлей стекла ставится только в onCreate.
+        val prevGlassMode = Prefs.getGlassMode(requireContext())
         suppressListeners = true
         try {
             val obj = org.json.JSONObject(raw)
@@ -1595,6 +1645,16 @@ class SettingsFragment : Fragment(), TabScrollable {
                 binding.dynamicColorsSwitch.isChecked =
                     Prefs.isDynamicColorsEnabled(requireContext())
             }
+            // Стиль прозрачности: старый бэкап этого поля не содержит — тогда текущий
+            // выбор не сбрасывается (важно для «Выкл», который тоже настройка).
+            if (obj.has("glass_mode")) {
+                Prefs.setGlassMode(
+                    requireContext(),
+                    obj.optString("glass_mode", GlassMode.DEFAULT)
+                )
+                syncGlassModeChips()
+                updateGlassModeHint(Prefs.getGlassMode(requireContext()))
+            }
             // Режим «Только Smart DNS»: каждое поле восстанавливается, только если оно
             // есть в бэкапе — старый бэкап не должен обнулять каталог DNS и QUIC.
             if (obj.has("smart_dns_entries")) {
@@ -1648,8 +1708,10 @@ class SettingsFragment : Fragment(), TabScrollable {
             // Если VPN работает — предлагаем применить восстановленное одним тапом.
             promptApplyRestart()
         }
-        if (Prefs.isDynamicColorsEnabled(requireContext()) != prevDynamicColors) {
-            // Палитра Material You применяется только в onCreate активности.
+        if (Prefs.isDynamicColorsEnabled(requireContext()) != prevDynamicColors ||
+            Prefs.getGlassMode(requireContext()) != prevGlassMode
+        ) {
+            // Палитра Material You и оверлей стекла применяются только в onCreate активности.
             activity?.recreate()
         }
     }

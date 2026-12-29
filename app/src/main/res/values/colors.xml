@@ -16,6 +16,24 @@
     <color name="state_direct_container">#E3E9F5</color>
     <color name="state_direct">#3A4E6D</color>
 
+    <!-- Стиль прозрачности «Стекло» (светлая тема): полупрозрачные поверхности
+         карточек и граней. Насыщенность подобрана так, чтобы мелкий текст
+         (пинги, IP, подписи) оставался читаемым поверх градиента и обоев. -->
+    <color name="glass_surface_container">#B8F6F8FB</color>
+    <color name="glass_surface_container_high">#D1FFFFFF</color>
+    <color name="glass_surface_container_low">#9CFFFFFF</color>
+    <color name="glass_outline">#4722384C</color>
+    <color name="glass_nav_surface">#D1F6F8FB</color>
+    <!-- Подложка-scrim поверх обоев: с системным блюром и без него. -->
+    <color name="glass_scrim_blur">#7AF2F5F9</color>
+    <color name="glass_scrim_solid">#ADDCE3EC</color>
+    <!-- Встроенный градиент и мягкое свечение под фазу туннеля. -->
+    <color name="glass_bg_top">#EEF4FA</color>
+    <color name="glass_bg_bottom">#E3ECF7</color>
+    <color name="glass_glow_running">#5934D399</color>
+    <color name="glass_glow_starting">#59F5A623</color>
+    <color name="glass_glow_stopped">#4D5B7C9E</color>
+
     <!-- Пинг узла в списке серверов. -->
     <color name="ping_fast">#2E7D32</color>
     <color name="ping_medium">#F9A825</color>

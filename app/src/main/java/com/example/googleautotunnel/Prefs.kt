@@ -60,6 +60,13 @@ object Prefs {
     /** Динамические цвета Material You: по умолчанию выключены (см. [isDynamicColorsEnabled]). */
     const val KEY_DYNAMIC_COLORS = "dynamic_colors"
 
+    /**
+     * Стиль прозрачности «Стекло»: `off` / `gradient` / `wallpaper` (см. [GlassMode]).
+     * Применяется в `MainActivity.onCreate` до `setContentView`, поэтому смена режима
+     * пересоздаёт Activity.
+     */
+    const val KEY_GLASS_MODE = "glass_mode"
+
     /** Пресеты задержки автоотключения VPN после ухода из целевого приложения. */
     val MONITOR_STOP_DELAY_SEC_PRESETS = intArrayOf(5, 15, 30, 60)
 
@@ -244,6 +251,22 @@ object Prefs {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         if (prefs.getBoolean(KEY_DYNAMIC_COLORS, false) == enabled) return
         prefs.edit().putBoolean(KEY_DYNAMIC_COLORS, enabled).apply()
+    }
+
+    /**
+     * Стиль прозрачности «Стекло»; неизвестное значение сводится к [GlassMode.DEFAULT]
+     * («Выкл»): приложение не должно внезапно «размываться» из-за битого импорта.
+     */
+    fun getGlassMode(context: Context): String = GlassMode.normalize(
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_GLASS_MODE, GlassMode.DEFAULT)
+    )
+
+    fun setGlassMode(context: Context, mode: String) {
+        val normalized = GlassMode.normalize(mode)
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        if (prefs.getString(KEY_GLASS_MODE, null) == normalized) return
+        prefs.edit().putString(KEY_GLASS_MODE, normalized).apply()
     }
 
     /** Ближайший допустимый пресет задержки (5/15/30/60 секунд). */

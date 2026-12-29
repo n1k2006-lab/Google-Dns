@@ -65,4 +65,13 @@
     <string name="radar_subtitle_direct">Прямое</string>
     <string name="radar_subtitle_rejected">Заблокирован</string>
     <string name="radar_unknown">—</string>
+
+    <!-- Стиль прозрачности «Стекло» в настройках. -->
+    <string name="glass_title">Прозрачность</string>
+    <string name="glass_off">Выкл</string>
+    <string name="glass_gradient">Градиент</string>
+    <string name="glass_wallpaper">Обои</string>
+    <string name="glass_hint_off">Стандартный плотный фон Material 3</string>
+    <string name="glass_hint_gradient">Стеклянные карточки поверх встроенного градиента с подсветкой статуса</string>
+    <string name="glass_hint_wallpaper">Стеклянные карточки поверх обоев рабочего стола с размытием</string>
 </resources>

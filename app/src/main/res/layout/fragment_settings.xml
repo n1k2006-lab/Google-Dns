@@ -155,6 +155,50 @@
                         android:text="Тёмная" />
                 </com.google.android.material.chip.ChipGroup>
 
+                <!-- Прозрачность «Стекло»: выключено / градиент / обои. Подписи и
+                     подсказка — из strings.xml, цвета — только атрибуты темы. -->
+                <TextView
+                    style="@style/CardTitle"
+                    android:layout_marginTop="12dp"
+                    android:text="@string/glass_title" />
+
+                <com.google.android.material.chip.ChipGroup
+                    android:id="@+id/glassModeGroup"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    app:chipSpacingHorizontal="8dp"
+                    app:selectionRequired="true"
+                    app:singleLine="true"
+                    app:singleSelection="true">
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipGlassOff"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/glass_off" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipGlassGradient"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/glass_gradient" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipGlassWallpaper"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/glass_wallpaper" />
+                </com.google.android.material.chip.ChipGroup>
+
+                <TextView
+                    android:id="@+id/glassModeHint"
+                    style="@style/CardHint"
+                    android:text="@string/glass_hint_off" />
+
                 <com.google.android.material.materialswitch.MaterialSwitch
                     android:id="@+id/dynamicColorsSwitch"
                     android:layout_width="match_parent"

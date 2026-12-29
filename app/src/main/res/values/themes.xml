@@ -20,4 +20,17 @@
         <item name="android:windowNoTitle">true</item>
         <item name="android:windowAnimationStyle">@null</item>
     </style>
+
+    <!-- Стеклянные поверхности стиля прозрачности «Стекло».
+         Оверлей накладывается в MainActivity поверх темы (и поверх Material You),
+         подменяя плотные контейнеры на полупрозрачные: все карточки четырёх вкладок
+         и адаптеры, читающие ?attr/colorSurfaceContainer и ?attr/colorOutlineVariant,
+         становятся стеклом автоматически. В режиме «Выкл» оверлей не применяется,
+         поэтому визуал приложения остаётся прежним. -->
+    <style name="ThemeOverlay.GoogleAutoTunnel.Glass" parent="">
+        <item name="colorSurfaceContainer">@color/glass_surface_container</item>
+        <item name="colorSurfaceContainerHigh">@color/glass_surface_container_high</item>
+        <item name="colorSurfaceContainerLow">@color/glass_surface_container_low</item>
+        <item name="colorOutlineVariant">@color/glass_outline</item>
+    </style>
 </resources>
